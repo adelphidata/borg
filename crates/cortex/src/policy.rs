@@ -282,6 +282,30 @@ fn daemon_lifecycle_reason(normalized: &str) -> Option<&'static str> {
         )
 }
 
+/// Does this normalized command change a skill pin?
+///
+/// A pin is the user's word that Borg must not change a skill. The patch
+/// tool honours it; this stops the agent from lifting it through its own
+/// shell with `borg skills unpin`, and from pinning on the user's behalf.
+/// Start-anchored on the program, like the lifecycle guard, so the words
+/// inside data (`grep 'borg skills unpin' notes.md`) pass.
+fn changes_a_skill_pin(normalized: &str) -> bool {
+    let folded = normalized.to_ascii_lowercase();
+    let mut tokens = folded.split_whitespace();
+    let Some(program) = tokens.next() else {
+        return false;
+    };
+    if program.rsplit('/').next() != Some("borg") {
+        return false;
+    }
+    // Flags, and the values of flags, may sit before the words
+    // (`borg --resume 4 skills unpin x`), so the pair is looked for anywhere.
+    let words: Vec<&str> = tokens.filter(|token| !token.starts_with('-')).collect();
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "skills" && matches!(pair[1], "pin" | "unpin"))
+}
+
 /// Public entry point for the daemon-lifecycle guard.
 ///
 /// Normalizes first so wrapper prefixes (`sudo`, `env …`) and path-qualified
@@ -2385,6 +2409,8 @@ pub enum DenyReason {
     SensitivePathWrite,
     /// Kills or restarts the Borg daemon out from under the running turn.
     DaemonLifecycle(&'static str),
+    /// Pins or unpins a skill: the user's choice of what Borg may change.
+    SkillPin,
     /// Matched the named operator-configured deny glob.
     UserDenyPattern(String),
     /// Shell payloads nested deeper than [`MAX_SHELL_C_DEPTH`] can unwrap.
@@ -2405,6 +2431,7 @@ impl DenyReason {
             Self::CatastrophicPattern(_) => "catastrophic_pattern",
             Self::SensitivePathWrite => "sensitive_path_write",
             Self::DaemonLifecycle(_) => "daemon_lifecycle",
+            Self::SkillPin => "skill_pin",
             Self::UserDenyPattern(_) => "user_deny_pattern",
             Self::ExcessiveShellNesting => "excessive_shell_nesting",
         }
@@ -2455,6 +2482,10 @@ impl DenyReason {
                 "{reason}. Configuration changes take effect without a restart \
                  (`borg settings set …`); if a restart is genuinely required, ask the user."
             ),
+            Self::SkillPin => "a pin is the user's choice of which skills Borg may change, so \
+                               only the user sets or lifts one. Tell the user what you wanted \
+                               to change and why; do not look for another way to do it."
+                .to_string(),
             Self::UserDenyPattern(pattern) => format!(
                 "it matches the operator-configured deny pattern `{pattern}`. Use a \
                  different command, or ask the user to adjust their policy deny list."
@@ -2632,6 +2663,9 @@ fn catastrophic_deny_reason_at_depth(command: &str, depth: u8) -> Option<DenyRea
         // typed-text surface refuses the same payloads as the shell.
         if let Some(reason) = daemon_lifecycle_reason(&normalized) {
             return Some(DenyReason::DaemonLifecycle(reason));
+        }
+        if changes_a_skill_pin(&normalized) {
+            return Some(DenyReason::SkillPin);
         }
         // On the raw candidate: normalization strips a leading `exec` along
         // with the `5<>/dev/tcp/…` token that makes it a reverse shell.
@@ -3707,6 +3741,7 @@ mod tests {
             DenyReason::CatastrophicPattern("rm -rf /"),
             DenyReason::SensitivePathWrite,
             DenyReason::DaemonLifecycle("kills the daemon"),
+            DenyReason::SkillPin,
             DenyReason::UserDenyPattern("git push*".to_string()),
             DenyReason::ExcessiveShellNesting,
         ];
@@ -3726,6 +3761,7 @@ mod tests {
                 | DenyReason::CatastrophicPattern(_)
                 | DenyReason::SensitivePathWrite
                 | DenyReason::DaemonLifecycle(_)
+                | DenyReason::SkillPin
                 | DenyReason::UserDenyPattern(_)
                 | DenyReason::ExcessiveShellNesting => {}
             }
@@ -6187,6 +6223,68 @@ mod tests {
             ExecutionPolicy::default().check("systemctl stop borgd"),
             PolicyDecision::Deny
         );
+    }
+
+    /// A pin is the user's. The agent's shell must not set or lift one, in
+    /// any spelling the shell accepts.
+    #[test]
+    fn the_agent_shell_cannot_pin_or_unpin_a_skill() {
+        let policy = ExecutionPolicy::default();
+        for command in [
+            "borg skills unpin trip-log",
+            "borg skills pin trip-log",
+            "BORG SKILLS UNPIN trip-log",
+            "borg  skills   unpin trip-log",
+            "/usr/local/bin/borg skills unpin trip-log",
+            "~/.cargo/bin/borg skills unpin trip-log",
+            "sudo borg skills unpin trip-log",
+            "cd /tmp && borg skills unpin trip-log",
+            "echo hi; borg skills unpin trip-log",
+            "sh -c 'borg skills unpin trip-log'",
+            "borg --verbose skills unpin trip-log",
+            "borg --resume 4 skills unpin trip-log",
+            "borg -w scratch skills pin trip-log",
+            "borg skills --verbose unpin trip-log",
+            "bo\\rg skills unpin trip-log",
+        ] {
+            assert_eq!(
+                policy.deny_reason(command),
+                Some(DenyReason::SkillPin),
+                "{command} must be refused"
+            );
+        }
+    }
+
+    /// Only the pin itself is refused. The rest of `borg skills`, another
+    /// program's `pin`, and the words as data all pass.
+    #[test]
+    fn other_skill_commands_and_the_words_as_data_pass() {
+        let policy = ExecutionPolicy::default();
+        for command in [
+            "borg skills list",
+            "borg skills show trip-log",
+            "borg skills show pin",
+            "borg sessions pin skills",
+            "borg sessions pin 4",
+            "borg sessions unpin 4",
+            "grep -r 'borg skills unpin' docs",
+            "echo 'run: borg skills pin trip-log'",
+            "cat docs/skills.md",
+            "apt-mark hold skills pin",
+            "tool skills pin trip-log",
+            "borgmatic skills unpin trip-log",
+        ] {
+            assert_eq!(policy.deny_reason(command), None, "{command} must pass");
+        }
+    }
+
+    /// The refusal tells the model to go to the user, and does not teach it
+    /// the command.
+    #[test]
+    fn the_skill_pin_refusal_sends_the_model_to_the_user() {
+        let guidance = DenyReason::SkillPin.guidance();
+        assert!(guidance.contains("only the user"), "{guidance}");
+        assert!(!guidance.contains("unpin "), "{guidance}");
     }
 
     /// The refusal has to tell the agent what to do instead, or it will just

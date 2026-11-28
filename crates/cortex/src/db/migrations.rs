@@ -338,6 +338,41 @@ impl Database {
         Ok(())
     }
 
+    /// v11: who made each user skill, how often the agent changed and used
+    /// it, and whether it is pinned. `SCHEMA_SQL` carries the columns for a
+    /// fresh database; `CREATE TABLE IF NOT EXISTS` never adds a column, so
+    /// a database stamped before them gets them here. Every skill already
+    /// recorded reads as the user's own and unpinned.
+    pub(super) async fn migrate_v11(&self) -> Result<()> {
+        for (column, ddl) in [
+            (
+                "origin",
+                "ALTER TABLE skill_audit ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'",
+            ),
+            (
+                "use_count",
+                "ALTER TABLE skill_audit ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "patch_count",
+                "ALTER TABLE skill_audit ADD COLUMN patch_count INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "last_used_at",
+                "ALTER TABLE skill_audit ADD COLUMN last_used_at INTEGER",
+            ),
+            (
+                "pinned",
+                "ALTER TABLE skill_audit ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !self.column_exists("skill_audit", column).await? {
+                self.conn.execute(ddl, ()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove `tools.include` from every server whose list is empty; returns
     /// the names of the servers that changed.
     fn drop_empty_include_lists(servers: &mut serde_json::Value) -> Vec<String> {
@@ -1590,11 +1625,18 @@ CREATE INDEX IF NOT EXISTS idx_session_snapshots_session
     ON session_snapshots(session_id, id DESC);
 
 -- Skill audit / doctor / maintenance --------------------------------------
+-- `origin` is 'user' or 'learned' (the agent made the skill). The row, not
+-- the skill's frontmatter, is the record: the agent can write the file.
 CREATE TABLE IF NOT EXISTS skill_audit (
     name           TEXT PRIMARY KEY,
     sha256         TEXT NOT NULL,
     first_seen_at  INTEGER NOT NULL,
-    last_seen_at   INTEGER NOT NULL
+    last_seen_at   INTEGER NOT NULL,
+    origin         TEXT NOT NULL DEFAULT 'user',
+    use_count      INTEGER NOT NULL DEFAULT 0,
+    patch_count    INTEGER NOT NULL DEFAULT 0,
+    last_used_at   INTEGER,
+    pinned         INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS doctor_runs (
@@ -1881,6 +1923,77 @@ mod tests {
         let rows = db.list_session_snapshots("s1", 5).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
+    }
+
+    /// A database stamped by the previous release has the four-column
+    /// `skill_audit`. The upgrade must add the new columns and keep every
+    /// row: a lost row makes the tamper check trust changed content again,
+    /// and a missing column fails every skill write with "no such column".
+    #[tokio::test]
+    async fn a_v10_database_gains_the_skill_record_columns_and_keeps_its_rows() {
+        let db = Database::test_db().await;
+        db.conn
+            .execute_batch(
+                "DROP TABLE skill_audit;
+                 CREATE TABLE skill_audit (
+                     name           TEXT PRIMARY KEY,
+                     sha256         TEXT NOT NULL,
+                     first_seen_at  INTEGER NOT NULL,
+                     last_seen_at   INTEGER NOT NULL
+                 );
+                 INSERT INTO skill_audit VALUES ('old-skill', 'abc', 100, 200);",
+            )
+            .await
+            .expect("rebuild the v10 table");
+        db.set_meta("schema_version", "10").await.unwrap();
+
+        db.run_migrations().await.unwrap();
+
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            Database::CURRENT_VERSION
+        );
+        let rows = db.list_skill_audit().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            (
+                row.name.as_str(),
+                row.sha256.as_str(),
+                row.first_seen_at,
+                row.last_seen_at
+            ),
+            ("old-skill", "abc", 100, 200)
+        );
+        assert_eq!(row.origin, crate::db::SkillOrigin::User);
+        assert_eq!((row.use_count, row.patch_count), (0, 0));
+        assert_eq!(row.last_used_at, None);
+        assert!(!row.pinned);
+        // The upgraded table takes the writes the new code makes.
+        db.record_skill_write("new-skill", "def", crate::db::SkillWrite::AgentCreated)
+            .await
+            .expect("a write to the upgraded table");
+        assert!(db.set_skill_pinned("old-skill", true).await.unwrap());
+        assert_eq!(db.pinned_skill_names().await.unwrap(), vec!["old-skill"]);
+    }
+
+    /// A fresh database and an upgraded one must have the same columns, or
+    /// code that works on one fails on the other.
+    #[tokio::test]
+    async fn a_fresh_database_has_the_skill_record_columns() {
+        let db = Database::test_db().await;
+        for column in [
+            "origin",
+            "use_count",
+            "patch_count",
+            "last_used_at",
+            "pinned",
+        ] {
+            assert!(
+                db.column_exists("skill_audit", column).await.unwrap(),
+                "fresh skill_audit lacks `{column}`"
+            );
+        }
     }
 
     /// A database made by an early v8 build has `subscriptions` without the

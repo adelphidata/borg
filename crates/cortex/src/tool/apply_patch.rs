@@ -30,11 +30,11 @@ impl ApplyPatchArgs {
 }
 
 /// Unified `apply_patch` (`target` selects cwd/skills/channels).
-pub(crate) fn handle_apply_patch(args: &ApplyPatchArgs, config: &Config) -> Result<String> {
-    tool_handlers::handle_apply_patch_unified(&args.to_value(), config)
+pub(crate) async fn handle_apply_patch(args: &ApplyPatchArgs, config: &Config) -> Result<String> {
+    tool_handlers::handle_apply_patch_unified(&args.to_value(), config).await
 }
 
-pub(crate) fn handle_apply_patch_with_context(
+pub(crate) async fn handle_apply_patch_with_context(
     args: &ApplyPatchArgs,
     config: &Config,
     ctx: &crate::execution_context::ExecutionContext,
@@ -44,11 +44,15 @@ pub(crate) fn handle_apply_patch_with_context(
         config,
         ctx,
     )
+    .await
 }
 
 /// `apply_skill_patch` alias — always lands in `~/.borg/skills/`.
-pub(crate) fn handle_apply_skill_patch(args: &ApplyPatchArgs, config: &Config) -> Result<String> {
-    tool_handlers::handle_apply_skill_patch(&args.to_value(), config)
+pub(crate) async fn handle_apply_skill_patch(
+    args: &ApplyPatchArgs,
+    config: &Config,
+) -> Result<String> {
+    tool_handlers::handle_apply_skill_patch(&args.to_value(), config).await
 }
 
 /// `create_channel` alias — always lands in `~/.borg/channels/`.

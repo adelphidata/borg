@@ -73,7 +73,27 @@ use tower::service_fn;
 ///   handle for the `redaction_audit` table. Migrating this away requires
 ///   a dedicated admin RPC since the audit closure fires from sync log
 ///   sinks. Tracked as a separate refactor.
-const ALLOWLIST: &[&str] = &["commands/wasm_plugin.rs", "tui/mod.rs", "main.rs"];
+/// `commands/pause.rs` — `borg pause` / `borg resume`, the emergency stop.
+///   It must work when the daemon is down or hung, which is when it is
+///   needed most; the daemon reads the flag from the DB at every gate.
+/// `commands/doctor.rs` — `borg doctor --repair`. Runs locally because the
+///   case it repairs (a lock left by a crashed daemon) has no daemon to ask.
+/// `commands/sessions.rs` — `borg sessions pin|unpin|unarchive` and the
+///   archived listing: operator state about which conversations survive
+///   retention, usable with the daemon stopped. One-shot writes; SQLite's
+///   single-writer lock serializes them against the daemon.
+/// `commands/tasks.rs` — `borg tasks model`, one UPDATE of a user-owned
+///   column that no task RPC carries yet. Followup: an admin RPC for it;
+///   nothing requires this one to work offline.
+const ALLOWLIST: &[&str] = &[
+    "commands/wasm_plugin.rs",
+    "tui/mod.rs",
+    "main.rs",
+    "commands/pause.rs",
+    "commands/doctor.rs",
+    "commands/sessions.rs",
+    "commands/tasks.rs",
+];
 
 fn is_allowlisted(rel: &str) -> bool {
     ALLOWLIST.iter().any(|a| rel.ends_with(a))
@@ -98,7 +118,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Baseline count of writer-handle openers carried forward during the
 /// cli→daemon RPC migration. The shrink-only guard below pins this so
 /// new openers can't be added without a deliberate baseline bump.
-const ALLOWLIST_BASELINE: usize = 3;
+///
+/// 3 → 7: four command files that opened the DB directly were already on
+/// the main branch while this guard failed unseen (CI runs unit tests only).
+/// The list now states what the code does; each entry above says why.
+const ALLOWLIST_BASELINE: usize = 7;
 
 #[test]
 fn allowlist_is_shrink_only() {

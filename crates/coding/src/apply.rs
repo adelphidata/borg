@@ -245,8 +245,64 @@ struct PreparedPatch {
 
 /// Apply a parsed patch to the filesystem under `base_dir`.
 pub fn apply_patch(patch: &Patch, base_dir: &Path) -> Result<ApplyPatchResult> {
-    let prepared = prepare_patch(patch, base_dir)?;
-    commit_prepared_patch(prepared, base_dir)
+    plan_patch(patch, base_dir)?.commit()
+}
+
+/// What a patch leaves at one path once it is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFile {
+    /// The path as the patch spells it, relative to the base directory.
+    pub path: String,
+    /// The file's text after the patch; `None` when the patch removes it.
+    pub content: Option<String>,
+}
+
+/// A patch that passed every pre-write check and has written nothing yet.
+///
+/// A caller that must judge the *result* of a patch (not its text) reads
+/// [`PlannedPatch::files`] and then either commits or drops the plan. A
+/// dropped plan leaves the directory untouched.
+pub struct PlannedPatch {
+    prepared: PreparedPatch,
+    base_dir: PathBuf,
+}
+
+impl PlannedPatch {
+    /// The end state of every path the patch writes or removes, in the order
+    /// the patch first names it. A path named more than once (a move chain)
+    /// appears once, with its final state. A hunk that is already applied
+    /// writes nothing and is not listed.
+    pub fn files(&self) -> Vec<PlannedFile> {
+        let mut files: Vec<PlannedFile> = Vec::new();
+        for action in &self.prepared.actions {
+            let (path, content) = match action {
+                CommitAction::Write { path, content, .. } => (path, Some(content.clone())),
+                CommitAction::Delete { path } => (path, None),
+            };
+            match files.iter_mut().find(|f| &f.path == path) {
+                Some(seen) => seen.content = content,
+                None => files.push(PlannedFile {
+                    path: path.clone(),
+                    content,
+                }),
+            }
+        }
+        files
+    }
+
+    /// Write the plan to disk. A failure part-way rolls back what was written.
+    pub fn commit(self) -> Result<ApplyPatchResult> {
+        commit_prepared_patch(self.prepared, &self.base_dir)
+    }
+}
+
+/// Run every pre-write check of `patch` against `base_dir` and return the
+/// plan, with nothing written.
+pub fn plan_patch(patch: &Patch, base_dir: &Path) -> Result<PlannedPatch> {
+    Ok(PlannedPatch {
+        prepared: prepare_patch(patch, base_dir)?,
+        base_dir: base_dir.to_path_buf(),
+    })
 }
 
 /// What occupies `path` in its directory, without following a symlink.
@@ -2562,6 +2618,104 @@ EOF";
 
         assert!(std::fs::symlink_metadata(&link).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+    }
+
+    /// A plan shows what the patch would leave on disk and writes nothing:
+    /// a caller that refuses the result must find the directory untouched.
+    #[test]
+    fn a_plan_lists_the_end_state_and_a_dropped_plan_writes_nothing() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("keep.md"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.path().join("gone.md"), "bye\n").unwrap();
+        let text = "*** Begin Patch\n\
+                    *** Add File: new/SKILL.md\n+hello\n\
+                    *** Update File: keep.md\n@@\n one\n-two\n+three\n\
+                    *** Delete File: gone.md\n\
+                    *** End Patch";
+
+        let plan = crate::plan_patch_in_dir(text, dir.path()).unwrap();
+        assert_eq!(
+            plan.files(),
+            vec![
+                PlannedFile {
+                    path: "new/SKILL.md".to_string(),
+                    content: Some("hello".to_string()),
+                },
+                PlannedFile {
+                    path: "keep.md".to_string(),
+                    content: Some("one\nthree\n".to_string()),
+                },
+                PlannedFile {
+                    path: "gone.md".to_string(),
+                    content: None,
+                },
+            ]
+        );
+        drop(plan);
+
+        assert!(!dir.path().join("new").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("keep.md")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert!(dir.path().join("gone.md").exists());
+    }
+
+    /// A committed plan is the same write `apply_patch` makes.
+    #[test]
+    fn a_committed_plan_writes_what_it_listed() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("keep.md"), "one\ntwo\n").unwrap();
+        let text = "*** Begin Patch\n\
+                    *** Update File: keep.md\n@@\n one\n-two\n+three\n\
+                    *** End Patch";
+
+        let plan = crate::plan_patch_in_dir(text, dir.path()).unwrap();
+        let result = plan.commit().unwrap();
+
+        assert_eq!(result.modified, vec!["keep.md".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("keep.md")).unwrap(),
+            "one\nthree\n"
+        );
+    }
+
+    /// A path a patch names twice (moved away, then written again) is listed
+    /// once, with the state the last operation leaves.
+    #[test]
+    fn a_plan_lists_a_path_named_twice_with_its_final_state() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.md"), "alpha\n").unwrap();
+        std::fs::write(dir.path().join("c.md"), "gamma\n").unwrap();
+        let text = "*** Begin Patch\n\
+                    *** Update File: a.md\n*** Move to: b.md\n@@\n-alpha\n+alpha2\n\
+                    *** Update File: c.md\n*** Move to: a.md\n@@\n-gamma\n+gamma2\n\
+                    *** End Patch";
+
+        let files = crate::plan_patch_in_dir(text, dir.path()).unwrap().files();
+
+        let state = |path: &str| {
+            let hits: Vec<_> = files.iter().filter(|f| f.path == path).collect();
+            assert_eq!(hits.len(), 1, "{path} listed {} times", hits.len());
+            hits[0].content.clone()
+        };
+        assert_eq!(state("a.md"), Some("gamma2\n".to_string()));
+        assert_eq!(state("b.md"), Some("alpha2\n".to_string()));
+        assert_eq!(state("c.md"), None);
+    }
+
+    /// An already-applied hunk writes nothing, so the plan does not list it.
+    #[test]
+    fn a_plan_does_not_list_a_hunk_that_is_already_applied() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("keep.md"), "one\nthree\n").unwrap();
+        let text = "*** Begin Patch\n\
+                    *** Update File: keep.md\n@@\n one\n-two\n+three\n\
+                    *** End Patch";
+
+        let plan = crate::plan_patch_in_dir(text, dir.path()).unwrap();
+
+        assert_eq!(plan.files(), Vec::new());
     }
 
     /// A deleted file is created anew on rollback. It comes back with the

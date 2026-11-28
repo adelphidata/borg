@@ -7,7 +7,7 @@ import { DaemonState } from "../../components/DaemonState";
 import { PageGroup } from "../../components/PageGroup";
 import { Switch } from "../../components/Switch";
 import { needsNote } from "./SkillSetup";
-import { SOURCE_WORDS, useSkills, type Skills } from "./useSkills";
+import { SOURCE_WORDS, isOwnSkill, useSkills, type Skills } from "./useSkills";
 
 interface SkillCategory {
   id: string;
@@ -197,7 +197,7 @@ function SkillFold({
             skill={skill}
             onOpen={() => navigate(`/connections/skills/${encodeURIComponent(skill.name)}`)}
             onToggle={(enabled) => void all.setEnabled(skill.name, enabled)}
-            onDelete={skill.source === "user" ? () => setConfirm(skill.name) : undefined}
+            onDelete={isOwnSkill(skill.source) ? () => setConfirm(skill.name) : undefined}
           />
         ),
       )}

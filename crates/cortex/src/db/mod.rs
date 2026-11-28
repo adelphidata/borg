@@ -51,7 +51,7 @@ pub use redaction_audit::RedactionAuditRow;
 pub use session_heartbeat::{SessionHeartbeat, MIN_HEARTBEAT_INTERVAL_SECS};
 pub use session_snapshots::{NewSessionSnapshot, SessionSnapshotRow};
 pub use sessions::{MessageFtsHit, SessionEventDraft};
-pub use skill_audit::{SkillAuditOutcome, SkillAuditRow};
+pub use skill_audit::{SkillAuditOutcome, SkillAuditRow, SkillOrigin, SkillWrite};
 pub use subscriptions::{
     IngestLimits, InsertOutcome, NewSubscription, NewSubscriptionEvent, SubscriptionEventRow,
     SubscriptionRow, SubscriptionUpdate,
@@ -1192,7 +1192,7 @@ impl Database {
     }
 
     /// Current schema version. Bump this when adding new migrations.
-    const CURRENT_VERSION: u32 = 10;
+    const CURRENT_VERSION: u32 = 11;
 
     /// True when the stamp matches this binary exactly, so migrations can be
     /// skipped.
@@ -1292,8 +1292,9 @@ impl Database {
         self.migrate_v8().await?;
         self.migrate_v9().await?;
         self.migrate_v10().await?;
+        self.migrate_v11().await?;
         const _: () = assert!(
-            Database::CURRENT_VERSION == 10,
+            Database::CURRENT_VERSION == 11,
             "add the new migrate_vN call above and bump this constant",
         );
 

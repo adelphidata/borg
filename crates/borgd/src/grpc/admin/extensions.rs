@@ -26,8 +26,8 @@ use cortex::skills::{
 };
 use protocols::admin::{
     McpServerEntry, McpServerList, McpServerPut, McpServerRef, McpServerSpec, McpServerTestResult,
-    SkillCatalog, SkillCatalogEntry, SkillDetail, SkillEnabledMutation, SkillNeedOption, SkillPut,
-    SkillRef, SkillSecret, SkillToolInstall,
+    SkillCatalog, SkillCatalogEntry, SkillDetail, SkillEnabledMutation, SkillNeedOption,
+    SkillPinnedMutation, SkillPut, SkillRef, SkillSecret, SkillToolInstall,
 };
 
 // ── Skills ──────────────────────────────────────────────────────────────────
@@ -36,6 +36,24 @@ use protocols::admin::{
 struct CatalogSkill {
     skill: Skill,
     needs: Vec<SkillNeed>,
+    /// For a skill in the user's skills folder: the folder's name, which is
+    /// the key of its row in Borg's skill records. `None` for a built-in or
+    /// project skill.
+    record_name: Option<String>,
+    /// The agent made it. From the record, never from the file.
+    learned: bool,
+    pinned: bool,
+}
+
+/// The name a user skill's record is kept under: its folder's name.
+fn record_name_of(dir: &std::path::Path) -> Option<String> {
+    dir.file_name()?.to_str().map(str::to_string)
+}
+
+async fn open_db() -> Result<cortex::db::Database, TStatus> {
+    cortex::db::Database::open()
+        .await
+        .map_err(map_internal("db open"))
 }
 
 /// Load every skill the loader knows about, off the runtime's worker threads:
@@ -44,15 +62,42 @@ async fn load_catalog() -> Result<Vec<CatalogSkill>, TStatus> {
     let config = cortex::config::Config::load_from_db()
         .await
         .map_err(map_internal("skills config load"))?;
+    let records: HashMap<String, (bool, bool)> = open_db()
+        .await?
+        .list_skill_audit()
+        .await
+        .map_err(map_internal("skill records"))?
+        .into_iter()
+        .map(|row| {
+            let learned = row.origin == cortex::db::SkillOrigin::Learned;
+            (row.name, (learned, row.pinned))
+        })
+        .collect();
     tokio::task::spawn_blocking(move || {
         let resolved = config.resolve_credentials();
         let skills = cortex::skills::load_all_skills(&resolved, &config.skills, None)?;
+        let root = cortex::skills::skills_dir()?;
         anyhow::Ok(
             skills
                 .into_iter()
                 .map(|skill| {
                     let needs = skill.needs(&resolved);
-                    CatalogSkill { skill, needs }
+                    let record_name = matches!(skill.source, SkillSource::User)
+                        .then(|| cortex::skills::user_skill_dir(&root, &skill.manifest.name))
+                        .flatten()
+                        .and_then(|dir| record_name_of(&dir));
+                    let (learned, pinned) = record_name
+                        .as_ref()
+                        .and_then(|name| records.get(name))
+                        .copied()
+                        .unwrap_or_default();
+                    CatalogSkill {
+                        skill,
+                        needs,
+                        record_name,
+                        learned,
+                        pinned,
+                    }
                 })
                 .collect(),
         )
@@ -127,6 +172,7 @@ fn catalog_entry(entry: &CatalogSkill) -> SkillCatalogEntry {
         description: skill.manifest.description.clone(),
         source: match skill.source {
             SkillSource::BuiltIn => "builtin",
+            SkillSource::User if entry.learned => "learned",
             SkillSource::User => "user",
             SkillSource::Project => "project",
         }
@@ -137,6 +183,7 @@ fn catalog_entry(entry: &CatalogSkill) -> SkillCatalogEntry {
         category: skill.category().to_string(),
         default_enabled: DEFAULT_ENABLED_SKILLS.contains(&name),
         needs: entry.needs.iter().map(|n| need_entry(skill, n)).collect(),
+        pinned: entry.pinned,
     }
 }
 
@@ -242,19 +289,47 @@ pub(super) async fn put_skill(
     }
     let write_name = name.clone();
     let write_root = root.clone();
+    let saved = content.clone();
     let written = tokio::task::spawn_blocking(move || {
         cortex::skills::write_user_skill_in(&write_root, &write_name, &content)
     })
     .await
     .map_err(map_internal("skill write panicked"))?;
-    if let Err(e) = written {
-        if is_new {
-            // Nothing landed on disk, so the switch must not stay behind.
-            if let Ok(resolver) = open_settings_resolver().await {
-                let _ = resolver.unset(&key).await;
+    let dir = match written {
+        Ok(dir) => dir,
+        Err(e) => {
+            if is_new {
+                // Nothing landed on disk, so the switch must not stay behind.
+                if let Ok(resolver) = open_settings_resolver().await {
+                    let _ = resolver.unset(&key).await;
+                }
             }
+            return Err(store_status(e));
         }
-        return Err(store_status(e));
+    };
+    // The record of a write Borg made: without it the health check reports
+    // the user's own save as "modified since last load". The skill is saved
+    // either way, so a failed record is logged and the save still succeeds;
+    // the health check then reports the skill, which is the truth.
+    if let Some(record) = record_name_of(&dir) {
+        // A skill made here starts its record over: a row a removed skill of
+        // this name left behind must not make this one "learned" or pinned.
+        let write = if is_new {
+            cortex::db::SkillWrite::UserCreated
+        } else {
+            cortex::db::SkillWrite::UserSaved
+        };
+        let sha256 = cortex::integrity::compute_sha256(saved.as_bytes());
+        let recorded = match open_db().await {
+            Ok(db) => db
+                .record_skill_write(&record, &sha256, write)
+                .await
+                .map_err(|e| format!("{e:#}")),
+            Err(status) => Err(status.message().to_string()),
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(skill = %record, %error, "skill save: the write was not recorded");
+        }
     }
     // Live sessions cache their skills prompt; the watcher tick clears it.
     notify_runtime_config_reload(&svc.config_notify_tx).await;
@@ -268,7 +343,7 @@ pub(super) async fn delete_skill(
     let name = req.into_inner().name;
     require_name(&name)?;
     let del_name = name.clone();
-    tokio::task::spawn_blocking(move || cortex::skills::delete_user_skill(&del_name))
+    let dir = tokio::task::spawn_blocking(move || cortex::skills::delete_user_skill(&del_name))
         .await
         .map_err(map_internal("skill delete panicked"))?
         .map_err(|e| {
@@ -278,6 +353,21 @@ pub(super) async fn delete_skill(
                 store_status(e)
             }
         })?;
+    // The record goes with the skill: left behind, its pin and its origin
+    // would attach to a future skill of this name.
+    if let Some(record) = record_name_of(&dir) {
+        let forgotten = match open_db().await {
+            Ok(db) => db
+                .forget_skill_audit(&record)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}")),
+            Err(status) => Err(status.message().to_string()),
+        };
+        if let Err(error) = forgotten {
+            tracing::warn!(skill = %record, %error, "skill delete: the record was not removed");
+        }
+    }
     // The skill's switch goes with it: left behind, the row would ride
     // forward forever and pre-set the switch of a future skill of this name.
     if let Ok(resolver) = open_settings_resolver().await {
@@ -310,6 +400,46 @@ pub(super) async fn set_skill_enabled(
         .await
         .map_err(|e| TStatus::invalid_argument(format!("set `{key}` failed: {e}")))?;
     notify_runtime_config_reload(&svc.config_notify_tx).await;
+    Ok(Response::new(skill_detail(&name).await?))
+}
+
+/// Pin or unpin one of the user's own skills. The agent's skill-patch tool
+/// refuses a pinned skill; the app and the CLI still write it.
+pub(super) async fn set_skill_pinned(
+    req: Request<SkillPinnedMutation>,
+) -> Result<Response<SkillDetail>, TStatus> {
+    let SkillPinnedMutation { name, pinned } = req.into_inner();
+    require_name(&name)?;
+    let found = find_skill(&name).await?;
+    // Only a skill in the user's folder has a record, and only those can
+    // the agent change at all: a built-in is refused by name, and a project
+    // skill is a file of the project.
+    let Some(record) = found.record_name else {
+        return Err(TStatus::failed_precondition(format!(
+            "`{name}` is not one of your own skills; only those can be pinned"
+        )));
+    };
+    let db = open_db().await?;
+    let set = db
+        .set_skill_pinned(&record, pinned)
+        .await
+        .map_err(map_internal("skill pin"))?;
+    if !set && pinned {
+        // No record yet: the skill was put on disk by hand and no health
+        // check has run since. Record it as it is now, then pin it.
+        // A skill that cannot be read is not recorded under the hash of
+        // nothing: the health check would then report it as changed.
+        let content = cortex::skills::skill_source(&name)
+            .map_err(map_internal("skill read"))?
+            .ok_or_else(|| TStatus::internal(format!("`{name}` has no SKILL.md to record")))?;
+        let sha256 = cortex::integrity::compute_sha256(content.as_bytes());
+        db.record_skill_seen(&record, &sha256)
+            .await
+            .map_err(map_internal("skill record"))?;
+        db.set_skill_pinned(&record, true)
+            .await
+            .map_err(map_internal("skill pin"))?;
+    }
     Ok(Response::new(skill_detail(&name).await?))
 }
 

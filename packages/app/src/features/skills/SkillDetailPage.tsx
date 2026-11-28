@@ -17,6 +17,7 @@ import { SkillSetup } from "./SkillSetup";
 import {
   SOURCE_WORDS,
   frontmatterName,
+  isOwnSkill,
   skillTemplate,
   useSkill,
   useSkills,
@@ -132,7 +133,7 @@ function Existing({
 }) {
   const navigate = useNavigate();
   const entry = detail.entry!;
-  const editable = entry.source === "user";
+  const editable = isOwnSkill(entry.source);
   const [content, setContent] = useState(detail.content);
   const [dirty, setDirty] = useState(false);
   const [localError, setLocalError] = useState<string>();
@@ -183,6 +184,7 @@ function Existing({
             {SOURCE_WORDS[entry.source] ?? entry.source}
             {entry.category && <> · {entry.category}</>}
             {entry.mandatory && <> · always on</>}
+            {entry.pinned && <> · pinned</>}
             {entry.enabled && entry.needs.length > 0 && (
               <span className="text-warn"> · needs setup</span>
             )}
@@ -266,6 +268,22 @@ function Existing({
           </div>
         )}
       </section>
+
+      {editable && (
+        <section>
+          <div className={SECTION_LABEL}>Pin</div>
+          <div className="flex items-center gap-4">
+            <div className="min-w-0 flex-1 text-[12.5px] leading-[1.45] text-ink2">
+              Borg does not change a pinned skill. You still can.
+            </div>
+            <Switch
+              on={entry.pinned}
+              onChange={(next) => void skills.setPinned(entry.name, next)}
+              label={`Pin ${entry.name}`}
+            />
+          </div>
+        </section>
+      )}
 
       {editable && (
         <section>

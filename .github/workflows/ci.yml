@@ -67,7 +67,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   # One test run that also measures coverage: `cargo llvm-cov` runs the same
-  # `--lib --bins` suite a plain `cargo test` would, and links every lib and bin.
+  # `--lib --bins` suite a plain `cargo test` would, plus three named
+  # integration suites, and links every lib and bin.
   test:
     name: Test + Coverage
     needs: changes
@@ -95,7 +96,13 @@ jobs:
         # Ratchet, not the target. The standard is 90%; this number tracks
         # where the workspace actually is and only ever moves up, so coverage
         # can never silently regress while we climb.
-        run: cargo llvm-cov --workspace --lib --bins --no-fail-fast --fail-under-lines 82.5 --lcov --output-path lcov.info
+        # The three `--test` targets are the integration suites that guard
+        # the daemon's skill records, the `borg skills pin` round trip and the
+        # CLI's no-direct-database rule; unit tests alone cannot see those.
+        run: >-
+          cargo llvm-cov --workspace --lib --bins
+          --test admin_extensions_rpcs --test skills_pin_cli --test grpc_client_smoke
+          --no-fail-fast --fail-under-lines 82.5 --lcov --output-path lcov.info
       - name: Coverage total
         # The ratchet can only be raised by someone who can see the number,
         # and the lcov run above prints none. Reads the profile data that run

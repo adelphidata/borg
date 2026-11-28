@@ -470,9 +470,22 @@ Model:
   surfaces a `Warn` naming the affected skill(s) with the hint
   `review content for supply-chain tampering`.
 
-Uninstalling a skill is a manual operation today (`rm -rf`); call
-`db.forget_skill_audit(name)` if you need a reinstall to be treated as
-first-seen rather than modified.
+A write Borg makes itself is not tampering, so each one updates the
+stored hash as it lands: a save from the app, and the agent's
+`apply_patch` with `target: skills`. Only a change made outside Borg (an
+editor, a script, a sync tool) is reported. Deleting a skill in the app,
+or by an agent patch that removes its `SKILL.md`, removes the row, so a
+later skill of the same name is first-seen. A folder removed by hand
+(`rm -rf`) leaves its row behind; it is replaced when a skill of that
+name is next made, in the app or by the agent.
+
+An agent patch moves the stored hash only when the skill still matched
+it before the patch. A skill that was changed outside Borg and then
+patched by the agent is still reported.
+
+The same row records who made the skill (`origin`: `user` or `learned`),
+how often the agent changed it (`patch_count`), and whether it is pinned.
+See [Skills](skills.md#learned-skills-and-pins).
 
 The helper that drives this is
 `cortex::skill_security::audit_user_skills(&db, &dir)` — it records

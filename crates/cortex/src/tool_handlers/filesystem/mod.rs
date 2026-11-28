@@ -18,6 +18,7 @@ mod document;
 mod listing;
 mod patch;
 mod read;
+mod skill_patch;
 
 #[cfg(test)]
 pub(crate) use blocked::test_home;
@@ -29,8 +30,9 @@ pub use completion::{complete_paths, PathSuggestion, MAX_PATH_SUGGESTIONS};
 pub use listing::{handle_list_dir, handle_list_dir_with_context};
 pub use patch::{
     handle_apply_patch, handle_apply_patch_unified, handle_apply_patch_unified_with_context,
-    handle_apply_patch_with_context, handle_apply_skill_patch, handle_create_channel,
+    handle_apply_patch_with_context, handle_create_channel,
 };
+pub use skill_patch::handle_apply_skill_patch;
 // Re-exported for the concurrency planner in `crate::tool::effects`, which must
 // reserve exactly the paths these markers cause this handler to write.
 pub(crate) use patch::PATCH_DSL_MARKERS;
