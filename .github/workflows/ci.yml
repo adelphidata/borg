@@ -102,7 +102,7 @@ jobs:
         run: >-
           cargo llvm-cov --workspace --lib --bins
           --test admin_extensions_rpcs --test skills_pin_cli --test grpc_client_smoke
-          --no-fail-fast --fail-under-lines 82.5 --lcov --output-path lcov.info
+          --no-fail-fast --fail-under-lines 83 --lcov --output-path lcov.info
       - name: Coverage total
         # The ratchet can only be raised by someone who can see the number,
         # and the lcov run above prints none. Reads the profile data that run
