@@ -19,8 +19,8 @@ use cortex::db::Database;
 use protocols::admin::admin_client::AdminClient;
 use protocols::admin::admin_server::AdminServer;
 use protocols::admin::{
-    Empty, McpServerPut, McpServerRef, McpServerSpec, SkillEnabledMutation, SkillPut, SkillRef,
-    SkillSecret, SkillToolInstall,
+    Empty, McpServerPut, McpServerRef, McpServerSpec, SkillEnabledMutation, SkillPinnedMutation,
+    SkillPut, SkillRef, SkillSecret, SkillToolInstall,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -497,6 +497,369 @@ async fn skill_rpcs_catalog_create_read_toggle_and_delete() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::NotFound);
+}
+
+fn skill_md(name: &str, line: &str) -> String {
+    format!("---\nname: {name}\ndescription: A test skill.\n---\n\n{line}\n")
+}
+
+/// The agent's skill-patch tool, as a turn runs it.
+async fn agent_skill_patch(patch: &str) -> String {
+    cortex::tool_handlers::handle_apply_skill_patch(
+        &serde_json::json!({ "patch": patch }),
+        &cortex::config::Config::default(),
+    )
+    .await
+    .expect("skill patch")
+}
+
+async fn skill_row(db: &Database, name: &str) -> Option<cortex::db::SkillAuditRow> {
+    db.list_skill_audit()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == name)
+}
+
+/// The names the health check's tamper audit reports as changed outside Borg.
+async fn tampered(db: &Database, skills_root: &Path) -> Vec<String> {
+    cortex::security::skill::audit_user_skills(db, skills_root)
+        .await
+        .into_iter()
+        .filter(cortex::security::skill::SkillAuditFinding::is_modified)
+        .map(|f| f.name)
+        .collect()
+}
+
+/// Every write Borg makes to a skill is one the health check expects, the
+/// catalog says who made a skill, and a pin stops the agent — not the user.
+#[tokio::test]
+async fn skill_records_follow_saves_pins_and_who_made_the_skill() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = start_harness().await;
+    let mut admin = AdminClient::new(channel(&h.socket).await);
+    let db = Database::open().await.unwrap();
+    let skills_root = h.tmp.path().join("skills");
+
+    // A save through the app is recorded as the user's, and a second save
+    // is not "modified since last load".
+    let saved = admin
+        .put_skill(SkillPut {
+            name: "trip-log".into(),
+            content: skill_md("trip-log", "Step one."),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let entry = saved.entry.unwrap();
+    assert_eq!(entry.source, "user");
+    assert!(!entry.pinned);
+    let row = skill_row(&db, "trip-log")
+        .await
+        .expect("a row after a save");
+    assert_eq!(row.origin, cortex::db::SkillOrigin::User);
+    admin
+        .put_skill(SkillPut {
+            name: "trip-log".into(),
+            content: skill_md("trip-log", "Step one, edited."),
+        })
+        .await
+        .unwrap();
+    assert!(tampered(&db, &skills_root).await.is_empty());
+
+    // Pinned: the agent's patch is refused and the file is untouched. The
+    // user's own save still goes through, and keeps the pin.
+    let pinned = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "trip-log".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pinned.entry.unwrap().pinned);
+    let edit = "*** Begin Patch\n*** Update File: trip-log/SKILL.md\n@@\n-Step one, edited.\n+Step one, by the agent.\n*** End Patch";
+    let refused = agent_skill_patch(edit).await;
+    assert!(refused.contains("pinned the skill 'trip-log'"), "{refused}");
+    let file = skills_root.join("trip-log").join("SKILL.md");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        skill_md("trip-log", "Step one, edited.")
+    );
+    let resaved = admin
+        .put_skill(SkillPut {
+            name: "trip-log".into(),
+            content: skill_md("trip-log", "Step one, edited."),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(resaved.entry.unwrap().pinned, "a save keeps the pin");
+    let catalog = admin
+        .list_skill_catalog(Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(catalog
+        .skills
+        .iter()
+        .any(|s| s.name == "trip-log" && s.pinned));
+
+    // Unpinned: the same patch lands, counts as one agent patch, leaves the
+    // skill the user's, and is not reported as tampering.
+    let unpinned = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "trip-log".into(),
+            pinned: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!unpinned.entry.unwrap().pinned);
+    let applied = agent_skill_patch(edit).await;
+    assert!(applied.contains("applied successfully"), "{applied}");
+    let row = skill_row(&db, "trip-log").await.unwrap();
+    assert_eq!(row.patch_count, 1);
+    assert_eq!(row.origin, cortex::db::SkillOrigin::User);
+    assert!(tampered(&db, &skills_root).await.is_empty());
+    let detail = admin
+        .get_skill(SkillRef {
+            name: "trip-log".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(detail.entry.unwrap().source, "user");
+
+    // A skill the agent makes is "learned" in the catalog and in the detail.
+    let made = agent_skill_patch(&format!(
+        "*** Begin Patch\n*** Add File: tide-times/SKILL.md\n{}*** End Patch",
+        skill_md("tide-times", "Look up the tide.")
+            .lines()
+            .map(|l| format!("+{l}\n"))
+            .collect::<String>()
+    ))
+    .await;
+    assert!(made.contains("applied successfully"), "{made}");
+    let catalog = admin
+        .list_skill_catalog(Empty {})
+        .await
+        .unwrap()
+        .into_inner();
+    let learned = catalog
+        .skills
+        .iter()
+        .find(|s| s.name == "tide-times")
+        .expect("the learned skill is in the catalog");
+    assert_eq!(learned.source, "learned");
+    let detail = admin
+        .get_skill(SkillRef {
+            name: "tide-times".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(detail.entry.unwrap().source, "learned");
+    // The user's edit of a learned skill does not make it theirs.
+    let edited = admin
+        .put_skill(SkillPut {
+            name: "tide-times".into(),
+            content: skill_md("tide-times", "Look up the tide, twice."),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(edited.entry.unwrap().source, "learned");
+
+    // A skill put on disk by hand has no record yet; a pin makes one.
+    std::fs::create_dir_all(skills_root.join("hand-made")).unwrap();
+    std::fs::write(
+        skills_root.join("hand-made").join("SKILL.md"),
+        skill_md("hand-made", "By hand."),
+    )
+    .unwrap();
+    assert!(skill_row(&db, "hand-made").await.is_none());
+    let pinned = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "hand-made".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let entry = pinned.entry.unwrap();
+    assert!(entry.pinned);
+    assert_eq!(entry.source, "user");
+    assert!(skill_row(&db, "hand-made").await.unwrap().pinned);
+    assert!(tampered(&db, &skills_root).await.is_empty());
+    // Unpinning a skill that was never recorded writes nothing and succeeds.
+    std::fs::create_dir_all(skills_root.join("loose")).unwrap();
+    std::fs::write(
+        skills_root.join("loose").join("SKILL.md"),
+        skill_md("loose", "Loose."),
+    )
+    .unwrap();
+    let loose = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "loose".into(),
+            pinned: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!loose.entry.unwrap().pinned);
+    assert!(skill_row(&db, "loose").await.is_none());
+
+    // Only the user's own skills can be pinned; an unknown name is not found.
+    let err = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "weather".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let err = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "typo".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+    let err = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: " ".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // A deleted skill takes its record with it: a new skill of the same
+    // name is neither pinned nor "learned" by inheritance.
+    admin
+        .delete_skill(SkillRef {
+            name: "hand-made".into(),
+        })
+        .await
+        .unwrap();
+    assert!(skill_row(&db, "hand-made").await.is_none());
+    admin
+        .delete_skill(SkillRef {
+            name: "tide-times".into(),
+        })
+        .await
+        .unwrap();
+    let again = admin
+        .put_skill(SkillPut {
+            name: "tide-times".into(),
+            content: skill_md("tide-times", "Mine now."),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(again.entry.unwrap().source, "user");
+}
+
+/// A record describes the skill that is on disk now, under the name its
+/// folder has. Two ways that used to go wrong: a skill made in the app took
+/// over the row of a skill that had been removed by hand, and a pin landed
+/// on the folder *called* a name and not on the skill that declares it.
+#[tokio::test]
+async fn a_record_belongs_to_the_skill_on_disk() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = start_harness().await;
+    let mut admin = AdminClient::new(channel(&h.socket).await);
+    let db = Database::open().await.unwrap();
+    let skills_root = h.tmp.path().join("skills");
+
+    // The agent makes a skill, the user pins it, then removes the folder by
+    // hand. The row stays behind: learned and pinned.
+    let made = agent_skill_patch(&format!(
+        "*** Begin Patch\n*** Add File: ghost/SKILL.md\n{}*** End Patch",
+        skill_md("ghost", "Made by the agent.")
+            .lines()
+            .map(|l| format!("+{l}\n"))
+            .collect::<String>()
+    ))
+    .await;
+    assert!(made.contains("applied successfully"), "{made}");
+    admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "ghost".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(skills_root.join("ghost")).unwrap();
+    let stale = skill_row(&db, "ghost").await.expect("the row stays behind");
+    assert!(stale.pinned);
+    assert_eq!(stale.origin, cortex::db::SkillOrigin::Learned);
+
+    // A skill of that name made in the app is the user's and is not pinned.
+    let entry = admin
+        .put_skill(SkillPut {
+            name: "ghost".into(),
+            content: skill_md("ghost", "Made by the user."),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .entry
+        .unwrap();
+    assert_eq!(entry.source, "user");
+    assert!(!entry.pinned);
+    let row = skill_row(&db, "ghost").await.unwrap();
+    assert_eq!(row.origin, cortex::db::SkillOrigin::User);
+    assert_eq!(row.patch_count, 0);
+
+    // Folder `shown` holds the skill that declares `hidden`; folder `plain`
+    // holds the one that declares `shown`. A pin of `shown` is a pin of the
+    // skill named `shown`: the row is the folder `plain`, and `hidden` stays
+    // unpinned.
+    for (folder, declared) in [("shown", "hidden"), ("plain", "shown")] {
+        std::fs::create_dir_all(skills_root.join(folder)).unwrap();
+        std::fs::write(
+            skills_root.join(folder).join("SKILL.md"),
+            skill_md(declared, "Steps."),
+        )
+        .unwrap();
+    }
+    let pinned = admin
+        .set_skill_pinned(SkillPinnedMutation {
+            name: "shown".into(),
+            pinned: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(pinned.entry.unwrap().pinned);
+    assert!(
+        skill_row(&db, "plain")
+            .await
+            .expect("row for `plain`")
+            .pinned
+    );
+    assert!(skill_row(&db, "shown").await.is_none());
+    let hidden = admin
+        .get_skill(SkillRef {
+            name: "hidden".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!hidden.entry.unwrap().pinned);
+    // The pin holds for the folder the agent would have to patch.
+    let refused =
+        agent_skill_patch("*** Begin Patch\n*** Add File: plain/notes.txt\n+x\n*** End Patch")
+            .await;
+    assert!(refused.contains("pinned the skill 'plain'"), "{refused}");
+    assert!(tampered(&db, &skills_root).await.is_empty());
 }
 
 #[tokio::test]

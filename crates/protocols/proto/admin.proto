@@ -63,6 +63,9 @@ service Admin {
   rpc PutSkill(SkillPut) returns (SkillDetail);
   rpc DeleteSkill(SkillRef) returns (Empty);
   rpc SetSkillEnabled(SkillEnabledMutation) returns (SkillDetail);
+  // Pin or unpin one of the user's own skills. The agent does not change a
+  // pinned skill; the user still can.
+  rpc SetSkillPinned(SkillPinnedMutation) returns (SkillDetail);
   // Put a binary a built-in skill needs on this machine with the package
   // manager its frontmatter names (brew or npm; never apt, which needs a
   // sudo password). Slow: a brew install can take minutes.
@@ -812,7 +815,8 @@ message SkillList { repeated SkillEntry skills = 1; }
 message SkillCatalogEntry {
   string name = 1;
   string description = 2;
-  // "builtin" | "user" | "project".
+  // "builtin" | "user" | "project" | "learned". A learned skill is a user
+  // skill the agent made; it lives and behaves like any other user skill.
   string source = 3;
   // Enabled by config (or by default). A disabled skill is never loaded.
   bool enabled = 4;
@@ -827,6 +831,8 @@ message SkillCatalogEntry {
   // What it still needs before it can run on this machine, probed on every
   // read. Empty when nothing is missing.
   repeated SkillNeed needs = 9;
+  // The agent may not change it. Only a user or learned skill can be pinned.
+  bool pinned = 10;
 }
 // One requirement a skill is still waiting on.
 message SkillNeed {
@@ -875,6 +881,10 @@ message SkillSecret {
 message SkillEnabledMutation {
   string name = 1;
   bool enabled = 2;
+}
+message SkillPinnedMutation {
+  string name = 1;
+  bool pinned = 2;
 }
 
 // MCP servers (Borg as client).

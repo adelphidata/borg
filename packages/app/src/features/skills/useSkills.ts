@@ -5,8 +5,17 @@ import { useMutation, useQuery, type QueryResult } from "../../lib/useDaemon";
 export const SOURCE_WORDS: Record<string, string> = {
   builtin: "Built in",
   user: "Yours",
+  learned: "Learned",
   project: "From this project",
 };
+
+/**
+ * A skill in your own skills folder: one you wrote, or one Borg learned.
+ * Only these can be edited, deleted or pinned here.
+ */
+export function isOwnSkill(source: string): boolean {
+  return source === "user" || source === "learned";
+}
 
 /** A starting point for a new skill: the frontmatter the loader requires. */
 export function skillTemplate(name: string): string {
@@ -59,6 +68,8 @@ export function frontmatterName(content: string): string | undefined {
 export interface Skills {
   query: QueryResult<admin.SkillCatalogEntry[]>;
   setEnabled: (name: string, enabled: boolean) => Promise<unknown>;
+  /** A pinned skill is one Borg does not change. */
+  setPinned: (name: string, pinned: boolean) => Promise<unknown>;
   save: (name: string, content: string) => Promise<admin.SkillDetail | undefined>;
   remove: (name: string) => Promise<unknown>;
   error: string | undefined;
@@ -79,6 +90,10 @@ export function useSkills(deps: unknown[] = []): Skills {
     (borg, vars: { name: string; enabled: boolean }) => borg.admin.setSkillEnabled(vars),
     refresh,
   );
+  const pin = useMutation(
+    (borg, vars: { name: string; pinned: boolean }) => borg.admin.setSkillPinned(vars),
+    refresh,
+  );
   const put = useMutation(
     (borg, vars: { name: string; content: string }) => borg.admin.putSkill(vars),
     refresh,
@@ -88,11 +103,13 @@ export function useSkills(deps: unknown[] = []): Skills {
   return {
     query,
     setEnabled: (name, enabled) => toggle.run({ name, enabled }),
+    setPinned: (name, pinned) => pin.run({ name, pinned }),
     save: (name, content) => put.run({ name, content }),
     remove: (name) => del.run(name),
-    error: (toggle.error ?? put.error ?? del.error)?.message,
+    error: (toggle.error ?? pin.error ?? put.error ?? del.error)?.message,
     resetError: () => {
       toggle.reset();
+      pin.reset();
       put.reset();
       del.reset();
     },

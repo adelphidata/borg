@@ -57,23 +57,41 @@ pub fn user_skill_dir(root: &Path, name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let direct = root.join(name);
-    if direct.join("SKILL.md").is_file() {
-        return Some(direct);
-    }
-    let entries = std::fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let Ok(content) = std::fs::read_to_string(dir.join("SKILL.md")) else {
-            continue;
+    let entries: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let declares = |dir: &Path| {
+        std::fs::read_to_string(dir.join("SKILL.md"))
+            .ok()
+            .and_then(|content| parse_skill_md(&content).ok())
+            .is_some_and(|(manifest, _)| manifest.name == name)
+    };
+    // The folder called `name`, under the spelling the disk has. A
+    // filesystem that folds case answers for `Trip-Log` when the folder is
+    // `trip-log`; Borg's skill records are keyed by the folder's real name,
+    // so the real name is what a caller must get.
+    let folder = root.join(name).join("SKILL.md").is_file().then(|| {
+        let called = |same: fn(&str, &str) -> bool| {
+            entries.iter().find(|dir| {
+                dir.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| same(n, name))
+            })
         };
-        if let Ok((manifest, _)) = parse_skill_md(&content) {
-            if manifest.name == name {
-                return Some(dir);
-            }
-        }
+        called(|a, b| a == b)
+            .or_else(|| called(str::eq_ignore_ascii_case))
+            .cloned()
+            .unwrap_or_else(|| root.join(name))
+    });
+    // The skill is the folder that declares the name. A folder merely
+    // called `name` may hold a skill that declares another one, so it
+    // answers only when no folder declares `name`.
+    if let Some(dir) = folder.as_ref().filter(|dir| declares(dir)) {
+        return Some(dir.clone());
     }
-    None
+    entries.iter().find(|dir| declares(dir)).cloned().or(folder)
 }
 
 /// Raw `SKILL.md` text for `name`: the embedded copy for a bundled skill, the
@@ -198,6 +216,46 @@ mod tests {
         std::fs::write(tmp.path().join("SKILL.md"), "---\nname: ..\n---\n").unwrap();
         assert_eq!(user_skill_dir(tmp.path(), ".."), None);
         assert_eq!(user_skill_dir(tmp.path(), "../folder-name"), None);
+    }
+
+    /// Folder `b` holds a skill that declares `c`; folder `a` holds the one
+    /// that declares `b`. Asked for `b`, the answer is the skill named `b`,
+    /// not the folder called `b`: a pin or a delete of `b` would otherwise
+    /// land on `c`.
+    #[test]
+    fn a_folder_that_declares_another_name_does_not_shadow_the_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (folder, declared) in [("a", "b"), ("b", "c")] {
+            let dir = tmp.path().join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {declared}\ndescription: d\n---\nbody"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(user_skill_dir(tmp.path(), "b"), Some(tmp.path().join("a")));
+        assert_eq!(user_skill_dir(tmp.path(), "c"), Some(tmp.path().join("b")));
+        // No folder declares `a`, so the folder called `a` answers.
+        assert_eq!(user_skill_dir(tmp.path(), "a"), Some(tmp.path().join("a")));
+    }
+
+    /// The answer carries the folder's name as the disk spells it. On a
+    /// filesystem that folds case `Trip-Log` reaches the folder `trip-log`;
+    /// on one that does not, there is no such skill. Never `root/Trip-Log`
+    /// for a folder that is `trip-log`.
+    #[test]
+    fn a_folder_reached_in_another_case_is_named_as_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("trip-log");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "not a skill file").unwrap();
+
+        let found = user_skill_dir(tmp.path(), "Trip-Log");
+
+        let folds = tmp.path().join("TRIP-LOG").exists();
+        assert_eq!(found, folds.then_some(dir));
     }
 
     #[test]

@@ -17,6 +17,7 @@ const skill = (over: Record<string, unknown> = {}) => ({
   category: "developer",
   defaultEnabled: true,
   needs: [],
+  pinned: false,
   ...over,
 });
 
@@ -176,6 +177,20 @@ describe("SkillsSection", () => {
     expect(screen.queryByLabelText("Delete browser")).toBeNull();
   });
 
+  it("marks a skill Borg learned and lets you delete it like your own", async () => {
+    const daemon = fakeDaemon(
+      catalog([mine(), mine({ name: "tide-times", description: "Tides.", source: "learned" })]),
+    );
+    mount(daemon);
+    await waitFor(() => expect(fold("Custom")).toBeTruthy());
+    click(fold("Custom"));
+    const row = screen.getByText("tide-times").closest("div.group") as HTMLElement;
+    expect(within(row).getByText("Learned")).toBeTruthy();
+    expect(within(row).queryByText("Yours")).toBeNull();
+    expect(screen.getByLabelText("Delete tide-times")).toBeTruthy();
+    expect(screen.getByLabelText("Delete release-notes")).toBeTruthy();
+  });
+
   it("turns a skill off and on through the daemon", async () => {
     const daemon = fakeDaemon({
       ...catalog([skill()]),
@@ -292,7 +307,84 @@ describe("SkillDetailPage for a skill of yours", () => {
   });
 });
 
+describe("SkillDetailPage, pinning", () => {
+  it("pins a skill of yours through the daemon", async () => {
+    const daemon = fakeDaemon({
+      ...catalog([mine()]),
+      ...detail(mine()),
+      SetSkillPinned: { entry: mine({ pinned: true }), content: CONTENT, path: "" },
+    });
+    mount(daemon, "/connections/skills/release-notes");
+    const pin = await screen.findByRole("switch", { name: "Pin release-notes" });
+    expect(pin.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("Yours")).toBeTruthy();
+    expect(screen.getByText("Borg does not change a pinned skill. You still can.")).toBeTruthy();
+    click(pin);
+    await waitFor(() =>
+      expect(daemon.calls.find((c) => c.method === "SetSkillPinned")?.request).toEqual({
+        name: "release-notes",
+        pinned: true,
+      }),
+    );
+  });
+
+  it("shows a pinned skill as pinned, still editable, and unpins it", async () => {
+    const pinned = mine({ pinned: true });
+    const daemon = fakeDaemon({
+      ...catalog([pinned]),
+      ...detail(pinned),
+      SetSkillPinned: { entry: mine(), content: CONTENT, path: "" },
+    });
+    mount(daemon, "/connections/skills/release-notes");
+    const pin = await screen.findByRole("switch", { name: "Pin release-notes" });
+    expect(pin.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Yours · pinned")).toBeTruthy();
+    // The pin stops Borg, not you: the editor is still there.
+    expect(screen.getByLabelText("SKILL.md")).toBeTruthy();
+    click(pin);
+    await waitFor(() =>
+      expect(daemon.calls.find((c) => c.method === "SetSkillPinned")?.request).toEqual({
+        name: "release-notes",
+        pinned: false,
+      }),
+    );
+  });
+
+  it("shows a refused pin inline", async () => {
+    const daemon = fakeDaemon({
+      ...catalog([mine()]),
+      ...detail(mine()),
+      SetSkillPinned: new BorgError(GrpcStatus.Internal, "skill records are locked"),
+    });
+    mount(daemon, "/connections/skills/release-notes");
+    click(await screen.findByRole("switch", { name: "Pin release-notes" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toMatch(/skill records are locked/),
+    );
+  });
+
+  it("treats a skill Borg learned as yours to edit, pin and delete", async () => {
+    const learned = mine({ source: "learned" });
+    const daemon = fakeDaemon({ ...catalog([learned]), ...detail(learned) });
+    mount(daemon, "/connections/skills/release-notes");
+    await waitFor(() => expect(screen.getByLabelText("SKILL.md")).toBeTruthy());
+    expect(screen.getByText("Learned")).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Pin release-notes" })).toBeTruthy();
+    expect(screen.getByText("Delete this skill")).toBeTruthy();
+  });
+});
+
 describe("SkillDetailPage for a built-in", () => {
+  it("has no pin: Borg cannot change a built-in in the first place", async () => {
+    const daemon = fakeDaemon({
+      ...catalog([skill()]),
+      ...detail(skill(), "---\nname: git\n---\nUse git.", ""),
+    });
+    mount(daemon, "/connections/skills/git");
+    await waitFor(() => expect(screen.getByText("Copy to a new skill")).toBeTruthy());
+    expect(screen.queryByRole("switch", { name: "Pin git" })).toBeNull();
+  });
+
   it("shows the file read-only and offers a copy under a new name", async () => {
     const daemon = fakeDaemon({
       ...catalog([skill()]),

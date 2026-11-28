@@ -1044,6 +1044,13 @@ impl Admin for AdminSvc {
         extensions::set_skill_enabled(self, req).await
     }
 
+    async fn set_skill_pinned(
+        &self,
+        req: Request<protocols::admin::SkillPinnedMutation>,
+    ) -> Result<Response<protocols::admin::SkillDetail>, TStatus> {
+        extensions::set_skill_pinned(req).await
+    }
+
     async fn install_skill_tool(
         &self,
         req: Request<protocols::admin::SkillToolInstall>,

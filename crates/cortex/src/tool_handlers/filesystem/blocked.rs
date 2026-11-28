@@ -460,6 +460,32 @@ pub fn is_control_plane_read_denied(path: &std::path::Path, home: &std::path::Pa
     control_plane_match(path, home, READ_ONLY_FILES, READ_ONLY_TREES)
 }
 
+/// `path` is inside the user's skills folder (`$BORG_HOME/skills`), after
+/// links and `..` are resolved, compared with the case folding the
+/// control-plane checks use.
+///
+/// The folder is not control-plane data — the agent may write skills — but
+/// it has one door: the skills branch of `apply_patch`, which checks pins,
+/// judges the patched skill and records the write. A write that reaches the
+/// folder by its filesystem path would skip all three.
+pub(crate) fn is_in_skills_dir(path: &std::path::Path) -> bool {
+    let skills = match crate::config::Config::skills_dir() {
+        Ok(skills) => skills,
+        Err(e) => {
+            // No data dir: there is no skills folder to protect, and the
+            // skills branch itself cannot run either.
+            tracing::warn!(error = %e, "skills folder does not resolve; its write rule is off");
+            return false;
+        }
+    };
+    // Both sides the same way, so a folder that does not exist yet under a
+    // symlinked parent still compares equal to a path into it.
+    starts_with_ignoring_case(
+        &canonicalize_write_target(path),
+        &canonicalize_write_target(&skills),
+    )
+}
+
 /// `path` is one of Borg's own control-plane files, for a write or for a
 /// read. The check for a tool that does both to its targets: `apply_patch`
 /// reads what it updates, and its `Move to` carries a file's bytes to a place

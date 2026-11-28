@@ -40,7 +40,7 @@ pub use invocation::maybe_extract_apply_patch_from_shell;
 use anyhow::Result;
 use std::path::Path;
 
-pub use apply::{AffectedPaths, ApplyPatchResult};
+pub use apply::{AffectedPaths, ApplyPatchResult, PlannedFile, PlannedPatch};
 pub use parser::ParseMode;
 pub use streaming_parser::{StreamEvent, StreamingPatchParser};
 
@@ -64,6 +64,14 @@ pub fn apply_patch_to_dir_with_mode(
 ) -> Result<ApplyPatchResult> {
     let patch = parser::parse_patch_with_mode(patch_text, mode)?;
     apply::apply_patch(&patch, base_dir)
+}
+
+/// Parse a patch and check it against `base_dir` without writing: the caller
+/// reads what the patch would leave on disk, then commits the plan or drops
+/// it. Same parse mode as [`apply_patch_to_dir`].
+pub fn plan_patch_in_dir(patch_text: &str, base_dir: &Path) -> Result<PlannedPatch> {
+    let patch = parser::parse_patch_with_mode(patch_text, ParseMode::Lenient)?;
+    apply::plan_patch(&patch, base_dir)
 }
 
 /// Every filesystem path a patch would touch, in the order the applicator

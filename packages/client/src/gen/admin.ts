@@ -732,7 +732,10 @@ export interface SkillList {
 export interface SkillCatalogEntry {
   name: string;
   description: string;
-  /** "builtin" | "user" | "project". */
+  /**
+   * "builtin" | "user" | "project" | "learned". A learned skill is a user
+   * skill the agent made; it lives and behaves like any other user skill.
+   */
   source: string;
   /** Enabled by config (or by default). A disabled skill is never loaded. */
   enabled: boolean;
@@ -751,6 +754,8 @@ export interface SkillCatalogEntry {
    * read. Empty when nothing is missing.
    */
   needs: SkillNeed[];
+  /** The agent may not change it. Only a user or learned skill can be pinned. */
+  pinned: boolean;
 }
 
 /** One requirement a skill is still waiting on. */
@@ -822,6 +827,11 @@ export interface SkillSecret {
 export interface SkillEnabledMutation {
   name: string;
   enabled: boolean;
+}
+
+export interface SkillPinnedMutation {
+  name: string;
+  pinned: boolean;
 }
 
 /** MCP servers (Borg as client). */
@@ -9939,6 +9949,7 @@ function createBaseSkillCatalogEntry(): SkillCatalogEntry {
     category: "",
     defaultEnabled: false,
     needs: [],
+    pinned: false,
   };
 }
 
@@ -9970,6 +9981,9 @@ export const SkillCatalogEntry: MessageFns<SkillCatalogEntry> = {
     }
     for (const v of message.needs) {
       SkillNeed.encode(v!, writer.uint32(74).fork()).join();
+    }
+    if (message.pinned !== false) {
+      writer.uint32(80).bool(message.pinned);
     }
     return writer;
   },
@@ -10059,6 +10073,14 @@ export const SkillCatalogEntry: MessageFns<SkillCatalogEntry> = {
             message.needs.push(SkillNeed.decode(reader, reader.uint32()));
             continue;
           }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.pinned = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -10086,6 +10108,7 @@ export const SkillCatalogEntry: MessageFns<SkillCatalogEntry> = {
         ? globalThis.Boolean(object.default_enabled)
         : false,
       needs: globalThis.Array.isArray(object?.needs) ? object.needs.map((e: any) => SkillNeed.fromJSON(e)) : [],
+      pinned: isSet(object.pinned) ? globalThis.Boolean(object.pinned) : false,
     };
   },
 
@@ -10118,6 +10141,9 @@ export const SkillCatalogEntry: MessageFns<SkillCatalogEntry> = {
     if (message.needs?.length) {
       obj.needs = message.needs.map((e) => SkillNeed.toJSON(e));
     }
+    if (message.pinned !== false) {
+      obj.pinned = message.pinned;
+    }
     return obj;
   },
 
@@ -10135,6 +10161,7 @@ export const SkillCatalogEntry: MessageFns<SkillCatalogEntry> = {
     message.category = object.category ?? "";
     message.defaultEnabled = object.defaultEnabled ?? false;
     message.needs = object.needs?.map((e) => SkillNeed.fromPartial(e)) || [];
+    message.pinned = object.pinned ?? false;
     return message;
   },
 };
@@ -10936,6 +10963,91 @@ export const SkillEnabledMutation: MessageFns<SkillEnabledMutation> = {
     const message = createBaseSkillEnabledMutation();
     message.name = object.name ?? "";
     message.enabled = object.enabled ?? false;
+    return message;
+  },
+};
+
+function createBaseSkillPinnedMutation(): SkillPinnedMutation {
+  return { name: "", pinned: false };
+}
+
+export const SkillPinnedMutation: MessageFns<SkillPinnedMutation> = {
+  encode(message: SkillPinnedMutation, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.name !== "") {
+      writer.uint32(10).string(message.name);
+    }
+    if (message.pinned !== false) {
+      writer.uint32(16).bool(message.pinned);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SkillPinnedMutation {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseSkillPinnedMutation();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.name = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.pinned = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): SkillPinnedMutation {
+    return {
+      name: isSet(object.name) ? globalThis.String(object.name) : "",
+      pinned: isSet(object.pinned) ? globalThis.Boolean(object.pinned) : false,
+    };
+  },
+
+  toJSON(message: SkillPinnedMutation): unknown {
+    const obj: any = {};
+    if (message.name !== "") {
+      obj.name = message.name;
+    }
+    if (message.pinned !== false) {
+      obj.pinned = message.pinned;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<SkillPinnedMutation>, I>>(base?: I): SkillPinnedMutation {
+    return SkillPinnedMutation.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<SkillPinnedMutation>, I>>(object: I): SkillPinnedMutation {
+    const message = createBaseSkillPinnedMutation();
+    message.name = object.name ?? "";
+    message.pinned = object.pinned ?? false;
     return message;
   },
 };
@@ -21000,6 +21112,18 @@ export const AdminDefinition = {
     setSkillEnabled: {
       name: "SetSkillEnabled",
       requestType: SkillEnabledMutation as typeof SkillEnabledMutation,
+      requestStream: false,
+      responseType: SkillDetail as typeof SkillDetail,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * Pin or unpin one of the user's own skills. The agent does not change a
+     * pinned skill; the user still can.
+     */
+    setSkillPinned: {
+      name: "SetSkillPinned",
+      requestType: SkillPinnedMutation as typeof SkillPinnedMutation,
       requestStream: false,
       responseType: SkillDetail as typeof SkillDetail,
       responseStream: false,

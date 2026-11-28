@@ -195,7 +195,7 @@ enum Commands {
         #[command(subcommand)]
         action: Option<PairingAction>,
     },
-    /// List, show, enable, or disable agent skills
+    /// List, show, enable, disable, pin, or unpin agent skills
     Skills {
         #[command(subcommand)]
         action: Option<commands::skills::SkillsAction>,
@@ -2016,6 +2016,25 @@ mod tests {
             }) => assert_eq!(name, "docker"),
             _ => panic!("Expected Skills Disable"),
         }
+    }
+
+    #[test]
+    fn test_parse_skills_pin_unpin() {
+        let cli = Cli::try_parse_from(["borg", "skills", "pin", "trip-log"]).unwrap();
+        match cli.command {
+            Some(Commands::Skills {
+                action: Some(commands::skills::SkillsAction::Pin { name }),
+            }) => assert_eq!(name, "trip-log"),
+            _ => panic!("Expected Skills Pin"),
+        }
+        let cli = Cli::try_parse_from(["borg", "skills", "unpin", "trip-log"]).unwrap();
+        match cli.command {
+            Some(Commands::Skills {
+                action: Some(commands::skills::SkillsAction::Unpin { name }),
+            }) => assert_eq!(name, "trip-log"),
+            _ => panic!("Expected Skills Unpin"),
+        }
+        assert!(Cli::try_parse_from(["borg", "skills", "pin"]).is_err());
     }
 
     #[test]

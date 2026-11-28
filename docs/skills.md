@@ -68,6 +68,38 @@ User-created skills live at `~/.borg/skills/<name>/SKILL.md`. The agent creates 
 
 User skills must use a unique name. Built-in name collisions are rejected by the loader.
 
+### Learned skills and pins
+
+Borg records who made each user skill. A skill the agent wrote is **learned**; one you wrote, or one that was already on disk, is **yours**. The app shows "Learned" beside a skill the agent made. The record is a database row, not the skill's frontmatter: the agent can write the file, so the file cannot be the proof.
+
+- Who made the skill fixes the record. Your edit of a learned skill leaves it learned; an agent patch of your skill leaves it yours.
+- A skill the agent renames (moves its `SKILL.md` to a new folder) keeps its record.
+- A skill that is made starts its record over. A row left by a folder you removed by hand does not make the new skill learned or pinned.
+
+A **pinned** skill is one the agent does not change. Its patch is refused with a message that tells it to ask you, and the agent's shell refuses `borg skills pin` and `borg skills unpin`. You can still edit a pinned skill in the app or in an editor.
+
+```sh
+borg skills pin <name>
+borg skills unpin <name>
+```
+
+In the app: Connections → the skill → Pin. Only skills in `~/.borg/skills/` can be pinned; the agent cannot change a built-in at all.
+
+A pin is a rule for Borg's own tools, not a sandbox boundary. The agent's shell can write files your account can write. A change made that way is a change made outside Borg, and `borg doctor` reports it.
+
+### What the agent may write
+
+The skills folder has one door for the agent's patch tool: `apply_patch` with `target: skills`. A patch that names the folder by its filesystem path is refused. A patch through the door is checked before anything is written:
+
+1. **Paths.** Plain relative paths under the skills folder, each inside a skill's folder; no built-in skill's folder.
+2. **Spelling.** Plain names joined by `/`: no empty, `.` or `..` part, no `\`, no name that ends in a dot or a space. ASCII names only. `SKILL.md` and `references` are spelled exactly so. A name that is on disk is spelled as the disk spells it, and one patch does not spell a name two ways. A name must mean one file on every filesystem, or the check below could judge one file while another is loaded.
+3. **Pin.** No file of a pinned skill. A pin is matched by the folder's exact name.
+4. **Result.** Borg works out what the skill would be after the patch (`SKILL.md` and `references/*.md`) and runs the loader's prompt-injection scan on that. A high-risk result is refused and nothing is written: the loader would never load it. A result that is only flagged is written, and loads inside a warning wrapper as before. If Borg cannot read the skill to judge it, nothing is written.
+
+Skill patches run one at a time, so two patches cannot each pass alone and together make a skill that would be refused.
+
+After the write, Borg records the new content hash, so `borg doctor` does not report its own change as tampering (see [Skill tamper audit](self-healing.md#skill-tamper-audit)). The hash moves only when the skill was unchanged since the last record: an agent patch on top of a change made outside Borg does not hide that change.
+
 ## Project skills
 
 A repository can ship its own skills, so instructions for working on that repo

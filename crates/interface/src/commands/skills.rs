@@ -20,6 +20,16 @@ pub(crate) enum SkillsAction {
         /// Skill name
         name: String,
     },
+    /// Pin one of your own skills: Borg stops changing it (you still can)
+    Pin {
+        /// Skill name
+        name: String,
+    },
+    /// Unpin a skill, so Borg may change it again
+    Unpin {
+        /// Skill name
+        name: String,
+    },
     /// Show which bundled skills you've modified on disk (no name), or diff one
     /// bundled skill against your `~/.borg/skills/<name>/SKILL.md` copy.
     Diff {
@@ -34,7 +44,28 @@ pub(crate) async fn dispatch_skills(action: Option<SkillsAction>) -> Result<()> 
         Some(SkillsAction::Show { name }) => run_show(&name).await,
         Some(SkillsAction::Enable { name }) => run_set_enabled(&name, true).await,
         Some(SkillsAction::Disable { name }) => run_set_enabled(&name, false).await,
+        Some(SkillsAction::Pin { name }) => run_set_pinned(&name, true).await,
+        Some(SkillsAction::Unpin { name }) => run_set_pinned(&name, false).await,
         Some(SkillsAction::Diff { name }) => run_diff(name.as_deref()).await,
+    }
+}
+
+/// `skills pin` / `skills unpin`. The pin lives in the daemon's skill
+/// records, so this asks the daemon; it prints the state the daemon reports,
+/// not the one that was asked for.
+async fn run_set_pinned(name: &str, pinned: bool) -> Result<()> {
+    let mut client = crate::daemon_client::connect_or_spawn().await?;
+    let detail = client.set_skill_pinned(name, pinned).await?;
+    let now_pinned = detail.entry.is_some_and(|entry| entry.pinned);
+    println!("{}", pinned_line(name, now_pinned));
+    Ok(())
+}
+
+fn pinned_line(name: &str, pinned: bool) -> String {
+    if pinned {
+        format!("{name}: pinned. Borg does not change it; you still can.")
+    } else {
+        format!("{name}: unpinned. Borg may change it.")
     }
 }
 
@@ -187,6 +218,18 @@ async fn run_set_enabled(name: &str, enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pin_line_says_what_the_state_means() {
+        assert_eq!(
+            pinned_line("trip-log", true),
+            "trip-log: pinned. Borg does not change it; you still can."
+        );
+        assert_eq!(
+            pinned_line("trip-log", false),
+            "trip-log: unpinned. Borg may change it."
+        );
+    }
 
     #[tokio::test]
     async fn enable_unknown_skill_errors_without_writing() {

@@ -43,9 +43,10 @@ use protocols::admin::{
     ScheduledTaskRunList, ScheduledTaskUpdate, SessionArchiveMutation, SessionDetail, SessionList,
     SessionRef, SetCredentialPriorityRequest, SetCredentialPriorityResponse,
     SetCredentialStrategyRequest, SetSubprocessPinnedRequest, SettingKey, SettingMutation,
-    SettingsSnapshot, SubprocessSnapshot, Subscription, SubscriptionEvent, SubscriptionEventList,
-    SubscriptionEventsRequest, SubscriptionList, SubscriptionRef, SubscriptionStatusRequest,
-    TriggerHeartbeatRequest, TunnelStatusReply, WarningList, WebhookRef,
+    SettingsSnapshot, SkillDetail, SkillPinnedMutation, SubprocessSnapshot, Subscription,
+    SubscriptionEvent, SubscriptionEventList, SubscriptionEventsRequest, SubscriptionList,
+    SubscriptionRef, SubscriptionStatusRequest, TriggerHeartbeatRequest, TunnelStatusReply,
+    WarningList, WebhookRef,
 };
 use protocols::pki::pki_client::PkiClient;
 use protocols::pki::{
@@ -1410,6 +1411,14 @@ rpc_wrappers! {
         issue_client_token("Admin.IssueClientToken", IssueClientTokenRequest {
             label: label.to_string(),
             scopes: scopes.to_string(),
+        });
+
+    /// Pin or unpin one of the user's own skills; the agent does not change
+    /// a pinned skill.
+    admin fn set_skill_pinned(name: &str, pinned: bool) -> SkillDetail =
+        set_skill_pinned("Admin.SetSkillPinned", SkillPinnedMutation {
+            name: name.to_string(),
+            pinned,
         });
 
     /// Revoke a bearer token by label.
