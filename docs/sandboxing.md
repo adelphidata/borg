@@ -66,6 +66,8 @@ On Linux, Bubblewrap creates an isolated namespace:
 - `fs_write` paths are bind-mounted read-write
 - Network is unshared (isolated) unless `network = true`
 - A new PID namespace is created
+- Unless a grant binds `/`, the root that Bubblewrap builds and its `/dev` tree are made read-only once every mount is in place. A write to a path that no grant names fails with a read-only error; it does not succeed into a scratch filesystem that is thrown away with the namespace. `/tmp`, `/dev/shm` and the `fs_write` paths stay writable. A tool that keeps a cache under an ungranted `$HOME` needs a grant for it, as on macOS.
+- Paths that are symlinks are followed. A deny entry is masked at its real location, and also under the name of each grant that shows it by another spelling (a grant on `/home/u` where `/home` links to `/var/home`). A grant that is itself a symlink inside a bound directory is mounted on the link's target.
 
 Requires `bwrap` to be installed. On Debian/Ubuntu:
 

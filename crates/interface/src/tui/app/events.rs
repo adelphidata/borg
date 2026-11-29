@@ -341,11 +341,12 @@ impl<'a> App<'a> {
             None
         };
 
-        if let Some(idx) = thinking_idx {
+        let cell_idx = if let Some(idx) = thinking_idx {
             debug_assert!(idx >= self.cells_emitted, "mutating flushed cell at {idx}");
             if let HistoryCell::Thinking { text, .. } = &mut self.cells[idx] {
                 text.push_str(&delta);
             }
+            idx
         } else {
             // Insert thinking cell before the trailing Assistant cell so
             // text deltas continue appending to the Assistant cell at the end.
@@ -355,17 +356,22 @@ impl<'a> App<'a> {
                 } else {
                     len
                 };
-            self.cells.insert(
-                insert_pos,
-                HistoryCell::Thinking {
-                    text: delta.clone(),
-                },
-            );
-        }
+            self.cells
+                .insert(insert_pos, HistoryCell::Thinking { text: delta });
+            insert_pos
+        };
         if self.stream_status.header != "Thinking" {
             self.stream_status.set_header("Thinking");
         }
-        self.stream_status.set_details(Some(delta));
+        // The row shows the end of the whole thought so far. Fed one delta at
+        // a time it showed a word or two per event, and a delta of only
+        // whitespace emptied it, so the status area changed height and the
+        // transcript above it moved a row each time.
+        if let HistoryCell::Thinking { text, .. } = &self.cells[cell_idx] {
+            let tail =
+                super::super::history::redacted_tail(text, super::STREAM_STATUS_TAIL_WINDOW_CHARS);
+            self.stream_status.set_details(Some(tail));
+        }
     }
 
     fn handle_event_tool_executing(&mut self, name: String, args: String) {

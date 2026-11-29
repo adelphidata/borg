@@ -164,6 +164,116 @@ fn bind_covers(policy: &SandboxPolicy, target: &str) -> bool {
         .any(|p| Path::new(target).starts_with(p))
 }
 
+/// `path` with every symlink resolved.
+///
+/// An existing path is resolved as the kernel resolves it, so `link/../x` is
+/// a sibling of the link's target, not of the link. Only a path that does not
+/// exist yet falls back to [`resolve_path`], which folds `..` by name first.
+///
+/// Unix only. Elsewhere the argument list is never run, and resolving would
+/// only rewrite each path into the platform's verbatim form, so the path is
+/// returned as given.
+#[cfg(unix)]
+fn real_path(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| resolve_path(path))
+}
+
+#[cfg(not(unix))]
+fn real_path(path: &Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
+/// [`real_path`] as a string: the location a mask has to sit on to cover the
+/// content itself, whichever name led to it.
+///
+/// A real location that is not UTF-8 cannot be handed to bwrap as an
+/// argument here. The path is then left as spelled, so the entry still
+/// masks that name: no entry is dropped.
+fn physical(path: &str) -> String {
+    real_path(Path::new(path))
+        .to_str()
+        .map_or_else(|| path.to_string(), str::to_string)
+}
+
+/// Where bwrap must mount the grant `path`.
+///
+/// bwrap refuses a mount whose destination is a symlink in the new root
+/// ("Can't mount on symlink destination") and then runs nothing. So a grant
+/// that is itself a symlink — a linked project folder, `/etc/ssl/certs` on
+/// hosts that link it into `/etc/pki` — is mounted on its target when the link
+/// is in the sandbox, which is when some bind in `roots` holds the directory
+/// the link lives in. The link then leads to the mount.
+///
+/// A link no bind shows is left as spelled: bwrap makes a directory of that
+/// name and mounts on it, which keeps the spelling the command was given
+/// (its working directory, say) alive inside the sandbox. That name is then
+/// an [`Alias`] of the content, and each deny below it is masked there too.
+fn grant_mount_point(path: &str, roots: &[std::path::PathBuf]) -> String {
+    let p = Path::new(path);
+    let is_link = std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_symlink());
+    let link_is_bound = || {
+        p.parent().is_some_and(|parent| {
+            let parent = real_path(parent);
+            roots.iter().any(|root| parent.starts_with(root))
+        })
+    };
+    if is_link && link_is_bound() {
+        physical(path)
+    } else {
+        path.to_string()
+    }
+}
+
+/// A grant mounted under a name that is not its real location: inside the
+/// sandbox, `mount` is a directory that holds what the host keeps at `real`.
+///
+/// This is what a grant spelled through a symlink becomes when no bind shows
+/// the link (`/home/u` on a host where `/home` links to `/var/home`). The
+/// content is then in the sandbox under `mount`, and a mask on its real
+/// location alone would sit on an empty path and hide nothing.
+struct Alias {
+    mount: std::path::PathBuf,
+    real: std::path::PathBuf,
+}
+
+/// Record `mount` as an [`Alias`] when it is not the real location itself.
+fn note_alias(aliases: &mut Vec<Alias>, mount: &str) {
+    let real = real_path(Path::new(mount));
+    if real != Path::new(mount) {
+        aliases.push(Alias {
+            mount: Path::new(mount).to_path_buf(),
+            real,
+        });
+    }
+}
+
+/// Every place the denied paths must be masked: each one's real location,
+/// and its name under every alias that shows it. An alias that lies inside a
+/// denied directory is masked whole. Order is kept; a repeat is dropped.
+fn deny_mount_points(denies: &[String], aliases: &[Alias]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |path: String| {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    for deny in denies {
+        let real = physical(deny);
+        add(real.clone());
+        let real = Path::new(&real);
+        for alias in aliases {
+            let shown = match real.strip_prefix(&alias.real) {
+                Ok(rest) if rest.as_os_str().is_empty() => alias.mount.clone(),
+                Ok(rest) => alias.mount.join(rest),
+                Err(_) if alias.real.starts_with(real) => alias.mount.clone(),
+                Err(_) => continue,
+            };
+            add(shown.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
 /// Detect the installed bwrap version by running `<bwrap> --version`.
 /// Returns `None` if the binary cannot run or the version cannot be parsed.
 ///
@@ -365,13 +475,13 @@ fn push_write_bind(args: &mut Vec<String>, path: &str) {
 /// whereas dropping the entry would silently expose what the policy denied.
 fn hide_path(args: &mut Vec<String>, path: &str) {
     let p = Path::new(path);
-    match std::fs::symlink_metadata(p) {
+    match mounted_kind(p) {
         Ok(meta) if meta.is_dir() => {
             args.extend(["--tmpfs".to_string(), path.to_string()]);
         }
         Ok(_) => {
-            // Regular file or symlink: shadow it with /dev/null (unreadable
-            // content) rather than a tmpfs, which cannot mount over a file.
+            // Regular file: shadow it with /dev/null (unreadable content)
+            // rather than a tmpfs, which cannot mount over a file.
             args.extend([
                 "--ro-bind".to_string(),
                 "/dev/null".to_string(),
@@ -391,6 +501,22 @@ fn hide_path(args: &mut Vec<String>, path: &str) {
             );
             args.extend(["--tmpfs".to_string(), path.to_string()]);
         }
+    }
+}
+
+/// What sits at `path` inside the sandbox, for choosing the mask.
+///
+/// A mask path is a real location or an [`Alias`] of one. An alias can end
+/// in a link — a grant spelled as a link that no bind shows — and there
+/// bwrap has made a directory or file of that name with the target's content
+/// on it. So a link is read through to its target. A link to nothing reports
+/// the path as absent: there is no content to mask.
+fn mounted_kind(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        std::fs::metadata(path)
+    } else {
+        Ok(meta)
     }
 }
 
@@ -419,7 +545,7 @@ fn path_is_absent(e: &std::io::Error) -> bool {
 fn hide_sockets(args: &mut Vec<String>, path: &str) {
     use std::os::unix::fs::FileTypeExt;
     let p = Path::new(path);
-    let meta = match std::fs::symlink_metadata(p) {
+    let meta = match mounted_kind(p) {
         Ok(meta) => meta,
         Err(e) if path_is_absent(&e) => return,
         Err(e) => {
@@ -498,7 +624,7 @@ fn bind_view_without_denied(
     if !has_denied_child || !version.is_none_or(BwrapVersion::supports_bind_try) {
         return false;
     }
-    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+    if !mounted_kind(Path::new(dir)).is_ok_and(|meta| meta.is_dir()) {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -564,8 +690,27 @@ pub fn build_bwrap_args_probed(
 ) -> Vec<String> {
     let mut args = Vec::new();
 
+    // Deny entries by their real location, for the write-grant test below.
+    // The full set of masks, with the aliases, is made after the grants.
+    let denied_write: Vec<String> = policy.deny_write.iter().map(|p| physical(p)).collect();
+
+    // Every directory tree a bind puts in the sandbox, by real location.
+    let tool_dir = tool_dir.to_string_lossy();
+    let roots: Vec<std::path::PathBuf> = SYSTEM_RO_BINDS
+        .iter()
+        .copied()
+        .chain([tool_dir.as_ref()])
+        .chain(policy.fs_read.iter().map(String::as_str))
+        .chain(policy.fs_write.iter().map(String::as_str))
+        .chain(denied_write.iter().map(String::as_str))
+        .map(|p| real_path(Path::new(p)))
+        .collect();
+    let mut aliases: Vec<Alias> = Vec::new();
+
     for path in SYSTEM_RO_BINDS {
-        push_bind_if_exists(&mut args, "--ro-bind", path);
+        let mount = grant_mount_point(path, &roots);
+        note_alias(&mut aliases, &mount);
+        push_bind_if_exists(&mut args, "--ro-bind", &mount);
     }
 
     for mount in SYSTEM_TMPFS_MOUNTS {
@@ -585,29 +730,51 @@ pub fn build_bwrap_args_probed(
 
     // After the system tmpfs mounts: a later mount covers an earlier one, so a
     // tool dir under `/tmp` bound before `--tmpfs /tmp` would be hidden.
-    push_bind_if_exists(&mut args, "--ro-bind", &tool_dir.to_string_lossy());
+    let mount = grant_mount_point(&tool_dir, &roots);
+    note_alias(&mut aliases, &mount);
+    push_bind_if_exists(&mut args, "--ro-bind", &mount);
 
     for path in &policy.fs_read {
-        push_bind_if_exists(&mut args, "--ro-bind", path);
+        let mount = grant_mount_point(path, &roots);
+        note_alias(&mut aliases, &mount);
+        push_bind_if_exists(&mut args, "--ro-bind", &mount);
     }
 
     for path in &policy.fs_write {
         // Component-wise, not string, prefix: a deny of `/home/u/.borg` must
-        // not swallow a sibling grant like `/home/u/.borg-tools`.
+        // not swallow a sibling grant like `/home/u/.borg-tools`. By the
+        // name as spelled and by real location: a link into the denied
+        // directory is caught, and so is a link inside it that leads out.
+        let real = real_path(Path::new(path));
         let denied = policy
             .deny_write
             .iter()
-            .any(|d| Path::new(path).starts_with(d));
+            .any(|d| Path::new(path).starts_with(d))
+            || denied_write.iter().any(|d| real.starts_with(d));
         if !denied {
-            push_write_bind(&mut args, path);
+            let mount = grant_mount_point(path, &roots);
+            note_alias(&mut aliases, &mount);
+            push_write_bind(&mut args, &mount);
         }
     }
+
+    // A write-denied directory is shown read-only, so it is in the sandbox
+    // as a grant is: under its spelled name too, when no bind shows the link
+    // that name goes through.
+    for path in &policy.deny_write {
+        note_alias(&mut aliases, &grant_mount_point(path, &roots));
+    }
+
+    // Each deny at its real location and under every alias of it, so a mask
+    // holds whichever name a grant gave the content inside the sandbox.
+    let deny_read = deny_mount_points(&policy.deny_read, &aliases);
+    let deny_write = deny_mount_points(&policy.deny_write, &aliases);
 
     // A write-denied directory with read-denied children (the data dir) is
     // bound as a view without them; any other is bound read-only as it is.
     let mut views: Vec<&str> = Vec::new();
-    for path in &policy.deny_write {
-        if bind_view_without_denied(&mut args, path, &policy.deny_read, version) {
+    for path in &deny_write {
+        if bind_view_without_denied(&mut args, path, &deny_read, version) {
             views.push(path);
         } else {
             push_bind_if_exists(&mut args, "--ro-bind", path);
@@ -621,7 +788,7 @@ pub fn build_bwrap_args_probed(
 
     // After every bind that could expose them, so these overlays win. A view
     // holds no socket to hide.
-    for path in &policy.deny_write {
+    for path in &deny_write {
         if !views.contains(&path.as_str()) {
             hide_sockets(&mut args, path);
         }
@@ -632,7 +799,7 @@ pub fn build_bwrap_args_probed(
     // `trusted` profile binds `/`). Directories are hidden with an empty tmpfs;
     // regular files are shadowed by a read-only bind of /dev/null. A child a
     // view left out is not there to hide.
-    for path in &policy.deny_read {
+    for path in &deny_read {
         if !in_a_view(path) {
             hide_path(&mut args, path);
         }
@@ -642,8 +809,11 @@ pub fn build_bwrap_args_probed(
     // even if they were not explicitly in deny_read, matching the Seatbelt
     // backend's SENSITIVE_HOME_PATHS behavior.
     if let Some(home) = dirs::home_dir() {
-        for sensitive in crate::constants::SENSITIVE_HOME_PATHS {
-            let path = format!("{}/{sensitive}", home.to_string_lossy());
+        let sensitive: Vec<String> = crate::constants::SENSITIVE_HOME_PATHS
+            .iter()
+            .map(|sensitive| format!("{}/{sensitive}", home.to_string_lossy()))
+            .collect();
+        for path in deny_mount_points(&sensitive, &aliases) {
             hide_path(&mut args, &path);
         }
     }
@@ -669,6 +839,29 @@ pub fn build_bwrap_args_probed(
             "--remount-ro".to_string(),
             WSLG_DISTRO_DIR.to_string(),
         ]);
+    }
+
+    // Seal what bwrap made itself. With no bind of `/`, the root is a tmpfs
+    // of bwrap's own, and so is the `--dev` tree: both writable. A command
+    // could then write to a path no grant names, exit 0, and lose the output
+    // with the namespace. Read-only, the write fails where it is made.
+    //
+    // `--remount-ro` changes that one mount and nothing mounted below it, so
+    // the write grants, `/tmp`, `/dev/shm` and the device nodes stay writable.
+    // After every other filesystem arg: bwrap can no longer make a mount
+    // point in a sealed directory.
+    let binds = |target: &str| {
+        policy
+            .fs_read
+            .iter()
+            .chain(&policy.fs_write)
+            .any(|p| real_path(Path::new(p)) == Path::new(target))
+    };
+    if !binds("/") {
+        if !binds("/dev") {
+            args.extend(["--remount-ro".to_string(), "/dev".to_string()]);
+        }
+        args.extend(["--remount-ro".to_string(), "/".to_string()]);
     }
 
     if !policy.network {
@@ -898,13 +1091,16 @@ mod tests {
         // M1: bwrap must actually enforce deny_read — a directory is hidden
         // with an empty tmpfs, a regular file is shadowed by /dev/null.
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("secretdir");
+        // Deny entries are mounted by real location; the temp dir is under a
+        // symlink on some hosts.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("secretdir");
         std::fs::create_dir(&dir).unwrap();
-        let file = tmp.path().join("secret.db");
+        let file = root.join("secret.db");
         std::fs::write(&file, b"secret").unwrap();
 
         let policy = SandboxPolicy {
-            fs_read: vec![tmp.path().to_string_lossy().into_owned()],
+            fs_read: vec![root.to_string_lossy().into_owned()],
             deny_read: vec![
                 dir.to_string_lossy().into_owned(),
                 file.to_string_lossy().into_owned(),
@@ -925,7 +1121,7 @@ mod tests {
             "deny_read file must be shadowed by /dev/null: {args:?}"
         );
         // The overlay must come AFTER the broad read bind so it wins.
-        let read_bind_idx = args.iter().position(|a| a == &tmp.path().to_string_lossy());
+        let read_bind_idx = args.iter().position(|a| a == &root.to_string_lossy());
         let tmpfs_idx = args.iter().position(|a| a == &dir_s);
         assert!(
             read_bind_idx < tmpfs_idx,
@@ -1187,7 +1383,10 @@ mod tests {
         // Both paths exist, so the absence of a writable bind is attributable to
         // deny_write rather than to the missing-path skip.
         let tmp = tempfile::tempdir().unwrap();
-        let protected = tmp.path().join("borg");
+        // Deny entries are mounted by real location; the temp dir is under a
+        // symlink on some hosts.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let protected = root.join("borg");
         std::fs::create_dir_all(&protected).unwrap();
         let protected_str = protected.to_string_lossy().into_owned();
         let policy = SandboxPolicy {
@@ -1195,7 +1394,7 @@ mod tests {
             deny_write: vec![protected_str.clone()],
             ..Default::default()
         };
-        let args = build_bwrap_args(&policy, tmp.path(), Path::new(NO_BWRAP));
+        let args = build_bwrap_args(&policy, &root, Path::new(NO_BWRAP));
         assert!(
             !args
                 .windows(3)
@@ -1217,7 +1416,10 @@ mod tests {
     #[test]
     fn a_write_denied_dir_with_read_denied_children_is_bound_without_them() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("borg");
+        // Deny entries are mounted by real location; the temp dir is under a
+        // symlink on some hosts.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("borg");
         std::fs::create_dir_all(dir.join("skills")).unwrap();
         std::fs::create_dir_all(dir.join("secrets")).unwrap();
         std::fs::write(dir.join("notes.txt"), b"plain").unwrap();
@@ -1316,13 +1518,515 @@ mod tests {
         );
     }
 
+    /// Flags that mount something, or make a path, in the new root.
+    const MOUNTING_FLAGS: &[&str] = &[
+        "--bind",
+        "--ro-bind",
+        "--ro-bind-try",
+        "--tmpfs",
+        "--dev",
+        "--proc",
+        "--symlink",
+    ];
+
+    #[cfg(unix)]
+    fn has_remount(args: &[String], path: &str) -> bool {
+        args.windows(2)
+            .any(|w| w[0] == "--remount-ro" && w[1] == path)
+    }
+
+    /// Spec: with no bind of `/`, the root and the `--dev` tree are tmpfs
+    /// mounts bwrap made, and writable. Both are made read-only, after every
+    /// arg that still needs a mount point made in them.
+    #[test]
+    fn a_root_that_no_bind_covers_is_sealed_after_every_filesystem_arg() {
+        let args = build_bwrap_args(
+            &default_policy(),
+            Path::new(TEST_TOOL_DIR),
+            Path::new(NO_BWRAP),
+        );
+        let seal = ["--remount-ro", "/dev", "--remount-ro", "/"];
+        let start = args
+            .windows(seal.len())
+            .position(|w| w == seal)
+            .unwrap_or_else(|| panic!("no seal: {args:?}"));
+        assert!(
+            !args[start + seal.len()..]
+                .iter()
+                .any(|a| MOUNTING_FLAGS.contains(&a.as_str())),
+            "nothing may be mounted after the seal: {args:?}"
+        );
+    }
+
+    /// Spec: a bind of `/` is the host's root, read-only or writable as the
+    /// policy says — the seal would undo a write grant. A grant on `/dev`
+    /// keeps `/dev` out of the seal for the same reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_root_or_dev_is_left_as_the_policy_bound_it() {
+        let build = |read: &[&str], write: &[&str]| {
+            let policy = SandboxPolicy {
+                fs_read: read.iter().map(|p| p.to_string()).collect(),
+                fs_write: write.iter().map(|p| p.to_string()).collect(),
+                ..Default::default()
+            };
+            build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP))
+        };
+        for args in [build(&["/"], &[]), build(&[], &["/"])] {
+            assert!(
+                !has_remount(&args, "/") && !has_remount(&args, "/dev"),
+                "{args:?}"
+            );
+        }
+        let args = build(&[], &["/dev"]);
+        assert!(
+            has_remount(&args, "/") && !has_remount(&args, "/dev"),
+            "{args:?}"
+        );
+    }
+
+    /// A temp tree for the link tests, by its real path: `home/` and `data/`.
+    #[cfg(unix)]
+    fn link_tree() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        (tmp, root)
+    }
+
+    #[cfg(unix)]
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Spec: bwrap refuses a mount on a symlink it can see. A grant that is a
+    /// link inside a bound directory is mounted on the link's target; a link
+    /// that no bind shows keeps its spelling, which bwrap makes a directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_that_is_a_link_is_mounted_on_its_target_only_when_the_link_is_bound() {
+        let (_tmp, root) = link_tree();
+        let target = root.join("data/proj");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("home/proj");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (link_s, target_s) = (path_string(&link), path_string(&target));
+        let bound_at = |args: &[String], path: &str| {
+            args.windows(3)
+                .any(|w| w[0] == "--bind" && w[1] == path && w[2] == path)
+        };
+
+        let seen = SandboxPolicy {
+            fs_read: vec![path_string(&root.join("home"))],
+            fs_write: vec![link_s.clone()],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&seen, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(bound_at(&args, &target_s), "{args:?}");
+        assert!(!args.contains(&link_s), "no mount on the link: {args:?}");
+
+        let unseen = SandboxPolicy {
+            fs_write: vec![link_s.clone()],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&unseen, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(bound_at(&args, &link_s), "{args:?}");
+    }
+
+    /// Spec: a deny is mounted on the real location, whichever spelling the
+    /// policy used — through a linked parent, or a link itself. A mask on the
+    /// spelling alone leaves the content open through a bind of the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_spelled_through_a_link_is_masked_at_its_real_location() {
+        let (_tmp, root) = link_tree();
+        let store = root.join("data/store");
+        std::fs::create_dir_all(store.join("secrets")).unwrap();
+        std::fs::write(store.join("key"), "k").unwrap();
+        let other = root.join("data/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("home/.store")).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("home/.other")).unwrap();
+
+        let policy = SandboxPolicy {
+            fs_read: vec![path_string(&root.join("data"))],
+            deny_read: vec![
+                path_string(&root.join("home/.store/secrets")),
+                path_string(&root.join("home/.store/key")),
+                path_string(&root.join("home/.other")),
+            ],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+
+        let tmpfs = |path: &Path| {
+            let path = path_string(path);
+            args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == path)
+        };
+        assert!(tmpfs(&store.join("secrets")), "{args:?}");
+        assert!(tmpfs(&other), "a linked directory is a directory: {args:?}");
+        let key = path_string(&store.join("key"));
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == key),
+            "{args:?}"
+        );
+        let home = path_string(&root.join("home"));
+        assert!(
+            !args.iter().any(|a| a.starts_with(&home)),
+            "no mount on a spelling through a link: {args:?}"
+        );
+    }
+
+    /// Spec: a grant spelled through a link that no bind shows is mounted
+    /// under that spelling, so the content is in the sandbox by that name. A
+    /// deny below it is masked at the real location and under the spelling:
+    /// a mask on the real location alone sits on an empty path.
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_below_a_grant_spelled_through_a_link_is_masked_under_both_names() {
+        let (_tmp, root) = link_tree();
+        // `via` links to `data`: `via/u` is `data/u` by another name.
+        std::os::unix::fs::symlink(root.join("data"), root.join("via")).unwrap();
+        let real = root.join("data/u");
+        std::fs::create_dir_all(real.join(".ssh")).unwrap();
+        std::fs::create_dir_all(real.join("keep")).unwrap();
+        std::fs::write(real.join(".env"), "k").unwrap();
+        let spelled = root.join("via/u");
+
+        let policy = SandboxPolicy {
+            fs_read: vec![path_string(&spelled)],
+            fs_write: vec![path_string(&spelled)],
+            deny_read: vec![
+                path_string(&spelled.join(".ssh")),
+                path_string(&spelled.join(".env")),
+            ],
+            deny_write: vec![path_string(&spelled.join("keep"))],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+
+        for base in [&real, &spelled] {
+            let ssh = path_string(&base.join(".ssh"));
+            assert!(
+                args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh),
+                "{ssh} must be masked: {args:?}"
+            );
+            let env = path_string(&base.join(".env"));
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == env),
+                "{env} must be masked: {args:?}"
+            );
+            let keep = path_string(&base.join("keep"));
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == keep && w[2] == keep),
+                "{keep} must be read-only: {args:?}"
+            );
+        }
+    }
+
+    /// Spec: an alias that lies inside a denied directory is masked whole,
+    /// as the deny on the directory covered it before.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_spelled_through_a_link_inside_a_denied_dir_is_masked_whole() {
+        let (_tmp, root) = link_tree();
+        std::os::unix::fs::symlink(root.join("data"), root.join("via")).unwrap();
+        std::fs::create_dir_all(root.join("data/secret/sub")).unwrap();
+        let spelled = path_string(&root.join("via/secret/sub"));
+
+        let policy = SandboxPolicy {
+            fs_read: vec![spelled.clone()],
+            deny_read: vec![path_string(&root.join("data/secret"))],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        let bound = args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == spelled)
+            .expect("the grant is bound");
+        let masked = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == spelled)
+            .expect("the alias is masked");
+        assert!(bound < masked, "the mask comes after the bind: {args:?}");
+    }
+
+    /// The same, run by a real bwrap: with the grant on a spelling no bind
+    /// shows, the denied directory is empty, the denied file unreadable and
+    /// the write-denied directory read-only under that spelling, while the
+    /// rest of the grant still reads and writes through to the host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_bwrap_masks_a_deny_below_a_grant_spelled_through_a_link() {
+        let Ok(bwrap) = which::which("bwrap") else {
+            eprintln!("bwrap is not installed; nothing to run");
+            return;
+        };
+        let (_tmp, root) = link_tree();
+        std::os::unix::fs::symlink(root.join("data"), root.join("via")).unwrap();
+        let real = root.join("data/u");
+        std::fs::create_dir_all(real.join(".ssh")).unwrap();
+        std::fs::create_dir_all(real.join("keep")).unwrap();
+        std::fs::write(real.join(".ssh/id"), "secret").unwrap();
+        std::fs::write(real.join(".env"), "secret").unwrap();
+        std::fs::write(real.join("notes"), "plain").unwrap();
+        let u = path_string(&root.join("via/u"));
+        // A granted name that is itself a link no bind shows, and denied.
+        std::fs::create_dir_all(root.join("data/vault")).unwrap();
+        std::fs::write(root.join("data/vault/key"), "secret").unwrap();
+        std::os::unix::fs::symlink(root.join("data/vault"), root.join("home/vault")).unwrap();
+        let vault = path_string(&root.join("home/vault"));
+
+        let policy = SandboxPolicy {
+            fs_read: vec![u.clone(), vault.clone()],
+            fs_write: vec![u.clone()],
+            deny_read: vec![format!("{u}/.ssh"), format!("{u}/.env"), vault.clone()],
+            deny_write: vec![format!("{u}/keep")],
+            ..Default::default()
+        };
+        let mut args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), &bwrap);
+        let script = format!(
+            "cd '{u}' && test \"$(cat notes)\" = plain \
+             && ! test -e .ssh/id && test -z \"$(cat .env 2>/dev/null)\" \
+             && ! test -e '{vault}/key' \
+             && ! touch keep/new 2>/dev/null && echo made > out && echo masked-ok"
+        );
+        args.extend(["/bin/sh".to_string(), "-c".to_string(), script]);
+        let out = std::process::Command::new(&bwrap)
+            .args(&args)
+            .output()
+            .expect("run bwrap");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("masked-ok"),
+            "status {:?}\nargs: {args:?}\nstdout: {stdout}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(real.join("out")).unwrap().trim(),
+            "made"
+        );
+    }
+
+    /// Spec: a write grant spelled below a write-denied directory is not
+    /// bound, even when it is a link that leads out of that directory. The
+    /// read-only view puts the link back, so a bind of its target would make
+    /// the denied name writable.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_grant_spelled_inside_a_write_denied_dir_is_not_bound_through_a_link_out() {
+        let (_tmp, root) = link_tree();
+        let denied = root.join("home/borg");
+        std::fs::create_dir_all(&denied).unwrap();
+        let outside = root.join("data/skills");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, denied.join("skills")).unwrap();
+
+        let policy = SandboxPolicy {
+            fs_write: vec![path_string(&denied.join("skills"))],
+            deny_write: vec![path_string(&denied)],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(!args.contains(&"--bind".to_string()), "{args:?}");
+    }
+
+    /// Spec: a grant that is a link no bind shows is a directory of that
+    /// name inside the sandbox. A deny on that name, or on a directory the
+    /// target lies in, masks it: the link on the host is read through.
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_on_a_grant_that_is_an_unshown_link_masks_that_name() {
+        let (_tmp, root) = link_tree();
+        let target = root.join("data/proj");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("home/proj");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_s = path_string(&link);
+
+        for deny in [link_s.clone(), path_string(&root.join("data"))] {
+            let policy = SandboxPolicy {
+                fs_read: vec![link_s.clone()],
+                deny_read: vec![deny.clone()],
+                ..Default::default()
+            };
+            let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+            let bound = args
+                .windows(3)
+                .position(|w| w[0] == "--ro-bind" && w[1] == link_s)
+                .unwrap_or_else(|| panic!("deny {deny}: the grant is bound: {args:?}"));
+            let masked = args
+                .windows(2)
+                .position(|w| w[0] == "--tmpfs" && w[1] == link_s)
+                .unwrap_or_else(|| panic!("deny {deny}: the name is masked: {args:?}"));
+            assert!(bound < masked, "deny {deny}: {args:?}");
+        }
+    }
+
+    /// Spec: `link/../x` names a sibling of the link's target. The mask goes
+    /// where the kernel resolves the path, not where the names fold to.
+    #[cfg(unix)]
+    #[test]
+    fn a_deny_with_dotdot_after_a_link_is_masked_where_the_kernel_resolves_it() {
+        let (_tmp, root) = link_tree();
+        std::fs::create_dir_all(root.join("data/sub")).unwrap();
+        std::fs::create_dir_all(root.join("data/secret")).unwrap();
+        std::os::unix::fs::symlink(root.join("data/sub"), root.join("home/link")).unwrap();
+
+        let policy = SandboxPolicy {
+            fs_read: vec![path_string(&root.join("data"))],
+            deny_read: vec![path_string(&root.join("home/link/../secret"))],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        let secret = path_string(&root.join("data/secret"));
+        assert!(
+            args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == secret),
+            "{args:?}"
+        );
+    }
+
+    /// Spec: a write-denied directory spelled as a link no bind shows is
+    /// still in the sandbox under that name, read-only, as well as at its
+    /// real location. A tool that reads it by the spelled name finds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_denied_dir_spelled_as_an_unshown_link_is_shown_under_both_names() {
+        let (_tmp, root) = link_tree();
+        let store = root.join("data/store");
+        std::fs::create_dir_all(&store).unwrap();
+        let link = root.join("home/.store");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+
+        let policy = SandboxPolicy {
+            deny_write: vec![path_string(&link)],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        for name in [path_string(&store), path_string(&link)] {
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == name && w[2] == name),
+                "{name} must be bound read-only: {args:?}"
+            );
+        }
+    }
+
+    /// Spec: the write-deny test is on real locations, so a write grant that
+    /// is a link into a write-denied directory is not bound writable.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_grant_that_links_into_a_write_denied_dir_is_not_bound() {
+        let (_tmp, root) = link_tree();
+        let denied = root.join("data/borg");
+        std::fs::create_dir_all(denied.join("tools")).unwrap();
+        let alias = root.join("home/alias");
+        std::os::unix::fs::symlink(denied.join("tools"), &alias).unwrap();
+
+        let policy = SandboxPolicy {
+            fs_write: vec![path_string(&alias)],
+            deny_write: vec![path_string(&denied)],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(!args.contains(&"--bind".to_string()), "{args:?}");
+        let denied_s = path_string(&denied);
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == denied_s && w[2] == denied_s),
+            "{args:?}"
+        );
+    }
+
+    /// Spec: a denied path that is a link to nothing has no content to hide.
+    /// A mount on it would make bwrap refuse every command.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_dangling_link_emits_no_mount() {
+        let (_tmp, root) = link_tree();
+        let link = root.join("home/gone");
+        std::os::unix::fs::symlink(root.join("data/nothing"), &link).unwrap();
+        let mut args = Vec::new();
+        hide_path(&mut args, &physical(&path_string(&link)));
+        assert!(args.is_empty(), "{args:?}");
+    }
+
+    /// The seal and the link handling, run by a real bwrap: a write grant
+    /// spelled as a link inside a bound directory works and lands on the
+    /// host; a deny spelled through a link hides the file at its real
+    /// location too; and nothing outside a grant can be written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_bwrap_seals_the_root_and_mounts_through_links() {
+        let Ok(bwrap) = which::which("bwrap") else {
+            eprintln!("bwrap is not installed; nothing to run");
+            return;
+        };
+        let (_tmp, root) = link_tree();
+        let proj = root.join("data/proj");
+        let store = root.join("data/store");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("pub"), "plain").unwrap();
+        std::fs::write(store.join("key"), "secret").unwrap();
+        std::os::unix::fs::symlink(&proj, root.join("home/proj")).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("home/.store")).unwrap();
+        let home = path_string(&root.join("home"));
+        let store_s = path_string(&store);
+
+        let policy = SandboxPolicy {
+            fs_read: vec![home.clone(), store_s.clone()],
+            fs_write: vec![format!("{home}/proj")],
+            deny_read: vec![format!("{home}/.store/key")],
+            ..Default::default()
+        };
+        let mut args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), &bwrap);
+        let script = format!(
+            "cd '{home}/proj' && echo made > out \
+             && test \"$(cat '{home}/.store/pub')\" = plain \
+             && test -z \"$(cat '{home}/.store/key' 2>/dev/null)\" \
+             && test -z \"$(cat '{store_s}/key' 2>/dev/null)\" \
+             && ! mkdir /stray 2>/dev/null && ! touch '{home}/stray' 2>/dev/null \
+             && ! touch /dev/stray 2>/dev/null \
+             && echo x > /dev/null && echo x > /tmp/scratch && echo x > /dev/shm/scratch \
+             && echo sealed-ok"
+        );
+        args.extend(["/bin/sh".to_string(), "-c".to_string(), script]);
+        let out = std::process::Command::new(&bwrap)
+            .args(&args)
+            .output()
+            .expect("run bwrap");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("sealed-ok"),
+            "status {:?}\nargs: {args:?}\nstdout: {stdout}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("out")).unwrap().trim(),
+            "made",
+            "the write through the link must land on the host"
+        );
+    }
+
     /// Without `--ro-bind-try` (bwrap before 0.3.1) a view cannot skip a
     /// child that vanishes, and a directory with nothing read-denied in it
     /// needs none: both keep the plain read-only bind and the masks.
     #[test]
     fn a_plain_read_only_bind_stays_where_a_view_is_not_possible_or_not_needed() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("borg");
+        // Deny entries are mounted by real location; the temp dir is under a
+        // symlink on some hosts.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("borg");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("borg.db"), b"secret").unwrap();
         let dir_s = dir.to_string_lossy().into_owned();
@@ -1686,8 +2390,11 @@ mod tests {
     fn sockets_in_a_write_denied_dir_are_shadowed() {
         use std::os::unix::net::UnixListener;
         let tmp = tempfile::tempdir().unwrap();
-        let denied = tmp.path().join("b");
-        let open = tmp.path().join("o");
+        // Deny entries are mounted by real location; the temp dir is under a
+        // symlink on some hosts.
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let denied = root.join("b");
+        let open = root.join("o");
         std::fs::create_dir_all(&denied).unwrap();
         std::fs::create_dir_all(&open).unwrap();
         let daemon_sock = denied.join("d.sock");
@@ -1699,7 +2406,7 @@ mod tests {
 
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let policy = SandboxPolicy {
-            fs_read: vec![s(tmp.path())],
+            fs_read: vec![s(&root)],
             deny_write: vec![s(&denied)],
             ..Default::default()
         };

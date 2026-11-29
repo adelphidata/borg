@@ -251,7 +251,10 @@ impl CommandPopup {
         // filtering on a query containing whitespace.
         if text.starts_with('/') && !text.contains(char::is_whitespace) {
             self.filter = text[1..].to_string();
-            self.visible = true;
+            // A token no command matches (`/zzz`, a path like `/usr/bin`)
+            // shows no rows. Open, such a popup would take Up, Down, Tab and
+            // Enter from the composer with nothing on screen to explain it.
+            self.visible = !self.filtered().is_empty();
             // Reset to top on every filter change so the best match is selected
             self.selected = 0;
         } else {
@@ -437,6 +440,21 @@ mod tests {
                 "{name} is in /help but not in the popup"
             );
         }
+    }
+
+    /// Spec: the popup is open only while it has a row to show. A token that
+    /// matches no command leaves the keys with the composer, and the popup
+    /// comes back as soon as the token matches again.
+    #[test]
+    fn a_token_that_matches_no_command_does_not_open_the_popup() {
+        let mut popup = CommandPopup::new();
+        for text in ["/zzzzzz", "/usr/local/bin", "/@"] {
+            popup.update_filter(text);
+            assert!(popup.filtered().is_empty(), "{text:?} must match nothing");
+            assert!(!popup.is_visible(), "{text:?} must not open the popup");
+        }
+        popup.update_filter("/hel");
+        assert!(popup.is_visible(), "a matching token opens it again");
     }
 
     #[test]

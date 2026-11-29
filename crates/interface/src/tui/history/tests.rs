@@ -1507,6 +1507,57 @@ fn thinking_cell_redacts_secrets_including_one_split_across_deltas() {
 }
 
 #[test]
+fn the_status_tail_of_a_thought_is_redacted_and_cut_on_a_character() {
+    // The status row shows the end of the same accumulated thought, so a key
+    // split across deltas would show whole there too.
+    let _guard =
+        PolicyGuard::install(cortex::output_redaction::RedactionPolicy::enabled_no_audit());
+    let mut text = String::new();
+    for delta in ["the key is AKIAIOSF", "ODNN7EXAMPLE, so use it"] {
+        text.push_str(delta);
+    }
+    let tail = redacted_tail(&text, 320);
+    assert!(!tail.contains("AKIAIOSFODNN7EXAMPLE"), "{tail:?}");
+    assert!(tail.contains("[REDACTED AWS Access Key]"), "{tail:?}");
+    assert!(tail.ends_with("so use it"), "{tail:?}");
+
+    // The window counts characters, not bytes, and takes the end.
+    let accents = format!("{}end", "é ".repeat(50));
+    assert_eq!(redacted_tail(&accents, 5), "é end");
+    assert_eq!(redacted_tail("short", 320), "short");
+    assert_eq!(redacted_tail("", 320), "");
+}
+
+#[test]
+fn the_status_tail_drops_a_token_that_the_window_starts_inside() {
+    // A pattern matches a token from its head. A window that starts in the
+    // middle of a long token would show the rest of it raw, so that token is
+    // left out; one the window holds whole is redacted as usual.
+    let _guard =
+        PolicyGuard::install(cortex::output_redaction::RedactionPolicy::enabled_no_audit());
+    let jwt = format!(
+        "eyJhbGciOiJIUzI1NiJ9.eyJ{}.{}",
+        "c3ViIjoiMTIzNDU2Nzg5MCJ9".repeat(20),
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".repeat(10)
+    );
+    assert!(jwt.len() > 800);
+    let text = format!("the token is {jwt} and then more words");
+
+    let cut = redacted_tail(&text, 320);
+    assert_eq!(cut, " and then more words", "the cut token is not shown");
+
+    let whole = redacted_tail(&text, 8 * 1024);
+    assert!(!whole.contains("dozjgNryP4J3jVmNHl0w5N"), "{whole:?}");
+    assert!(whole.ends_with("and then more words"), "{whole:?}");
+
+    // A token with no whitespace after the cut leaves nothing to show.
+    assert_eq!(redacted_tail(&jwt, 320), "");
+    // A window that starts on a word boundary keeps its first word.
+    assert_eq!(redacted_tail("aaaa bbbb", 4), "bbbb");
+    assert_eq!(redacted_tail("aaaa bbbb", 6), " bbbb");
+}
+
+#[test]
 fn thinking_cell_passes_benign_text_and_honours_a_disabled_policy() {
     // Negative controls: clean reasoning renders verbatim, and an operator
     // who turned output redaction off sees the trace as written.

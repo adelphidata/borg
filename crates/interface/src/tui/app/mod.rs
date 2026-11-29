@@ -142,6 +142,11 @@ impl Default for StreamStatus {
 /// Kept small so the row still fits on narrow terminals.
 const STREAM_STATUS_DETAILS_MAX_CHARS: usize = 80;
 
+/// How much of the end of a growing thought is taken for the details row.
+/// Far wider than the row: the redaction must see a secret whole, from its
+/// first character, and a signed token or a key block runs to kilobytes.
+pub(super) const STREAM_STATUS_TAIL_WINDOW_CHARS: usize = 8 * 1024;
+
 impl StreamStatus {
     pub fn reset(&mut self) {
         self.header.clear();

@@ -422,6 +422,30 @@ fn up_arrow_with_empty_composer_recalls_history() {
     assert!(app.composer.is_browsing_history());
 }
 
+/// A draft that starts with `/` but names no command (a path, a typo) shows
+/// no popup rows, so the composer keeps its keys: Up still recalls history.
+#[test]
+fn a_slash_draft_that_matches_no_command_leaves_the_keys_with_the_composer() {
+    let mut app = make_app();
+    app.composer.set_text("first");
+    app.composer.handle_key(key(KeyCode::Enter));
+
+    // Set, not typed: keys this fast would be held as a paste burst.
+    app.composer.set_text("/zzzzzz");
+    app.sync_popups_with_composer();
+    assert!(
+        !app.command_popup.is_visible(),
+        "no command matches, so no popup is open"
+    );
+
+    app.handle_key(key(KeyCode::Up)).unwrap();
+    assert_eq!(
+        app.composer.text(),
+        "first",
+        "Up must reach the composer's history, not an empty popup"
+    );
+}
+
 // --- Reverse-incremental history search (Ctrl+R) routing ---
 
 fn ctrl(ch: char) -> KeyEvent {
@@ -2545,6 +2569,53 @@ fn thinking_delta_populates_details() {
         app.stream_status.details.as_deref(),
         Some("weighing options for the migration")
     );
+}
+
+/// The details row is the end of the whole thought, not the last chunk: a
+/// chunk of one word must not replace the line, and a chunk of only
+/// whitespace must not empty it (which changes the status height and moves
+/// the transcript a row).
+#[test]
+fn thinking_details_show_the_tail_of_the_accumulated_thought() {
+    let mut app = make_app();
+    app.enter_streaming();
+    for delta in ["weighing", " options", " for the", " migration"] {
+        app.process_agent_event(AgentEvent::ThinkingDelta(delta.into()));
+    }
+    assert_eq!(
+        app.stream_status.details.as_deref(),
+        Some("weighing options for the migration")
+    );
+    let height = app.desired_status_height();
+
+    app.process_agent_event(AgentEvent::ThinkingDelta("\n\n".into()));
+    assert_eq!(
+        app.stream_status.details.as_deref(),
+        Some("weighing options for the migration"),
+        "a whitespace chunk keeps the line"
+    );
+    assert_eq!(app.desired_status_height(), height);
+
+    app.process_agent_event(AgentEvent::ThinkingDelta("Next".into()));
+    assert_eq!(
+        app.stream_status.details.as_deref(),
+        Some("weighing options for the migration  Next")
+    );
+}
+
+/// A long thought shows its last characters behind an ellipsis, cut on a
+/// character boundary.
+#[test]
+fn thinking_details_keep_the_end_of_a_long_thought() {
+    let mut app = make_app();
+    app.enter_streaming();
+    let long = "é".repeat(1000);
+    app.process_agent_event(AgentEvent::ThinkingDelta(long));
+    app.process_agent_event(AgentEvent::ThinkingDelta(" the end".into()));
+    let details = app.stream_status.details.clone().expect("details");
+    assert!(details.starts_with('…'), "{details}");
+    assert!(details.ends_with("é the end"), "{details}");
+    assert_eq!(details.chars().count(), 81, "ellipsis plus 80 characters");
 }
 
 #[test]

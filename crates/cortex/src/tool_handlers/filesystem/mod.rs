@@ -36,6 +36,7 @@ pub use skill_patch::handle_apply_skill_patch;
 // Re-exported for the concurrency planner in `crate::tool::effects`, which must
 // reserve exactly the paths these markers cause this handler to write.
 pub(crate) use patch::PATCH_DSL_MARKERS;
+pub(crate) use read::special_file_note;
 pub use read::{handle_read_file, handle_read_file_with_context};
 
 /// Build a default `ExecutionContext` from the running process. Used by the

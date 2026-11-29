@@ -154,7 +154,7 @@ pub(crate) fn run_walk(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec
 }
 
 fn walk_fuzzy(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatch> {
-    let query_lower = query.to_lowercase();
+    let query_lower = fold(query);
     let walker = WalkBuilder::new(cwd)
         .max_depth(Some(MAX_FUZZY_DEPTH))
         .hidden(true)
@@ -186,10 +186,10 @@ fn walk_fuzzy(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatc
             full_path: path.to_path_buf(),
             is_dir: false,
         };
-        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let name = fold(&entry.file_name().to_string_lossy());
         if let Some(rank) = NameMatch::of(&name, &query_lower) {
             by_name.push((rank, found()));
-        } else if by_dir.len() < MAX_RESULTS && rel.to_lowercase().contains(&query_lower) {
+        } else if by_dir.len() < MAX_RESULTS && fold(&rel).contains(&query_lower) {
             by_dir.push(found());
         }
     }
@@ -201,6 +201,16 @@ fn walk_fuzzy(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatc
         .chain(by_dir)
         .take(MAX_RESULTS)
         .collect()
+}
+
+/// Lowercase `s` for a case-blind comparison.
+///
+/// `str::to_lowercase` alone is not enough: it turns a capital sigma into `ς`
+/// at the end of a word and `σ` elsewhere, so the same letters lowercase
+/// differently in a query and in a longer file name (`ΟΔΟΣ` against
+/// `ΟΔΟΣ.txt`) and never match. Both forms become `σ`.
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ς', "σ")
 }
 
 /// How a file's own name matches a bare-name query, strongest first.
@@ -237,7 +247,7 @@ fn walk_path(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatch
         Err(_) => return Vec::new(),
     };
 
-    let name_lower = name_frag.to_lowercase();
+    let name_lower = fold(name_frag);
 
     let display_parent: String = if name_frag.is_empty() {
         query.to_string()
@@ -249,7 +259,7 @@ fn walk_path(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatch
     for entry in read_dir.flatten() {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().to_string();
-        if !name_lower.is_empty() && !name.to_lowercase().starts_with(&name_lower) {
+        if !name_lower.is_empty() && !fold(&name).starts_with(&name_lower) {
             continue;
         }
         let full_path = entry.path();
@@ -319,6 +329,25 @@ mod tests {
                 Ok(None) => return None,
                 Err(_) => return None,
             }
+        }
+    }
+
+    /// Spec: a capital sigma lowercases to `ς` at the end of a word and `σ`
+    /// elsewhere, so `ΟΔΟΣ` and `ΟΔΟΣ.txt` lowercase differently. The match is
+    /// on one folded form, for a bare name and for a path fragment.
+    #[test]
+    fn greek_sigma_matches_in_either_lowercase_form() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("ΟΔΟΣ.txt"), "x").unwrap();
+        fs::write(tmp.path().join("οδός-notes.txt"), "x").unwrap();
+
+        for query in ["ΟΔΟΣ", "οδοσ", "οδος", "./ΟΔΟΣ"] {
+            let found = run_walk(query, tmp.path(), &[]);
+            assert!(
+                found.iter().any(|m| m.full_path.ends_with("ΟΔΟΣ.txt")),
+                "{query:?} must find ΟΔΟΣ.txt, got {:?}",
+                found.iter().map(|m| &m.display).collect::<Vec<_>>()
+            );
         }
     }
 

@@ -98,7 +98,7 @@ fn frame(
 /// Follows symlinks, matching the `is_dir()` check it sits beside. A `stat`
 /// error is never a refusal — the caller falls through to the ordinary
 /// not-found and read handling, which already report failures usefully.
-fn special_file_note(path: &std::path::Path) -> Option<String> {
+pub(crate) fn special_file_note(path: &std::path::Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt as _;

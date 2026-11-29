@@ -23,11 +23,16 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::tool_handlers::filesystem::{handle_list_dir, is_read_denied};
+use crate::tool_handlers::filesystem::{handle_list_dir, is_read_denied, special_file_note};
 
 /// `MAX_BYTES = 50 * 1024`. Files larger than this are truncated at a
 /// UTF-8 boundary and a marker line is appended.
 const MAX_FILE_BYTES: usize = 50 * 1024;
+
+/// How far past the attached head a file is scanned for its line count. The
+/// expansion runs on the caller's thread (the TUI loop), so a file of any
+/// size must cost a bounded read; past this the count is a lower bound.
+const LINE_COUNT_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Characters we strip from the tail of a matched `@token` so trailing
 /// sentence punctuation doesn't become part of the path.
@@ -186,6 +191,74 @@ fn truncate_at_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// What a mention attaches of one file.
+struct FileHead {
+    /// At most [`MAX_FILE_BYTES`] of the file, cut at a UTF-8 boundary.
+    text: String,
+    /// The file holds more than `text`.
+    truncated: bool,
+    /// Lines in the file, counted as `str::lines` does.
+    total_lines: usize,
+}
+
+/// Read the head of `path` and count its lines without holding the file in
+/// memory: only the head is kept, the rest is scanned in chunks for newlines,
+/// and the scan stops at [`LINE_COUNT_SCAN_BYTES`].
+///
+/// A head that is not UTF-8 is an error, as it was when the whole file was
+/// read as a string. A multi-byte character split by the cut is not.
+fn read_file_head(path: &Path) -> std::io::Result<FileHead> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut head = Vec::new();
+    file.by_ref()
+        .take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut head)?;
+    let truncated = head.len() > MAX_FILE_BYTES;
+
+    // Before the line scan: a large binary file is refused on its head, not
+    // after a read of the rest of it.
+    let valid = match std::str::from_utf8(&head) {
+        Ok(text) => text.len(),
+        // The cut fell inside a character: the bytes before it are the text.
+        Err(e) if truncated && e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ))
+        }
+    };
+    let mut newlines = head.iter().filter(|b| **b == b'\n').count();
+    let mut last_byte = head.last().copied();
+    if truncated {
+        let mut rest = file.take(LINE_COUNT_SCAN_BYTES);
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = rest.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            newlines += chunk[..n].iter().filter(|b| **b == b'\n').count();
+            last_byte = Some(chunk[n - 1]);
+        }
+    }
+    // `str::lines` counts a last line with no newline, and nothing for "".
+    let total_lines = newlines + usize::from(last_byte.is_some_and(|b| b != b'\n'));
+
+    head.truncate(valid);
+    let text = String::from_utf8(head).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error().to_string())
+    })?;
+    let text = truncate_at_bytes(&text, MAX_FILE_BYTES).to_string();
+    Ok(FileHead {
+        text,
+        truncated,
+        total_lines,
+    })
+}
+
 /// Expand `@path` mentions in `text` using `config`'s security policy and
 /// cwd. See the module docs.
 pub fn expand_mentions(text: &str, config: &Config) -> MentionExpansion {
@@ -269,21 +342,27 @@ pub fn expand_mentions_with_cwd(text: &str, config: &Config, cwd: &Path) -> Ment
             continue;
         }
 
+        // A FIFO blocks the open until a writer appears, and a device can
+        // stream without end. This runs on the TUI loop, so neither is read.
+        if let Some(note) = special_file_note(&canonical) {
+            cards.push(MentionCard {
+                raw_token,
+                kind: MentionCardKind::Skipped {
+                    display: raw_path.clone(),
+                    reason: SkipReason::ReadError(note),
+                },
+            });
+            continue;
+        }
+
         // File path.
-        match std::fs::read_to_string(&canonical) {
-            Ok(contents) => {
-                let total_lines = if contents.is_empty() {
-                    0
-                } else {
-                    contents.lines().count()
-                };
-                let (body, truncated) = if contents.len() > MAX_FILE_BYTES {
-                    (truncate_at_bytes(&contents, MAX_FILE_BYTES), true)
-                } else {
-                    (contents.as_str(), false)
-                };
-                attachments.push_str(&format!("\n\n<attached_file path=\"{raw_path}\">\n{body}"));
-                if truncated {
+        match read_file_head(&canonical) {
+            Ok(head) => {
+                attachments.push_str(&format!(
+                    "\n\n<attached_file path=\"{raw_path}\">\n{}",
+                    head.text
+                ));
+                if head.truncated {
                     attachments.push_str(&format!(
                         "\n… [truncated at {MAX_FILE_BYTES} bytes — request a specific range]"
                     ));
@@ -293,7 +372,7 @@ pub fn expand_mentions_with_cwd(text: &str, config: &Config, cwd: &Path) -> Ment
                     raw_token,
                     kind: MentionCardKind::File {
                         display: raw_path.clone(),
-                        lines: total_lines,
+                        lines: head.total_lines,
                     },
                 });
             }
@@ -576,5 +655,105 @@ mod tests {
             },
         };
         assert_eq!(f.label(), "Read x (1 line)");
+    }
+    /// Spec: a FIFO blocks `open` until a writer appears, and this expansion
+    /// runs on the TUI loop. The mention is skipped with the file kind named;
+    /// no read is attempted. A watchdog fails the test instead of hanging it.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_skipped_without_a_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipe = tmp.path().join("pipe.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo must be available on unix CI");
+        assert!(status.success(), "mkfifo failed");
+
+        let text = format!("@{}", pipe.display());
+        let cwd = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(expand_mentions_with_cwd(&text, &cfg(), &cwd));
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the expansion must not block on a named pipe");
+
+        assert!(!out.augmented_text.contains("<attached_file"));
+        match &out.cards[0].kind {
+            MentionCardKind::Skipped {
+                reason: SkipReason::ReadError(reason),
+                ..
+            } => assert!(reason.contains("named pipe"), "{reason}"),
+            other => panic!("expected Skipped(ReadError), got {other:?}"),
+        }
+    }
+
+    /// Spec: a device has no end. It is skipped by its kind, not read up to
+    /// the cap.
+    #[cfg(unix)]
+    #[test]
+    fn a_character_device_is_skipped_without_a_read() {
+        let out = expand_mentions_with_cwd("@/dev/zero", &cfg(), Path::new("/"));
+        assert!(!out.augmented_text.contains("<attached_file"));
+        assert!(matches!(
+            &out.cards[0].kind,
+            MentionCardKind::Skipped {
+                reason: SkipReason::ReadError(reason),
+                ..
+            } if reason.contains("character device")
+        ));
+    }
+
+    /// Spec: the line count is the whole file's, counted as `str::lines`
+    /// does — a last line with no newline counts, a trailing newline adds
+    /// none, an empty file has none — for a file under and over the cap.
+    #[test]
+    fn line_count_matches_str_lines_with_and_without_a_final_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long = "y".repeat(MAX_FILE_BYTES);
+        let cases: Vec<String> = vec![
+            String::new(),
+            "one".to_string(),
+            "one\n".to_string(),
+            "one\ntwo".to_string(),
+            format!("{long}\nsecond\nthird"),
+            format!("{long}\nsecond\nthird\n"),
+        ];
+        for (i, content) in cases.iter().enumerate() {
+            let p = tmp.path().join(format!("f{i}.txt"));
+            std::fs::write(&p, content).unwrap();
+            let head = read_file_head(&p).unwrap();
+            assert_eq!(head.total_lines, content.lines().count(), "case {i}");
+            assert_eq!(head.truncated, content.len() > MAX_FILE_BYTES, "case {i}");
+        }
+    }
+
+    /// Spec: the cut at the cap can fall inside a multi-byte character. The
+    /// head ends before that character and the file still attaches; a file
+    /// that is not text is still a read error.
+    #[test]
+    fn a_character_split_by_the_cap_is_dropped_and_binary_is_still_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 'é' is two bytes: an odd prefix puts the cap in the middle of one.
+        let p = tmp.path().join("accents.txt");
+        std::fs::write(&p, format!("x{}", "é".repeat(MAX_FILE_BYTES))).unwrap();
+        let head = read_file_head(&p).unwrap();
+        assert!(head.truncated);
+        assert_eq!(head.text.len(), MAX_FILE_BYTES - 1);
+        assert!(head.text.ends_with('é'));
+
+        let bin = tmp.path().join("blob.bin");
+        std::fs::write(&bin, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let text = format!("@{}", bin.display());
+        let out = expand_mentions_with_cwd(&text, &cfg(), tmp.path());
+        assert!(matches!(
+            &out.cards[0].kind,
+            MentionCardKind::Skipped {
+                reason: SkipReason::ReadError(_),
+                ..
+            }
+        ));
     }
 }

@@ -23,6 +23,12 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
     // entry holds the pre-resolved display string to append in dim after the
     // link text (e.g. " (src/foo.rs:L12)"). `None` = non-local (URL), no suffix.
     let mut link_suffix_stack: Vec<Option<String>> = Vec::new();
+    // The visible text of each open link, to tell when the suffix would only
+    // say the label again.
+    let mut link_label_stack: Vec<String> = Vec::new();
+    // The current line holds a list marker and nothing else. The first block
+    // of the item belongs on that line, so it must not flush the marker.
+    let mut marker_pending = false;
 
     let wrap_width = width.saturating_sub(2) as usize;
 
@@ -30,7 +36,9 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
-                    flush_line(&mut current_spans, &mut lines);
+                    if !std::mem::take(&mut marker_pending) {
+                        flush_line(&mut current_spans, &mut lines);
+                    }
                     // H4–H6 share the italic style (matching the heading hierarchy), but each level
                     // still prints its own number of `#` hashes for the marker prefix.
                     let (style, hashes) = match level {
@@ -46,10 +54,20 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                     style_stack.push(style);
                 }
                 Tag::Paragraph => {
-                    flush_line(&mut current_spans, &mut lines);
+                    // A loose list wraps each item's text in a paragraph. The
+                    // first one continues the marker's line; a later one
+                    // starts under the item's text, not at the margin.
+                    // A quote starts its lines with `> `, not with a hang.
+                    if !std::mem::take(&mut marker_pending) {
+                        flush_line(&mut current_spans, &mut lines);
+                        if !in_blockquote {
+                            push_hang(&mut current_spans, &list_item_indents);
+                        }
+                    }
                 }
                 Tag::CodeBlock(kind) => {
                     flush_line(&mut current_spans, &mut lines);
+                    marker_pending = false;
                     in_code_block = true;
                     code_block_lang = match kind {
                         CodeBlockKind::Fenced(info) => {
@@ -84,11 +102,13 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                 }
                 Tag::BlockQuote(_) => {
                     flush_line(&mut current_spans, &mut lines);
+                    marker_pending = false;
                     in_blockquote = true;
                     style_stack.push(theme::success_style());
                 }
                 Tag::List(start) => {
                     flush_line(&mut current_spans, &mut lines);
+                    marker_pending = false;
                     ordered_index = start;
                     list_depth += 1;
                 }
@@ -108,11 +128,13 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                         b
                     };
                     list_item_indents.push(bullet.chars().count());
+                    marker_pending = true;
                 }
                 Tag::Link { dest_url, .. } => {
                     let base = current_style(&style_stack);
                     style_stack.push(base.fg(theme::cyan()).add_modifier(Modifier::UNDERLINED));
                     link_suffix_stack.push(resolve_local_link(dest_url.as_ref()));
+                    link_label_stack.push(String::new());
                 }
                 _ => {}
             },
@@ -136,8 +158,13 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                 }
                 TagEnd::Link => {
                     style_stack.pop();
+                    let label = link_label_stack.pop().unwrap_or_default();
+                    // `[src/a.rs](src/a.rs)` already shows where it points. A
+                    // suffix that adds a line anchor differs and stays.
                     if let Some(Some(suffix)) = link_suffix_stack.pop() {
-                        current_spans.push(Span::styled(format!(" ({suffix})"), theme::dim()));
+                        if label.trim() != suffix {
+                            current_spans.push(Span::styled(format!(" ({suffix})"), theme::dim()));
+                        }
                     }
                 }
                 TagEnd::BlockQuote(_) => {
@@ -155,10 +182,15 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                 TagEnd::Item => {
                     flush_line(&mut current_spans, &mut lines);
                     list_item_indents.pop();
+                    marker_pending = false;
                 }
                 _ => {}
             },
             Event::Text(text) => {
+                marker_pending = false;
+                if let Some(label) = link_label_stack.last_mut() {
+                    label.push_str(&text);
+                }
                 let style = current_style(&style_stack);
                 if in_blockquote && current_spans.is_empty() {
                     // blockquote prefix: dim green `> ` marker.
@@ -205,6 +237,10 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                 }
             }
             Event::Code(code) => {
+                marker_pending = false;
+                if let Some(label) = link_label_stack.last_mut() {
+                    label.push_str(&code);
+                }
                 current_spans.push(Span::styled(format!("`{code}`"), theme::code_style()));
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -212,6 +248,7 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
             }
             Event::Rule => {
                 flush_line(&mut current_spans, &mut lines);
+                marker_pending = false;
                 lines.push(Line::from(Span::styled(
                     "─".repeat(wrap_width.min(40)),
                     theme::dim(),
@@ -296,6 +333,13 @@ fn resolve_local_link(dest: &str) -> Option<String> {
         return None;
     }
     Some(format!("{resolved}{}", anchor.unwrap_or_default()))
+}
+
+/// Start a line inside a list item under the item's text column.
+fn push_hang(spans: &mut Vec<Span<'static>>, list_item_indents: &[usize]) {
+    if let Some(hang) = list_item_indents.last().copied().filter(|hang| *hang > 0) {
+        spans.push(Span::raw(" ".repeat(hang)));
+    }
 }
 
 fn flush_line(spans: &mut Vec<Span<'static>>, lines: &mut Vec<Line<'static>>) {
@@ -504,5 +548,91 @@ mod tests {
         if let Some(last) = lines.last() {
             assert!(!last.spans.is_empty());
         }
+    }
+    /// Spec: a loose list (blank lines between items) wraps each item's text
+    /// in a paragraph. The text stays on the marker's line, for both kinds of
+    /// marker; the marker never stands alone.
+    #[test]
+    fn a_loose_list_keeps_each_marker_on_the_line_of_its_text() {
+        let texts = text_of(&render_markdown("- one\n\n- two", 80));
+        assert!(texts.contains(&"- one".to_string()), "{texts:?}");
+        assert!(texts.contains(&"- two".to_string()), "{texts:?}");
+
+        let texts = text_of(&render_markdown("1. first\n\n2. second", 80));
+        assert!(texts.contains(&"1. first".to_string()), "{texts:?}");
+        assert!(texts.contains(&"2. second".to_string()), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| ["- ", "1. ", "2. "].contains(&t.as_str())),
+            "no marker alone on a line: {texts:?}"
+        );
+    }
+
+    /// Spec: a heading that opens a list item shares the marker's line too.
+    #[test]
+    fn a_heading_that_opens_a_list_item_stays_on_the_marker_line() {
+        let texts = text_of(&render_markdown("- # Title\n  `code` after", 80));
+        assert!(texts.contains(&"- # Title".to_string()), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Title") && t.contains("code")),
+            "the code starts its own line: {texts:?}"
+        );
+    }
+
+    /// Spec: a second paragraph in a list item starts under the item's text,
+    /// not at the margin, and a paragraph after the list starts at the margin.
+    #[test]
+    fn a_later_paragraph_in_a_list_item_hangs_under_the_item_text() {
+        let texts = text_of(&render_markdown("1. first\n\n   more\n\nafter", 80));
+        assert!(texts.contains(&"1. first".to_string()), "{texts:?}");
+        assert!(texts.contains(&"   more".to_string()), "{texts:?}");
+        assert!(texts.contains(&"after".to_string()), "{texts:?}");
+    }
+
+    /// Spec: a quote inside a list item keeps its `> ` marker, in a loose
+    /// item and in a tight one. The hang for a later paragraph must not take
+    /// the place of the marker.
+    #[test]
+    fn a_blockquote_in_a_list_item_keeps_its_marker() {
+        for input in ["1. first\n\n   > note", "- item\n  > note"] {
+            let texts = text_of(&render_markdown(input, 80));
+            assert!(
+                texts.contains(&"> note".to_string()),
+                "{input:?}: {texts:?}"
+            );
+        }
+    }
+
+    /// Spec: a block that takes the marker's line for itself (a rule here)
+    /// uses up the marker. The paragraph after it hangs like any later one.
+    #[test]
+    fn a_paragraph_after_a_block_that_took_the_marker_line_still_hangs() {
+        let texts = text_of(&render_markdown("- ***\n\n  para", 80));
+        assert!(texts.contains(&"  para".to_string()), "{texts:?}");
+    }
+
+    /// Spec: a local file link whose label is the destination prints once.
+    /// A label in code spans counts by its text.
+    #[test]
+    fn a_file_link_labelled_with_its_own_path_prints_the_path_once() {
+        let texts = text_of(&render_markdown("see [docs/guide.md](docs/guide.md)", 80));
+        assert_eq!(texts, vec!["see docs/guide.md"]);
+
+        let texts = text_of(&render_markdown("see [`src/a.rs`](src/a.rs) now", 80));
+        assert_eq!(texts, vec!["see `src/a.rs` now"]);
+    }
+
+    /// Spec: the destination still shows when it says more than the label —
+    /// a different name, or a line anchor the label lacks.
+    #[test]
+    fn a_file_link_keeps_the_destination_that_differs_from_its_label() {
+        let texts = text_of(&render_markdown("[the guide](docs/guide.md)", 80));
+        assert_eq!(texts, vec!["the guide (docs/guide.md)"]);
+
+        let texts = text_of(&render_markdown("[docs/guide.md](docs/guide.md#L12)", 80));
+        assert_eq!(texts, vec!["docs/guide.md (docs/guide.md:L12)"]);
     }
 }

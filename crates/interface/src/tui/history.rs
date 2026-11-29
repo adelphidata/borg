@@ -1431,6 +1431,38 @@ fn render_shell_approval(command: &str, status: &ApprovalStatus) -> Vec<Line<'st
     ]
 }
 
+/// The last `max_chars` characters of a growing thought, redacted as the
+/// thinking cell is, for the one-line status row. Only the window is copied
+/// and scanned, so the cost per delta does not grow with the thought.
+///
+/// The redaction runs on the accumulated text for the reason given in
+/// [`render_thinking`]: a secret split across two deltas is whole only here.
+/// A pattern needs the head of its token (`eyJ…`, `-----BEGIN`), so a token
+/// the window starts inside would pass as plain text: the window then starts
+/// at the next whitespace, and the cut token is not shown at all.
+pub(super) fn redacted_tail(text: &str, max_chars: usize) -> String {
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(max_chars.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    let cut_a_token = text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|before| !before.is_whitespace());
+    let window = if cut_a_token {
+        let window = &text[start..];
+        window
+            .find(char::is_whitespace)
+            .map_or("", |i| &window[i..])
+    } else {
+        &text[start..]
+    };
+    current_policy()
+        .apply(OutputSink::Tui, None, window)
+        .into_owned()
+}
+
 /// Render reasoning as a dim + italic bullet block, no box.
 /// Header line: "• thinking" (dim, italic) — bullet matches assistant
 /// bullet width so wrapped continuation lines hang under the body.
