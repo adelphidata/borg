@@ -70,7 +70,10 @@ pub fn turn_stream_error_text(status: &tonic::Status) -> String {
 
 /// [`turn_stream_error_text`] for an RPC error wrapped in `anyhow` context.
 pub fn rpc_error_text(error: &anyhow::Error) -> String {
-    match error.chain().find_map(|e| e.downcast_ref::<tonic::Status>()) {
+    match error
+        .chain()
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+    {
         Some(status) if is_daemon_transport_loss(status) => DAEMON_CONNECTION_LOST.to_string(),
         _ => format!("{error:#}"),
     }
@@ -413,7 +416,10 @@ async fn report_lost_reply(notify: &mpsc::Sender<CoreEvent>, error: &anyhow::Err
 }
 
 fn lost_reply_text(error: &anyhow::Error) -> String {
-    match error.chain().find_map(|e| e.downcast_ref::<tonic::Status>()) {
+    match error
+        .chain()
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+    {
         Some(status) if is_daemon_transport_loss(status) => {
             "Your answer did not reach Borg: the connection to its background service was lost. \
              Send your message again to retry."
@@ -655,8 +661,8 @@ mod tests {
         let wrapped = anyhow::Error::new(Status::unavailable("transport error"))
             .context("Session.Send failed");
         assert_eq!(rpc_error_text(&wrapped), DAEMON_CONNECTION_LOST);
-        let other = anyhow::Error::new(Status::invalid_argument("too big"))
-            .context("Session.Send failed");
+        let other =
+            anyhow::Error::new(Status::invalid_argument("too big")).context("Session.Send failed");
         assert!(rpc_error_text(&other).contains("too big"));
     }
 
@@ -679,7 +685,9 @@ mod tests {
         else {
             panic!("expected a user-input request");
         };
-        respond.send(HashMap::new()).expect("responder is listening");
+        respond
+            .send(HashMap::new())
+            .expect("responder is listening");
 
         let notice = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
             .await

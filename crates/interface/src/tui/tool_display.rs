@@ -15,8 +15,12 @@ pub enum ExploreEntry {
 /// Semantic display category for a tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolDisplayCategory {
-    Explored { entries: Vec<ExploreEntry> },
-    Ran { command: String },
+    Explored {
+        entries: Vec<ExploreEntry>,
+    },
+    Ran {
+        command: String,
+    },
     /// A step on a persistent `run_shell` session (`action` = start, poll,
     /// write_stdin or kill). `target` is the command for `start` and the
     /// session id otherwise; `input` is the text sent by `write_stdin`.
@@ -25,14 +29,33 @@ pub enum ToolDisplayCategory {
         target: String,
         input: Option<String>,
     },
-    Edited { files: Vec<String>, count: usize },
-    WroteMemory { target: String },
-    ReadMemory { target: String },
-    SearchedMemory { query: String },
-    Browsed { action: String, url: Option<String> },
-    Tasks { action: String },
-    Listed { what: String },
-    Generic { name: String, preview: String },
+    Edited {
+        files: Vec<String>,
+        count: usize,
+    },
+    WroteMemory {
+        target: String,
+    },
+    ReadMemory {
+        target: String,
+    },
+    SearchedMemory {
+        query: String,
+    },
+    Browsed {
+        action: String,
+        url: Option<String>,
+    },
+    Tasks {
+        action: String,
+    },
+    Listed {
+        what: String,
+    },
+    Generic {
+        name: String,
+        preview: String,
+    },
 }
 
 /// What a `run_shell` call with an `action` does to a persistent session.

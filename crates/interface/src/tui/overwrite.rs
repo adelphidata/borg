@@ -144,11 +144,7 @@ mod tests {
                 "downloading 9 files\r\x1b[Kdone",
                 "done",
             ),
-            (
-                "explicit 0K behaves like K",
-                "abcdef\r\x1b[0KXY",
-                "XY",
-            ),
+            ("explicit 0K behaves like K", "abcdef\r\x1b[0KXY", "XY"),
             (
                 "2K clears the whole line without moving the cursor",
                 "abcdef\x1b[2Kgh",

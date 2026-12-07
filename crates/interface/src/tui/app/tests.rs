@@ -1512,6 +1512,9 @@ fn cells_before_a_tool_call_flush_to_scrollback_mid_turn() {
     }
 }
 
+/// A way into another conversation, named for the assertion message.
+type ConversationSwitch = (&'static str, fn(&mut App));
+
 #[test]
 fn switching_conversations_drops_input_written_for_the_old_one() {
     // Every path into another conversation leaves the old one's input behind:
@@ -1520,7 +1523,7 @@ fn switching_conversations_drops_input_written_for_the_old_one() {
     // `/new` switches at once; `/resume` switches when the load succeeds,
     // which runs `switch_conversation` (see the test below for the failure
     // side).
-    let paths: [(&str, fn(&mut App)); 2] = [
+    let paths: [ConversationSwitch; 2] = [
         ("/new", |app| drop(app.try_handle_command("/new"))),
         ("loaded session", |app| app.switch_conversation()),
     ];
@@ -1564,7 +1567,7 @@ fn a_tool_call_after_new_or_resume_does_not_index_past_the_transcript() {
     // `/new` cleared the cells but kept the scrollback watermark, so the
     // next tool result sliced `cells[watermark..]` past the end and the TUI
     // crashed ("watermark past end").
-    let paths: [(&str, fn(&mut App)); 2] = [
+    let paths: [ConversationSwitch; 2] = [
         ("/new", |app| drop(app.try_handle_command("/new"))),
         ("loaded session", |app| app.switch_conversation()),
     ];
@@ -2300,16 +2303,24 @@ fn an_image_over_the_message_limit_is_refused_with_its_size() {
     // Alone: the clipboard image is never attached.
     let too_big = vec![0u8; MAX_MESSAGE_IMAGE_BYTES + 5 * MB];
     let paste = classify_clipboard(Some(too_big), None).expect("a paste");
-    assert_eq!(paste, ClipboardPaste::TooLarge(MAX_MESSAGE_IMAGE_BYTES + 5 * MB));
+    assert_eq!(
+        paste,
+        ClipboardPaste::TooLarge(MAX_MESSAGE_IMAGE_BYTES + 5 * MB)
+    );
     let mut app = make_app();
     app.apply_clipboard_paste(paste);
     assert!(app.composer.take_image_attachments().is_empty());
-    assert!(app.cells.iter().any(|c| matches!(c,
-        HistoryCell::System { text } if text == "Image is too large (20 MB); the limit is 15 MB.")));
+    assert!(
+        app.cells.iter().any(|c| matches!(c,
+        HistoryCell::System { text } if text == "Image is too large (20 MB); the limit is 15 MB."))
+    );
 
     // Together: the first fits, the second would overflow the message.
     let mut app = make_app();
-    app.apply_clipboard_paste(ClipboardPaste::Image(vec![0u8; 10 * MB], "image/png".into()));
+    app.apply_clipboard_paste(ClipboardPaste::Image(
+        vec![0u8; 10 * MB],
+        "image/png".into(),
+    ));
     app.apply_clipboard_paste(ClipboardPaste::Image(vec![0u8; 6 * MB], "image/png".into()));
     let attached = app.composer.take_image_attachments();
     assert_eq!(attached.len(), 1, "only the first image fits");
@@ -2892,13 +2903,22 @@ fn summarize_tool_args_prefers_known_fields_per_tool() {
 fn summarize_tool_args_names_shell_session_steps() {
     use super::events::summarize_tool_args;
     let cases = [
-        (r#"{"action":"poll","session_id":"sh-2-ab"}"#, "checking sh-2-ab"),
+        (
+            r#"{"action":"poll","session_id":"sh-2-ab"}"#,
+            "checking sh-2-ab",
+        ),
         (
             r#"{"action":"write_stdin","session_id":"sh-2-ab","stdin":"q\n"}"#,
             "input to sh-2-ab",
         ),
-        (r#"{"action":"kill","session_id":"sh-2-ab"}"#, "stopping sh-2-ab"),
-        (r#"{"action":"start","command":"npm run dev"}"#, "npm run dev"),
+        (
+            r#"{"action":"kill","session_id":"sh-2-ab"}"#,
+            "stopping sh-2-ab",
+        ),
+        (
+            r#"{"action":"start","command":"npm run dev"}"#,
+            "npm run dev",
+        ),
     ];
     for (args, expected) in cases {
         assert_eq!(summarize_tool_args("run_shell", args), expected, "{args}");
@@ -3580,7 +3600,10 @@ fn ask_one_question(
 #[test]
 fn a_question_overlay_closes_when_its_turn_ends() {
     let endings: [(&str, AgentEvent); 3] = [
-        ("lost connection", AgentEvent::Error(DAEMON_CONNECTION_LOST.into())),
+        (
+            "lost connection",
+            AgentEvent::Error(DAEMON_CONNECTION_LOST.into()),
+        ),
         ("error", AgentEvent::Error("anthropic returned 500".into())),
         ("complete", AgentEvent::TurnComplete),
     ];
@@ -3646,6 +3669,9 @@ fn ctrl_c_backs_out_of_every_modal_prompt() {
     let mut app = make_app();
     app.state = AppState::ConfirmingUninstall;
     let action = app.handle_key(ctrl_c).unwrap();
-    assert!(matches!(action, AppAction::Continue), "nothing is uninstalled");
+    assert!(
+        matches!(action, AppAction::Continue),
+        "nothing is uninstalled"
+    );
     assert!(matches!(app.state, AppState::Idle));
 }

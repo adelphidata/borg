@@ -1379,7 +1379,9 @@ async fn run_event_loop(
                                 .await;
                         }
                         Err(e) => {
-                            let _ = event_tx.send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e))).await;
+                            let _ = event_tx
+                                .send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e)))
+                                .await;
                         }
                     }
                     watch.end_own_turn();
@@ -1412,8 +1414,9 @@ async fn run_event_loop(
                                 .await;
                         }
                         Err(e) => {
-                            if let Err(send_err) =
-                                event_tx.send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e))).await
+                            if let Err(send_err) = event_tx
+                                .send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e)))
+                                .await
                             {
                                 tracing::warn!(error = %send_err, "failed to surface resume error");
                             }
@@ -1711,8 +1714,9 @@ async fn run_event_loop(
                                 "Loaded session: {} ({} messages)",
                                 s.title, s.message_count
                             )),
-                            Err(e) => app
-                                .push_system_message(format!("Loaded, but GetState failed: {e}")),
+                            Err(e) => {
+                                app.push_system_message(format!("Loaded, but GetState failed: {e}"))
+                            }
                         }
                     }
                     Err(e) => {

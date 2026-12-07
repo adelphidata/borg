@@ -675,7 +675,11 @@ mod tests {
             ("[Map](guide.md#L4C)", "Map"),
         ];
         for (input, expected) in cases {
-            assert_eq!(text_of(&render_markdown(input, 80)), vec![expected], "{input}");
+            assert_eq!(
+                text_of(&render_markdown(input, 80)),
+                vec![expected],
+                "{input}"
+            );
         }
     }
 }

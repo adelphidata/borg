@@ -389,8 +389,7 @@ impl OnboardingState {
         }
         // Any other chord (Ctrl+V, Alt+x) is not text: inserting its letter
         // would put a stray `v` into a name or an API key.
-        if matches!(key.code, KeyCode::Char(_))
-            && !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+        if matches!(key.code, KeyCode::Char(_)) && !(key.modifiers - KeyModifiers::SHIFT).is_empty()
         {
             return;
         }
