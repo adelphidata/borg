@@ -444,39 +444,11 @@ impl AgentBackend {
             agent.set_goal_event_sink(bus.as_sink());
         }
 
-        // Register the same hook set the in-process REPL/TUI uses. Failed
-        // registration is non-fatal — log so operators can debug "why is XP
-        // not advancing" rather than have it silently drop.
-        match cortex::vitals::VitalsHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "vitals hook unavailable"),
-        }
-        match cortex::activity_log::ActivityHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "activity_log hook unavailable"),
-        }
-        match cortex::bond::BondHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "bond hook unavailable"),
-        }
-        if agent.config().evolution.enabled {
-            match cortex::evolution::EvolutionHook::new().await {
-                Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-                Err(e) => tracing::warn!(error = %e, "evolution hook unavailable"),
-            }
-        }
-        match cortex::budgets::BudgetHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "budget hook unavailable"),
-        }
-        for hook in cortex::hooks::ScriptHook::load_all(agent.config().hooks.enabled) {
-            agent.hook_registry_mut().register(Box::new(hook));
-        }
-        // Outbound signed webhooks (webhooks.endpoints). None when unconfigured;
-        // construction problems are logged inside from_config, never fatal.
-        if let Some(hook) = cortex::hooks::WebhookHook::from_config(&agent.config().webhooks) {
-            agent.hook_registry_mut().register(Box::new(hook));
-        }
+        // Hooks that cannot be built are logged and left out inside the
+        // helper, so operators can debug "why is XP not advancing" rather
+        // than have it silently drop.
+        let hook_config = agent.config().clone();
+        cortex::hooks::register_session_hooks(agent.hook_registry_mut(), &hook_config).await;
 
         if let Some(id) = resume_id {
             if let Err(e) = agent.load_session(id) {
