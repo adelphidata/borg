@@ -284,6 +284,11 @@ impl<'a> App<'a> {
                 self.stream_status
                     .set_details(Some(format!("rate limited — retrying in {delay_secs}s")));
             }
+            ReconnectReason::Overloaded => {
+                self.stream_status.set_header("Server is busy");
+                self.stream_status
+                    .set_details(Some(format!("overloaded — retrying in {delay_secs}s")));
+            }
         }
     }
 

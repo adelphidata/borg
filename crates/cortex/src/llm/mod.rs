@@ -255,8 +255,8 @@ pub struct UsageData {
     pub upstream: Option<String>,
 }
 
-/// Why a stream is paused before a retry. Only the two causes whose wait is
-/// long enough to read as a hang are named; shorter retries stay silent.
+/// Why a stream is paused before a retry. Only the causes whose wait is long
+/// enough to read as a hang are named; shorter retries stay silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectReason {
     /// The connection dropped or could not be established.
@@ -265,6 +265,11 @@ pub enum ReconnectReason {
     /// network is fine, so "waiting for network" would send the user to the
     /// wrong fix.
     RateLimited,
+    /// The provider said it is overloaded or unavailable (a 5xx, or an
+    /// overloaded error in the stream). Its backoff grows with each attempt,
+    /// so the later waits run long; named only when the wait is a second or
+    /// more, so a quick retry stays silent.
+    Overloaded,
 }
 
 /// Events emitted during SSE streaming from the LLM.
@@ -3025,6 +3030,9 @@ impl LlmClient {
                         let reconnect_reason = match e.reason() {
                             FailoverReason::ConnectionLost => Some(ReconnectReason::ConnectionLost),
                             FailoverReason::RateLimit => Some(ReconnectReason::RateLimited),
+                            FailoverReason::Overloaded if delay.as_secs() >= 1 => {
+                                Some(ReconnectReason::Overloaded)
+                            }
                             _ => None,
                         };
                         if let Some(reason) = reconnect_reason {

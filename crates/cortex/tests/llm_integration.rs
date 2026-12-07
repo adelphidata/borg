@@ -367,6 +367,57 @@ async fn rate_limit_retry_announces_a_server_busy_pause() {
     );
 }
 
+/// A 503 the client retries waited in silence behind the thinking spinner,
+/// even when the provider asked for a long pause. The wait is now announced,
+/// as the provider being busy rather than the network being down.
+#[tokio::test]
+async fn overloaded_retry_announces_a_server_busy_pause() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("retry-after", "1")
+                .set_body_string(r#"{"error":{"message":"overloaded"}}"#),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let body = sse_body(&[
+        r#"{"choices":[{"delta":{"content":"after the pause"},"finish_reason":"stop"}]}"#,
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&server)
+        .await;
+
+    let mut config = test_config(&server.uri());
+    config.llm.max_retries = 1;
+    let mut client = LlmClient::new(&config).await.expect("client");
+    let (tx, rx) = mpsc::channel(64);
+
+    client
+        .stream_chat(&user_message("hi"), None, tx)
+        .await
+        .expect("the retry after the 503 succeeds");
+
+    let events = collect_events(rx).await;
+    assert!(
+        events.contains(&"reconnecting:Overloaded:1".to_string()),
+        "a retried 503 must announce its pause as the server being busy, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "text:after the pause"),
+        "the retry's reply must still arrive, got {events:?}"
+    );
+}
+
 /// Drive one `stream_chat` against a single canned response and return the
 /// error text it fails with.
 async fn stream_error_for(response: ResponseTemplate) -> String {
