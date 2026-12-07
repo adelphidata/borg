@@ -73,3 +73,10 @@ pub const TOOL_STREAM_MAX_LINE_BYTES: usize = 4 * 1024;
 /// add a round trip, so a tight deadline misreads a slow reply as "no
 /// answer" and picks the wrong light/dark palette.
 pub const TERMINAL_COLOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Most image bytes one message may carry. The daemon refuses any inbound
+/// turn over `MAX_INBOUND_TURN_BYTES` with an error the user cannot act on;
+/// 1 MiB of that is left for the text and the message framing, so images
+/// under this cap never get a message refused for its size.
+pub const MAX_MESSAGE_IMAGE_BYTES: usize =
+    cortex::session_types::MAX_INBOUND_TURN_BYTES - 1024 * 1024;

@@ -2214,9 +2214,10 @@ fn pasted_image_path_attaches_only_regular_files_within_the_cap() {
     // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
     let huge = tmp.path().join("huge.jpg");
+    let huge_len = super::super::constants::MAX_MESSAGE_IMAGE_BYTES + 1;
     std::fs::File::create(&huge)
         .unwrap()
-        .set_len(cortex::constants::MAX_IMAGE_FILE_SIZE as u64 + 1)
+        .set_len(huge_len as u64)
         .unwrap();
     let notes = tmp.path().join("notes.txt");
     std::fs::write(&notes, b"text").unwrap();
@@ -2224,9 +2225,14 @@ fn pasted_image_path_attaches_only_regular_files_within_the_cap() {
     let pasted = format!("  {}\n", photo.display());
     assert_eq!(
         read_pasted_image_path(&pasted),
-        Some((b"png bytes".to_vec(), "image/png"))
+        Some(PastedImage::Read(b"png bytes".to_vec(), "image/png"))
     );
-    for path in [&fifo, &huge, &notes, &tmp.path().join("missing.png")] {
+    // Too big to send: reported by size, never read.
+    assert_eq!(
+        read_pasted_image_path(&huge.display().to_string()),
+        Some(PastedImage::TooLarge(huge_len))
+    );
+    for path in [&fifo, &notes, &tmp.path().join("missing.png")] {
         assert_eq!(
             read_pasted_image_path(&path.display().to_string()),
             None,
@@ -2280,6 +2286,35 @@ fn clipboard_read_attaches_images_and_pastes_other_text() {
             "{label}"
         );
     }
+}
+
+/// The daemon refuses a message over its inbound limit with an error the
+/// user cannot act on. An image that would push the message over must be
+/// turned away at paste time with the size and the limit, alone or on top of
+/// images already attached.
+#[test]
+fn an_image_over_the_message_limit_is_refused_with_its_size() {
+    use super::super::constants::MAX_MESSAGE_IMAGE_BYTES;
+    const MB: usize = 1024 * 1024;
+
+    // Alone: the clipboard image is never attached.
+    let too_big = vec![0u8; MAX_MESSAGE_IMAGE_BYTES + 5 * MB];
+    let paste = classify_clipboard(Some(too_big), None).expect("a paste");
+    assert_eq!(paste, ClipboardPaste::TooLarge(MAX_MESSAGE_IMAGE_BYTES + 5 * MB));
+    let mut app = make_app();
+    app.apply_clipboard_paste(paste);
+    assert!(app.composer.take_image_attachments().is_empty());
+    assert!(app.cells.iter().any(|c| matches!(c,
+        HistoryCell::System { text } if text == "Image is too large (20 MB); the limit is 15 MB.")));
+
+    // Together: the first fits, the second would overflow the message.
+    let mut app = make_app();
+    app.apply_clipboard_paste(ClipboardPaste::Image(vec![0u8; 10 * MB], "image/png".into()));
+    app.apply_clipboard_paste(ClipboardPaste::Image(vec![0u8; 6 * MB], "image/png".into()));
+    let attached = app.composer.take_image_attachments();
+    assert_eq!(attached.len(), 1, "only the first image fits");
+    assert!(app.cells.iter().any(|c| matches!(c,
+        HistoryCell::System { text } if text.contains("6 MB, with 10 MB already attached"))));
 }
 
 /// Clipboard text lands in the composer exactly as a terminal paste does.
