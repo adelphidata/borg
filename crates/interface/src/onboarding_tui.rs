@@ -379,6 +379,22 @@ impl OnboardingState {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        // Raw mode turns Ctrl+C into a key instead of SIGINT, so it is the
+        // wizard's job to honour it (and Ctrl+D) as "get me out".
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'd'))
+        {
+            self.cancelled = true;
+            return;
+        }
+        // Any other chord (Ctrl+V, Alt+x) is not text: inserting its letter
+        // would put a stray `v` into a name or an API key.
+        if matches!(key.code, KeyCode::Char(_))
+            && !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+        {
+            return;
+        }
+
         // Esc in credential input cancels back to browsing, not the whole wizard
         if key.code == KeyCode::Esc {
             if self.selecting_model {
@@ -1533,6 +1549,30 @@ mod tests {
             "Initial agent_name not in BORG_NAMES: {}",
             state.agent_name
         );
+    }
+
+    /// Ctrl+C and Ctrl+D quit the wizard from any field; other chords never
+    /// type their letter into the name or API key being entered.
+    #[test]
+    fn ctrl_c_and_ctrl_d_cancel_and_chords_type_nothing() {
+        for c in ['c', 'd'] {
+            let mut state = OnboardingState::new();
+            state.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            assert!(state.cancelled, "Ctrl+{c}");
+        }
+
+        let mut state = OnboardingState::new();
+        state.user_name.clear();
+        for key in [
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+        ] {
+            state.handle_key(key);
+        }
+        assert_eq!(state.user_name, "Ab");
+        assert!(!state.cancelled);
     }
 
     #[test]

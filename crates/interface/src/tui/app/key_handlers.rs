@@ -205,6 +205,11 @@ impl<'a> App<'a> {
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        if is_ctrl_c(&key) {
+            self.push_system_message("Uninstall cancelled.".to_string());
+            self.state = AppState::Idle;
+            return Ok(AppAction::Continue);
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 return Ok(AppAction::Uninstall);
@@ -223,6 +228,20 @@ impl<'a> App<'a> {
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        // Ctrl+C means "stop": deny the command, then interrupt the turn the
+        // same way Ctrl+C does while it streams.
+        if is_ctrl_c(&key) {
+            if let AppState::AwaitingApproval { respond } = &mut self.state {
+                if let Some(tx) = respond.take() {
+                    let _ = tx.send(false);
+                }
+            }
+            if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
+                *status = ApprovalStatus::Denied;
+            }
+            self.resume_streaming();
+            return self.handle_key_streaming(key);
+        }
         if let AppState::AwaitingApproval { respond } = &mut self.state {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -251,6 +270,11 @@ impl<'a> App<'a> {
 
     fn handle_key_plan_review(&mut self, key: crossterm::event::KeyEvent) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        if is_ctrl_c(&key) {
+            self.plan_overlay.dismiss();
+            self.state = AppState::Idle;
+            return Ok(AppAction::Continue);
+        }
         match key.code {
             KeyCode::BackTab => {
                 self.plan_overlay.cycle();
@@ -991,4 +1015,13 @@ mod voice_key_tests {
             );
         }
     }
+}
+
+/// Ctrl+C. Raw mode delivers it as a key, not SIGINT, so every modal state
+/// has to honour it itself.
+fn is_ctrl_c(key: &crossterm::event::KeyEvent) -> bool {
+    key.code == crossterm::event::KeyCode::Char('c')
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
 }

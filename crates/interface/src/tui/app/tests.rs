@@ -3584,3 +3584,33 @@ fn a_lost_daemon_connection_is_not_reported_as_a_provider_failure() {
     assert_eq!(shown, DAEMON_CONNECTION_LOST);
     assert!(matches!(app.state, AppState::Idle));
 }
+
+/// Raw mode delivers Ctrl+C as a key, so a modal prompt that ignores it
+/// leaves the user no way to say "stop". At the shell-approval prompt it
+/// denies the command and interrupts the turn; at the plan review and the
+/// uninstall confirmation it backs out like Esc.
+#[test]
+fn ctrl_c_backs_out_of_every_modal_prompt() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    let mut app = make_app();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let token = CancellationToken::new();
+    app.cancel_token = Some(token.clone());
+    app.state = AppState::AwaitingApproval { respond: Some(tx) };
+    app.handle_key(ctrl_c).unwrap();
+    assert_eq!(rx.try_recv(), Ok(false), "the command is denied");
+    assert!(token.is_cancelled(), "the turn is interrupted");
+    assert!(matches!(app.state, AppState::Idle));
+
+    let mut app = make_app();
+    app.state = AppState::PlanReview;
+    app.handle_key(ctrl_c).unwrap();
+    assert!(matches!(app.state, AppState::Idle));
+
+    let mut app = make_app();
+    app.state = AppState::ConfirmingUninstall;
+    let action = app.handle_key(ctrl_c).unwrap();
+    assert!(matches!(action, AppAction::Continue), "nothing is uninstalled");
+    assert!(matches!(app.state, AppState::Idle));
+}
