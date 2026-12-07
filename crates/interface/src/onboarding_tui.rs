@@ -1836,6 +1836,7 @@ mod tests {
 
     #[test]
     fn model_selection_up_down_navigation() {
+        let _models = crate::openrouter_catalog::tests::CACHE_TEST_LOCK.blocking_lock();
         let mut state = OnboardingState::new();
         state.selecting_model = true;
         state.provider_index = 0; // OpenRouter
@@ -1860,6 +1861,7 @@ mod tests {
 
     #[test]
     fn model_selection_pagedown_jumps_and_clamps() {
+        let _models = crate::openrouter_catalog::tests::CACHE_TEST_LOCK.blocking_lock();
         let mut state = OnboardingState::new();
         state.selecting_model = true;
         state.provider_index = 0;
@@ -1933,6 +1935,7 @@ mod tests {
 
     #[test]
     fn build_result_uses_model_index() {
+        let _models = crate::openrouter_catalog::tests::CACHE_TEST_LOCK.blocking_lock();
         let mut state = OnboardingState::new();
         state.user_name = "Test".to_string();
         state.provider_index = 0; // OpenRouter
