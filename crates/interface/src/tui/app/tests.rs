@@ -2416,6 +2416,20 @@ fn key_chars_go_to_popup_not_composer_during_streaming() {
     assert!(app.composer.text().is_empty());
 }
 
+/// With no popup open, a paste during a turn is type-ahead like typed keys:
+/// it must land in the composer where the user can see and send it, not in
+/// the unacknowledged-steer list nothing ever draws or sends.
+#[test]
+fn paste_during_streaming_lands_in_the_composer() {
+    let mut app = make_app();
+    app.state = AppState::Streaming {
+        start: std::time::Instant::now(),
+    };
+    app.handle_paste("check the logs too".to_string());
+    assert_eq!(app.composer.text(), "check the logs too");
+    assert!(app.pending_steers.is_empty());
+}
+
 #[test]
 fn model_exact_opens_popup() {
     let mut app = make_app();

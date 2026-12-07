@@ -1032,11 +1032,20 @@ impl<'a> App<'a> {
                 }
                 AppAction::Continue
             }
-            _ => {
-                // While streaming, queue the pasted text
-                self.pending_steers.push_back(text);
+            // Typed keys reach the composer during a turn (type-ahead), so a
+            // paste goes there too: the user sends it as a steer or the next
+            // prompt. `pending_steers` only lists steers the daemon has yet to
+            // echo — text put there is never drawn and never sent.
+            AppState::Streaming { .. } => {
+                self.composer.handle_paste(&text);
                 AppAction::Continue
             }
+            // Modal states take single keys (y/n, 1-3, pager keys) and ignore
+            // typed text; a paste is text, so it is ignored the same way.
+            AppState::AwaitingApproval { .. }
+            | AppState::PlanReview
+            | AppState::TranscriptPager
+            | AppState::ConfirmingUninstall => AppAction::Continue,
         }
     }
 
