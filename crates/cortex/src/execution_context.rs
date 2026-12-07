@@ -153,6 +153,22 @@ impl ExecutionContext {
         }
     }
 
+    /// The same context working in `dir` instead.
+    ///
+    /// Everything that bounds the session is kept — root, enforcement, the
+    /// IDE bridge, registry and session id — so a narrower working folder can
+    /// never widen what the call may touch. `dir` must be a folder inside the
+    /// workspace root; pass one already resolved through this context.
+    pub fn with_workspace_cwd(&self, dir: PathBuf) -> Result<Self> {
+        if !dir.is_dir() {
+            bail!("{} is not a folder", dir.display());
+        }
+        self.ensure_within_workspace(&dir)?;
+        let mut scoped = self.clone();
+        scoped.workspace_cwd = dir;
+        Ok(scoped)
+    }
+
     /// Attach an optional IDE-backed text-file bridge.
     pub fn with_text_file_bridge(mut self, bridge: Option<Arc<dyn TextFileBridge>>) -> Self {
         self.text_file_bridge = bridge;

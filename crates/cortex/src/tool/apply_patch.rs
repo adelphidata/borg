@@ -16,6 +16,11 @@ pub(crate) struct ApplyPatchArgs {
     /// variant; aliased tools (`apply_skill_patch`, `create_channel`) ignore it.
     #[serde(default)]
     pub target: Option<String>,
+    /// Folder relative paths resolve against, for `target=cwd`. Not in the
+    /// tool schema: set when a `run_shell` call that wraps a patch is turned
+    /// into this tool, so the shell call's `workdir` still applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 impl ApplyPatchArgs {

@@ -490,10 +490,23 @@ pub async fn handle_run_shell_with_context(
     // verified patch path. The shell binary `apply_patch` doesn't exist on
     // `$PATH`, so running it raw fails; we also lose blocked-path
     // enforcement, vitals classification, and the patch's own rollback.
+    //
+    // The agent loop already turns such a call into an `apply_patch` call
+    // before hooks run; this covers callers that reach the handler directly.
+    // Either way the patch applies in this session's folder (or `workdir`),
+    // under its confinement — never the daemon's own directory.
     if action == "run" {
         if let Some(patch_text) = coding::maybe_extract_apply_patch_from_shell(command) {
-            let patch_args = serde_json::json!({ "patch": patch_text });
-            return crate::tool_handlers::filesystem::handle_apply_patch(&patch_args, config);
+            let mut patch_args = serde_json::json!({ "patch": patch_text });
+            if let Some(dir) = &workdir {
+                patch_args["workdir"] = serde_json::json!(dir);
+            }
+            return crate::tool_handlers::filesystem::handle_apply_patch_unified_with_context(
+                &patch_args,
+                config,
+                ctx,
+            )
+            .await;
         }
     }
 
@@ -2808,5 +2821,51 @@ mod denial_prefix_tests {
                 "refusal for {command:?} must start with the exported prefix, got: {out}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod session_folder_tests {
+    //! Where a `run_shell` call does its work: the session's folder (or the
+    //! call's `workdir`), never the daemon's own directory.
+
+    use super::*;
+
+    fn ctx_in(dir: &std::path::Path) -> ExecutionContext {
+        ExecutionContext::unrestricted_in(dir).unwrap()
+    }
+
+    async fn run(args: serde_json::Value, ctx: &ExecutionContext) -> String {
+        let (tx, _rx) = mpsc::channel(64);
+        handle_run_shell_with_context(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &tx,
+            "call-f",
+            None,
+            ctx,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A caller that reaches the handler directly (not through the agent
+    /// loop's reroute) still gets the patch applied in its session folder.
+    #[tokio::test]
+    async fn a_wrapped_patch_reaching_the_handler_lands_in_the_session_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = format!("handler-patch-{}.txt", uuid::Uuid::new_v4());
+        let command = format!(
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {file}\n+x\n*** End Patch\nEOF"
+        );
+        run(
+            serde_json::json!({ "command": command }),
+            &ctx_in(folder.path()),
+        )
+        .await;
+
+        assert!(folder.path().join(&file).is_file());
+        assert!(!std::path::Path::new(&file).exists());
     }
 }

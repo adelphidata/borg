@@ -406,7 +406,15 @@ pub async fn handle_apply_patch_unified_with_context(
     let target = optional_str_param(args, "target").unwrap_or("cwd");
 
     match target {
-        "cwd" => handle_apply_patch_with_context(args, config, ctx),
+        // `workdir` is carried when a shell-wrapped patch named one: relative
+        // paths then resolve there, exactly as the shell command would have.
+        "cwd" => match optional_str_param(args, "workdir") {
+            Some(raw) => {
+                let dir = ctx.resolve_existing_path(raw)?;
+                handle_apply_patch_with_context(args, config, &ctx.with_workspace_cwd(dir)?)
+            }
+            None => handle_apply_patch_with_context(args, config, ctx),
+        },
         "skills" => super::skill_patch::handle_apply_skill_patch(args, config).await,
         "channels" => handle_create_channel(args),
         other => Ok(format!(

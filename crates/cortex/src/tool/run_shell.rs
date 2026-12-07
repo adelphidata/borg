@@ -153,7 +153,11 @@ mod tests {
         let call = |args: serde_json::Value| {
             let args = parse(args);
             let (config, policy, tx, ctx) = (&config, &policy, &tx, &ctx);
-            async move { handle(&args, config, policy, tx, "call-s", None, ctx).await.unwrap() }
+            async move {
+                handle(&args, config, policy, tx, "call-s", None, ctx)
+                    .await
+                    .unwrap()
+            }
         };
 
         let started = call(serde_json::json!({"action": "start", "command": "cat"})).await;
