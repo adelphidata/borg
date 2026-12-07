@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon_client::DAEMON_CONNECTION_LOST;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -3503,4 +3504,83 @@ fn mode_usage_lists_only_modes_that_mode_accepts() {
             "/mode usage lists `{mode}`, but /mode rejects it"
         );
     }
+}
+
+// ── a turn that ends while a question is open ──
+
+fn ask_one_question(
+    app: &mut App,
+) -> tokio::sync::oneshot::Receiver<
+    std::collections::HashMap<String, cortex::tool_handlers::user_input::Answer>,
+> {
+    use cortex::tool_handlers::user_input::{Question, QuestionOption};
+    let (respond, rx) = tokio::sync::oneshot::channel();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::UserInputRequest {
+        questions: vec![Question {
+            id: "q1".into(),
+            header: "Pick".into(),
+            question: "Which one?".into(),
+            multi_select: false,
+            options: vec![
+                QuestionOption {
+                    label: "A".into(),
+                    description: "first".into(),
+                },
+                QuestionOption {
+                    label: "B".into(),
+                    description: "second".into(),
+                },
+            ],
+        }],
+        respond,
+    });
+    assert!(app.bottom_pane.is_active(), "question overlay opens");
+    rx
+}
+
+/// Once the turn has ended — by an error, a lost connection, or completing —
+/// nothing waits on the open question. The overlay must close, and its reply
+/// channel with it, so an answer is not typed into a turn that is gone.
+#[test]
+fn a_question_overlay_closes_when_its_turn_ends() {
+    let endings: [(&str, AgentEvent); 3] = [
+        ("lost connection", AgentEvent::Error(DAEMON_CONNECTION_LOST.into())),
+        ("error", AgentEvent::Error("anthropic returned 500".into())),
+        ("complete", AgentEvent::TurnComplete),
+    ];
+    for (why, ending) in endings {
+        let mut app = make_app();
+        let mut rx = ask_one_question(&mut app);
+        app.process_agent_event(ending);
+        assert!(!app.bottom_pane.is_active(), "{why}");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "{why}: the reply channel closes unanswered"
+        );
+    }
+}
+
+/// The daemon going away is not the AI provider being unreachable; the
+/// message must say what happened and what to do, not send the user to
+/// check their network.
+#[test]
+fn a_lost_daemon_connection_is_not_reported_as_a_provider_failure() {
+    let mut app = make_app();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::Error(DAEMON_CONNECTION_LOST.into()));
+    let shown = app
+        .cells
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            HistoryCell::System { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("an error cell");
+    assert_eq!(shown, DAEMON_CONNECTION_LOST);
+    assert!(matches!(app.state, AppState::Idle));
 }

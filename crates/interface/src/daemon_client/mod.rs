@@ -17,7 +17,8 @@ mod event_stream;
 
 pub use connect::{connect, connect_default, default_socket_path, keychain, SOCKET_POLL_INTERVAL};
 pub use event_stream::{
-    forward_event_stream, spawn_event_adapter, watch_external_turns, TurnWatch,
+    forward_event_stream, rpc_error_text, spawn_event_adapter, watch_external_turns, TurnWatch,
+    DAEMON_CONNECTION_LOST,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -514,6 +515,7 @@ impl DaemonClient {
                             pb,
                             &daemon_client,
                             &session_id_owned,
+                            &event_tx,
                         ) {
                             if event_tx.send(core).await.is_err() {
                                 break;
@@ -583,7 +585,9 @@ impl DaemonClient {
                     Ok(None) => break,
                     Err(e) => {
                         let _ = event_tx
-                            .send(cortex::agent::AgentEvent::Error(e.to_string()))
+                            .send(cortex::agent::AgentEvent::Error(
+                                event_stream::turn_stream_error_text(&e),
+                            ))
                             .await;
                         break;
                     }

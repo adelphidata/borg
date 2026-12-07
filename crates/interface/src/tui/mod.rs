@@ -1379,7 +1379,7 @@ async fn run_event_loop(
                                 .await;
                         }
                         Err(e) => {
-                            let _ = event_tx.send(AgentEvent::Error(format!("{e:#}"))).await;
+                            let _ = event_tx.send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e))).await;
                         }
                     }
                     watch.end_own_turn();
@@ -1413,7 +1413,7 @@ async fn run_event_loop(
                         }
                         Err(e) => {
                             if let Err(send_err) =
-                                event_tx.send(AgentEvent::Error(format!("{e:#}"))).await
+                                event_tx.send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e))).await
                             {
                                 tracing::warn!(error = %send_err, "failed to surface resume error");
                             }

@@ -504,6 +504,9 @@ impl<'a> App<'a> {
         };
         self.steer_tx = None;
         self.pending_steers.clear();
+        // A finished turn waits on nothing; an overlay still open belongs to a
+        // question the daemon already settled.
+        self.bottom_pane.clear_view();
         // Clean up any leftover empty thinking or assistant placeholders
         // (e.g. an Assistant cell whose text never arrived because the turn
         // produced only a tool call). Only walk un-flushed cells — anything
@@ -604,12 +607,20 @@ impl<'a> App<'a> {
         } else {
             DEFAULT_FLUSH_WIDTH
         };
-        self.cells.push(HistoryCell::System {
-            text: cortex::error_format::format_error_with_context(
+        // Already written for the user, and the provider-error formatter
+        // would read its "connection" as the AI provider being unreachable.
+        let text = if e == crate::daemon_client::DAEMON_CONNECTION_LOST {
+            e
+        } else {
+            cortex::error_format::format_error_with_context(
                 &e,
                 cortex::error_format::ErrorContext::Tui,
-            ),
-        });
+            )
+        };
+        self.cells.push(HistoryCell::System { text });
+        // A question the turn was waiting on can no longer be answered: the
+        // turn is over. Left open, it would take an answer that goes nowhere.
+        self.bottom_pane.clear_view();
         // Finalize every still-streaming Assistant cell in the un-flushed
         // tail, not just the last: the forced flush below renders them, and a
         // cell still marked streaming skips `collapse_long_lines`.

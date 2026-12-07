@@ -83,10 +83,9 @@ impl BottomPane {
     }
 
     /// Drop the current view without giving it a chance to handle anything.
-    /// Reserved for an LLM-side cancel that needs to tear the overlay down
-    /// without dispatching a key event; currently unused in production but
-    /// kept as the host's "force-close" surface.
-    #[allow(dead_code)]
+    /// Used when the turn the view belongs to ends (an error, a lost
+    /// connection, or completion): dropping it drops its reply channel, which
+    /// tells the daemon the question went unanswered.
     pub fn clear_view(&mut self) {
         self.view = None;
     }
