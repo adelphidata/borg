@@ -983,6 +983,9 @@ impl Agent {
                 &self.execution_context,
             ),
             crate::tool::Tool::RunShell(args) => {
+                // `run_shell` is exempt from the builtin deadline, so the
+                // turn's cancel is the only thing that can end a long command
+                // early: it stops the command instead of waiting it out.
                 crate::tool::run_shell::handle(
                     args,
                     &self.config,
@@ -991,6 +994,7 @@ impl Agent {
                     tool_call_id,
                     Some(&self.skill_env_allowlist),
                     &self.execution_context,
+                    cancel,
                 )
                 .await
             }
@@ -1924,6 +1928,60 @@ mod shell_wrapped_patch_tests {
             &serde_json::json!({"command": patch}).to_string()
         )
         .is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_shell_cancel_tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests::minimal_test_agent;
+    use super::*;
+    use crate::types::Role;
+
+    /// `run_shell` has no builtin deadline, so the turn's stop must reach
+    /// the running command rather than wait out its `timeout_ms`.
+    #[tokio::test]
+    async fn stopping_the_turn_stops_a_running_shell_command() {
+        let mut agent = minimal_test_agent(Config::default());
+        let call = ToolCall {
+            id: "sh1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: crate::tool::names::RUN_SHELL.to_string(),
+                arguments: serde_json::json!({"command": "sleep 30"}).to_string(),
+            },
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, AgentEvent::ToolExecuting { .. }) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    trigger.cancel();
+                }
+            }
+        });
+
+        let started = Instant::now();
+        agent.run_tool_calls(&[&call], &tx, &cancel).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the stop waited for the command"
+        );
+        let result = agent
+            .history
+            .iter()
+            .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("sh1"))
+            .and_then(|m| m.text_content())
+            .expect("a tool result for the stopped call")
+            .to_string();
+        assert!(
+            result.contains(crate::constants::TOOL_CANCELLED_BY_USER),
+            "{result}"
+        );
     }
 }
 

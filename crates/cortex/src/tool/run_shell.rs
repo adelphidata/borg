@@ -51,6 +51,7 @@ impl RunShellArgs {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     args: &RunShellArgs,
     config: &Config,
@@ -59,8 +60,9 @@ pub(crate) async fn handle(
     tool_call_id: &str,
     skill_env_allowlist: Option<&HashSet<String>>,
     ctx: &crate::execution_context::ExecutionContext,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
-    tool_handlers::handle_run_shell_with_context(
+    tool_handlers::shell::handle_run_shell_cancellable(
         &args.to_value(),
         config,
         policy,
@@ -68,6 +70,7 @@ pub(crate) async fn handle(
         tool_call_id,
         skill_env_allowlist,
         ctx,
+        cancel,
     )
     .await
 }
@@ -131,9 +134,18 @@ mod tests {
         let ctx = crate::execution_context::ExecutionContext::from_process().unwrap();
         for timeout in [serde_json::json!(5000.0), serde_json::json!("5000")] {
             let args = parse(serde_json::json!({"command": "printf ok", "timeout_ms": timeout}));
-            let out = handle(&args, &config, &policy, &tx, "call-t", None, &ctx)
-                .await
-                .unwrap();
+            let out = handle(
+                &args,
+                &config,
+                &policy,
+                &tx,
+                "call-t",
+                None,
+                &ctx,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
             assert!(out.starts_with("Exit code: 0"), "{timeout}: {out}");
         }
     }
@@ -154,9 +166,18 @@ mod tests {
             let args = parse(args);
             let (config, policy, tx, ctx) = (&config, &policy, &tx, &ctx);
             async move {
-                handle(&args, config, policy, tx, "call-s", None, ctx)
-                    .await
-                    .unwrap()
+                handle(
+                    &args,
+                    config,
+                    policy,
+                    tx,
+                    "call-s",
+                    None,
+                    ctx,
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
             }
         };
 
