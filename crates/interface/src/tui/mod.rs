@@ -1555,16 +1555,26 @@ async fn run_event_loop(
                 }
                 Err(e) => app.push_system_message(format!("Undo failed: {e}")),
             },
-            AppAction::RewindTo { nth_user_message } => {
-                match client.rewind(session_id, nth_user_message as u64).await {
+            AppAction::RewindTo {
+                cell_index,
+                text,
+                same_text_after,
+            } => {
+                match client
+                    .rewind(session_id, &text, same_text_after as u64)
+                    .await
+                {
                     Ok(r) => {
                         let removed = r.removed as usize;
                         if removed > 0 {
+                            app.finish_rewind(cell_index, &text);
                             app.push_system_message(format!(
                                 "Rewound conversation ({removed} messages removed). Edit and re-send."
                             ));
-                        } else {
+                        } else if r.refused.is_empty() {
                             app.push_system_message("Nothing to rewind.".to_string());
+                        } else {
+                            app.push_system_message(r.refused);
                         }
                     }
                     Err(e) => app.push_system_message(format!("Rewind failed: {e}")),

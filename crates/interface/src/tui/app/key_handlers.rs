@@ -653,6 +653,16 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Show a rewind the daemon carried out: drop the picked message and
+    /// everything after it from the view, and put its text back in the
+    /// composer to edit and re-send.
+    pub(crate) fn finish_rewind(&mut self, cell_index: usize, text: &str) {
+        if matches!(self.cells.get(cell_index), Some(HistoryCell::User { text: t }) if t == text) {
+            self.truncate_cells(cell_index);
+        }
+        self.composer.set_text(text);
+    }
+
     /// Handle keys during backtrack mode (selecting a past user message to rewind to).
     /// Returns `Some(action)` if handled, `None` if backtrack is inactive.
     fn handle_backtrack_key(
@@ -686,16 +696,20 @@ impl<'a> App<'a> {
                     } else {
                         String::new()
                     };
-                    let nth = self.cells[..=cell_idx]
+                    // Counted among the messages shown here, which can be
+                    // fewer than the session holds; the daemon matches the
+                    // text, so only repeats of it need telling apart.
+                    let same_text_after = self.cells[cell_idx + 1..]
                         .iter()
-                        .filter(|c| matches!(c, HistoryCell::User { .. }))
-                        .count()
-                        - 1;
+                        .filter(|c| matches!(c, HistoryCell::User { text: t } if *t == text))
+                        .count();
                     self.backtrack = BacktrackPhase::Inactive;
-                    self.truncate_cells(cell_idx);
-                    self.composer.set_text(&text);
+                    // The view is cut once the daemon has rewound, not
+                    // before: a refused rewind must leave both as they were.
                     return Ok(Some(AppAction::RewindTo {
-                        nth_user_message: nth,
+                        cell_index: cell_idx,
+                        text,
+                        same_text_after,
                     }));
                 }
                 KeyCode::Esc => {

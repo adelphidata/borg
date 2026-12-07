@@ -213,8 +213,8 @@ pub trait SessionBackend: Send + Sync + 'static {
     async fn rollback(&self, _request: RollbackRequest) -> anyhow::Result<RollbackReply> {
         Err(anyhow::anyhow!("rollback not supported by this backend"))
     }
-    /// Rewind history to the Nth user message. Returns # messages removed.
-    fn rewind_to_nth_user_message(&self, _n: usize) -> anyhow::Result<usize> {
+    /// Rewind history to a user message. Returns # messages removed.
+    fn rewind(&self, _target: cortex::conversation::RewindTarget<'_>) -> anyhow::Result<usize> {
         Err(anyhow::anyhow!("rewind not supported by this backend"))
     }
     /// Persist current state to disk.
@@ -835,9 +835,9 @@ impl SessionBackend for AgentBackend {
             .map_err(|e| anyhow::anyhow!("the rollback stopped unexpectedly: {e}"))?
     }
 
-    fn rewind_to_nth_user_message(&self, n: usize) -> anyhow::Result<usize> {
+    fn rewind(&self, target: cortex::conversation::RewindTarget<'_>) -> anyhow::Result<usize> {
         let mut agent = lock_agent(&self.agent);
-        Ok(agent.rewind_to_nth_user_message(n))
+        Ok(agent.rewind(target))
     }
 
     fn auto_save(&self) -> anyhow::Result<()> {

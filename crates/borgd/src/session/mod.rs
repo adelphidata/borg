@@ -328,9 +328,9 @@ impl SessionHost {
         self.inner.backend.rollback(request).await
     }
 
-    /// Rewind to Nth user message.
-    pub fn rewind_to_nth_user_message(&self, n: usize) -> Result<usize> {
-        self.inner.backend.rewind_to_nth_user_message(n)
+    /// Rewind to a user message.
+    pub fn rewind(&self, target: cortex::conversation::RewindTarget<'_>) -> Result<usize> {
+        self.inner.backend.rewind(target)
     }
 
     /// Persist current agent state.

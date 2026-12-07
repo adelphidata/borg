@@ -1055,16 +1055,56 @@ fn backtrack_navigate_and_select() {
     // Select it
     let action = app.handle_key(key(KeyCode::Enter)).unwrap();
 
-    assert!(matches!(
-        action,
-        AppAction::RewindTo {
-            nth_user_message: 0
-        }
-    ));
+    let AppAction::RewindTo {
+        cell_index,
+        text,
+        same_text_after,
+    } = action
+    else {
+        panic!("expected a rewind");
+    };
+    assert_eq!(
+        (cell_index, text.as_str(), same_text_after),
+        (0, "first", 0)
+    );
+    // Nothing changes until the daemon has rewound.
+    assert_eq!(app.cells.len(), 4);
+    assert!(matches!(app.backtrack, BacktrackPhase::Inactive));
+
+    app.finish_rewind(cell_index, &text);
     assert_eq!(app.composer.text(), "first");
     // Cells should be truncated to before the first user message
     assert_eq!(app.cells.len(), 0);
-    assert!(matches!(app.backtrack, BacktrackPhase::Inactive));
+}
+
+/// Spec: the rewind names the picked message by its text and by how many
+/// newer messages shown repeat that text, never by its position among the
+/// messages shown — after a resume the view holds fewer than the session.
+#[test]
+fn backtrack_names_a_repeated_message_by_its_later_repeats() {
+    let mut app = make_app();
+    for text in ["continue", "other", "continue"] {
+        app.cells.push(HistoryCell::User { text: text.into() });
+        app.cells.push(HistoryCell::assistant("ok".into(), false));
+    }
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    app.handle_key(key(KeyCode::Up)).unwrap();
+    app.handle_key(key(KeyCode::Up)).unwrap();
+    let action = app.handle_key(key(KeyCode::Enter)).unwrap();
+
+    let AppAction::RewindTo {
+        cell_index,
+        text,
+        same_text_after,
+    } = action
+    else {
+        panic!("expected a rewind");
+    };
+    assert_eq!(
+        (cell_index, text.as_str(), same_text_after),
+        (0, "continue", 1)
+    );
 }
 
 #[test]

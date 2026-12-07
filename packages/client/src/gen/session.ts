@@ -449,11 +449,29 @@ export interface RollbackResponse {
 
 export interface RewindRequest {
   sessionId: string;
+  /**
+   * The Nth user message, oldest first. Used only when `text` is empty: a
+   * client's list of messages can differ from the session's history (a
+   * resumed session shows none of the earlier ones), so a position alone can
+   * name the wrong message.
+   */
   n: number;
+  /**
+   * What the person typed in the message they picked. When set, the session
+   * finds that message by its text, newest first.
+   */
+  text: string;
+  /**
+   * How many newer messages the client shows with the very same text, so a
+   * repeated message rewinds to the one that was picked.
+   */
+  sameTextAfter: number;
 }
 
 export interface RewindResponse {
   removed: number;
+  /** Why nothing was rewound, in plain words, when `removed` is 0. */
+  refused: string;
 }
 
 export interface AutoSaveRequest {
@@ -6394,7 +6412,7 @@ export const RollbackResponse: MessageFns<RollbackResponse> = {
 };
 
 function createBaseRewindRequest(): RewindRequest {
-  return { sessionId: "", n: 0 };
+  return { sessionId: "", n: 0, text: "", sameTextAfter: 0 };
 }
 
 export const RewindRequest: MessageFns<RewindRequest> = {
@@ -6404,6 +6422,12 @@ export const RewindRequest: MessageFns<RewindRequest> = {
     }
     if (message.n !== 0) {
       writer.uint32(16).uint64(message.n);
+    }
+    if (message.text !== "") {
+      writer.uint32(26).string(message.text);
+    }
+    if (message.sameTextAfter !== 0) {
+      writer.uint32(32).uint64(message.sameTextAfter);
     }
     return writer;
   },
@@ -6437,6 +6461,22 @@ export const RewindRequest: MessageFns<RewindRequest> = {
             message.n = longToNumber(reader.uint64());
             continue;
           }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.text = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.sameTextAfter = longToNumber(reader.uint64());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6457,6 +6497,12 @@ export const RewindRequest: MessageFns<RewindRequest> = {
         ? globalThis.String(object.session_id)
         : "",
       n: isSet(object.n) ? globalThis.Number(object.n) : 0,
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      sameTextAfter: isSet(object.sameTextAfter)
+        ? globalThis.Number(object.sameTextAfter)
+        : isSet(object.same_text_after)
+        ? globalThis.Number(object.same_text_after)
+        : 0,
     };
   },
 
@@ -6468,6 +6514,12 @@ export const RewindRequest: MessageFns<RewindRequest> = {
     if (message.n !== 0) {
       obj.n = Math.round(message.n);
     }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.sameTextAfter !== 0) {
+      obj.sameTextAfter = Math.round(message.sameTextAfter);
+    }
     return obj;
   },
 
@@ -6478,18 +6530,23 @@ export const RewindRequest: MessageFns<RewindRequest> = {
     const message = createBaseRewindRequest();
     message.sessionId = object.sessionId ?? "";
     message.n = object.n ?? 0;
+    message.text = object.text ?? "";
+    message.sameTextAfter = object.sameTextAfter ?? 0;
     return message;
   },
 };
 
 function createBaseRewindResponse(): RewindResponse {
-  return { removed: 0 };
+  return { removed: 0, refused: "" };
 }
 
 export const RewindResponse: MessageFns<RewindResponse> = {
   encode(message: RewindResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.removed !== 0) {
       writer.uint32(8).uint64(message.removed);
+    }
+    if (message.refused !== "") {
+      writer.uint32(18).string(message.refused);
     }
     return writer;
   },
@@ -6515,6 +6572,14 @@ export const RewindResponse: MessageFns<RewindResponse> = {
             message.removed = longToNumber(reader.uint64());
             continue;
           }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.refused = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6528,13 +6593,19 @@ export const RewindResponse: MessageFns<RewindResponse> = {
   },
 
   fromJSON(object: any): RewindResponse {
-    return { removed: isSet(object.removed) ? globalThis.Number(object.removed) : 0 };
+    return {
+      removed: isSet(object.removed) ? globalThis.Number(object.removed) : 0,
+      refused: isSet(object.refused) ? globalThis.String(object.refused) : "",
+    };
   },
 
   toJSON(message: RewindResponse): unknown {
     const obj: any = {};
     if (message.removed !== 0) {
       obj.removed = Math.round(message.removed);
+    }
+    if (message.refused !== "") {
+      obj.refused = message.refused;
     }
     return obj;
   },
@@ -6545,6 +6616,7 @@ export const RewindResponse: MessageFns<RewindResponse> = {
   fromPartial<I extends Exact<DeepPartial<RewindResponse>, I>>(object: I): RewindResponse {
     const message = createBaseRewindResponse();
     message.removed = object.removed ?? 0;
+    message.refused = object.refused ?? "";
     return message;
   },
 };

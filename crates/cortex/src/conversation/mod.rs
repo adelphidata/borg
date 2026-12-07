@@ -34,8 +34,8 @@ pub use event::{
     SESSION_HMAC_DOMAIN,
 };
 pub use history::{
-    drop_current_turn, is_agent_authored, latest_user_text, normalize_history, rewind_to_nth_user,
-    undo_last_turn,
+    drop_current_turn, is_agent_authored, latest_user_text, normalize_history, rewind_to,
+    rewind_to_nth_user, rewind_to_user_text, undo_last_turn, RewindTarget,
 };
 pub use summarize::SummarizeFailure;
 pub(crate) use summarize::{push_transcript_entry, TRANSCRIPT_QUOTING_RULE};

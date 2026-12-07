@@ -420,9 +420,13 @@ pub enum AppAction {
         point: u32,
         list_only: bool,
     },
-    /// Rewind conversation to the Nth user message (0-indexed, oldest-first).
+    /// Rewind the conversation to the user message shown at `cell_index`,
+    /// typed as `text`. The daemon finds it by its text; `same_text_after`
+    /// counts the newer messages shown with the very same text.
     RewindTo {
-        nth_user_message: usize,
+        cell_index: usize,
+        text: String,
+        same_text_after: usize,
     },
     LaunchExternalEditor,
     UpdateSetting {

@@ -419,8 +419,25 @@ message RollbackResponse {
   repeated UndoPoint points = 3;
 }
 
-message RewindRequest { string session_id = 1; uint64 n = 2; }
-message RewindResponse { uint64 removed = 1; }
+message RewindRequest {
+  string session_id = 1;
+  // The Nth user message, oldest first. Used only when `text` is empty: a
+  // client's list of messages can differ from the session's history (a
+  // resumed session shows none of the earlier ones), so a position alone can
+  // name the wrong message.
+  uint64 n = 2;
+  // What the person typed in the message they picked. When set, the session
+  // finds that message by its text, newest first.
+  string text = 3;
+  // How many newer messages the client shows with the very same text, so a
+  // repeated message rewinds to the one that was picked.
+  uint64 same_text_after = 4;
+}
+message RewindResponse {
+  uint64 removed = 1;
+  // Why nothing was rewound, in plain words, when `removed` is 0.
+  string refused = 2;
+}
 
 message AutoSaveRequest { string session_id = 1; }
 

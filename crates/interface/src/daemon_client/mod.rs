@@ -947,11 +947,14 @@ rpc_wrappers! {
             list_only,
         });
 
-    /// Rewind to the Nth user message.
-    session fn rewind(session_id: &str, n: u64) -> RewindResponse =
+    /// Rewind to the user message typed as `text`, passing over
+    /// `same_text_after` newer messages with the same text.
+    session fn rewind(session_id: &str, text: &str, same_text_after: u64) -> RewindResponse =
         rewind_to_nth_user_message("Session.RewindToNthUserMessage", RewindRequest {
             session_id: session_id.to_string(),
-            n,
+            n: 0,
+            text: text.to_string(),
+            same_text_after,
         });
 
     /// Persist the agent's current state.
