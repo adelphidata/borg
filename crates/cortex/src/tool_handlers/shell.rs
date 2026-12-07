@@ -510,6 +510,19 @@ pub async fn handle_run_shell_with_context(
         }
     }
 
+    // The folder the command will run in must exist and be a folder. The PTY
+    // spawner would otherwise fall back to the home directory without a word,
+    // so `rm -rf build` aimed at a deleted worktree would run in `$HOME`; the
+    // piped spawn fails with a bare OS error that names no path.
+    let run_dir = workdir.as_deref().unwrap_or(ctx.workspace_cwd());
+    if !run_dir.is_dir() {
+        return Ok(format!(
+            "Error: the working folder {} does not exist or is not a folder; the command \
+             was not run. Pass a `workdir` that is an existing folder.",
+            run_dir.display()
+        ));
+    }
+
     // Refuse a destructive git operation aimed at the checkout Borg is running
     // from. Sibling of the control-plane guard below: both protect Borg's own
     // state from a command that would otherwise look ordinary. Checked against
@@ -2867,5 +2880,62 @@ mod session_folder_tests {
 
         assert!(folder.path().join(&file).is_file());
         assert!(!std::path::Path::new(&file).exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod working_folder_tests {
+    use super::*;
+
+    async fn run(args: serde_json::Value, ctx: &ExecutionContext) -> String {
+        let (tx, _rx) = mpsc::channel(64);
+        handle_run_shell_with_context(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &tx,
+            "call-w",
+            None,
+            ctx,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Each case would otherwise run `pwd` somewhere other than where it was
+    /// aimed (the PTY spawner falls back to the home directory).
+    #[tokio::test]
+    async fn a_command_aimed_at_a_missing_or_non_folder_does_not_run() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-folder.txt");
+        std::fs::write(&file, "x").unwrap();
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let ctx_in_gone = ExecutionContext::unrestricted_in(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let ctx_in_root = ExecutionContext::unrestricted_in(root.path()).unwrap();
+
+        for tty in [true, false] {
+            let out = run(
+                serde_json::json!({"command": "pwd", "tty": tty, "workdir": file}),
+                &ctx_in_root,
+            )
+            .await;
+            assert!(
+                out.contains("is not a folder; the command was not run"),
+                "tty={tty}: {out}"
+            );
+
+            let out = run(
+                serde_json::json!({"command": "pwd", "tty": tty}),
+                &ctx_in_gone,
+            )
+            .await;
+            assert!(
+                out.contains("is not a folder; the command was not run"),
+                "tty={tty}: {out}"
+            );
+            assert!(!out.contains("Exit code"), "tty={tty}: {out}");
+        }
     }
 }
