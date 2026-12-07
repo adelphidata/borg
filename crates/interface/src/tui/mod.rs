@@ -1681,8 +1681,6 @@ async fn run_event_loop(
                 handle_export_to(app, client, &id, format, &destination).await;
             }
             AppAction::LoadSession { id } => {
-                // Clear existing UI state before loading a new session.
-                app.switch_conversation();
                 // Support partial ID matching (prefix) via shared resolver.
                 let load_id = match cortex::session::resolve_session_id(&id) {
                     Ok(meta) => meta.id,
@@ -1702,17 +1700,20 @@ async fn run_event_loop(
                 };
 
                 match client.load_agent_session(session_id, &load_id).await {
-                    Ok(_) => match client.get_state(session_id).await {
-                        Ok(s) => {
-                            app.push_system_message(format!(
+                    // Clear the view only now: until the daemon has switched,
+                    // the session on screen is still the live one, and a
+                    // failed lookup must leave its transcript and counters.
+                    Ok(_) => {
+                        app.switch_conversation();
+                        match client.get_state(session_id).await {
+                            Ok(s) => app.push_system_message(format!(
                                 "Loaded session: {} ({} messages)",
                                 s.title, s.message_count
-                            ));
+                            )),
+                            Err(e) => app
+                                .push_system_message(format!("Loaded, but GetState failed: {e}")),
                         }
-                        Err(e) => {
-                            app.push_system_message(format!("Loaded, but GetState failed: {e}"));
-                        }
-                    },
+                    }
                     Err(e) => {
                         app.push_system_message(format!("Failed to load session: {e}"));
                     }

@@ -1516,18 +1516,46 @@ fn switching_conversations_drops_input_written_for_the_old_one() {
     // Every path into another conversation leaves the old one's input behind:
     // a queued follow-up would submit into the wrong conversation, and an
     // unacknowledged steer would linger in the new one's pending preview.
-    for cmd in ["/new", "/resume abc123"] {
+    // `/new` switches at once; `/resume` switches when the load succeeds,
+    // which runs `switch_conversation` (see the test below for the failure
+    // side).
+    let paths: [(&str, fn(&mut App)); 2] = [
+        ("/new", |app| drop(app.try_handle_command("/new"))),
+        ("loaded session", |app| app.switch_conversation()),
+    ];
+    for (path, switch) in paths {
         let mut app = make_app();
         app.queued_messages.push_back(qm("for the old chat"));
         app.pending_steers.push_back("steer the old turn".into());
         app.session_prompt_tokens = 900;
 
-        drop(app.try_handle_command(cmd));
+        switch(&mut app);
 
-        assert!(app.queued_messages.is_empty(), "{cmd}");
-        assert!(app.pending_steers.is_empty(), "{cmd}");
-        assert_eq!(app.session_prompt_tokens, 0, "{cmd}");
+        assert!(app.queued_messages.is_empty(), "{path}");
+        assert!(app.pending_steers.is_empty(), "{path}");
+        assert_eq!(app.session_prompt_tokens, 0, "{path}");
     }
+}
+
+/// `/resume <id>` only asks for the load. A typo or an ambiguous id leaves
+/// the daemon on the current session, so the command itself must not wipe
+/// that session's transcript, queue, steers or token counters.
+#[test]
+fn resume_command_keeps_the_current_session_until_the_load_succeeds() {
+    let mut app = make_app();
+    app.push_system_message("earlier work".to_string());
+    app.queued_messages.push_back(qm("follow-up"));
+    app.pending_steers.push_back("steer".into());
+    app.session_prompt_tokens = 900;
+    let cells = app.cells.len();
+
+    let action = app.try_handle_command("/resume abc123").unwrap().unwrap();
+
+    assert!(matches!(action, AppAction::LoadSession { ref id } if id == "abc123"));
+    assert_eq!(app.cells.len(), cells);
+    assert_eq!(app.queued_messages.len(), 1);
+    assert_eq!(app.pending_steers.len(), 1);
+    assert_eq!(app.session_prompt_tokens, 900);
 }
 
 #[test]
@@ -1535,7 +1563,11 @@ fn a_tool_call_after_new_or_resume_does_not_index_past_the_transcript() {
     // `/new` cleared the cells but kept the scrollback watermark, so the
     // next tool result sliced `cells[watermark..]` past the end and the TUI
     // crashed ("watermark past end").
-    for cmd in ["/new", "/resume abc123"] {
+    let paths: [(&str, fn(&mut App)); 2] = [
+        ("/new", |app| drop(app.try_handle_command("/new"))),
+        ("loaded session", |app| app.switch_conversation()),
+    ];
+    for (cmd, switch) in paths {
         let mut app = make_app();
         for i in 0..5 {
             app.push_system_message(format!("line {i}"));
@@ -1543,7 +1575,7 @@ fn a_tool_call_after_new_or_resume_does_not_index_past_the_transcript() {
         app.flush_cell_range_to_scrollback(0, app.cells.len(), 80);
         assert_eq!(app.cells_emitted, 5);
 
-        drop(app.try_handle_command(cmd));
+        switch(&mut app);
         app.enter_streaming();
         app.process_agent_event(AgentEvent::ToolExecuting {
             tool_call_id: "t1".into(),
@@ -2384,6 +2416,20 @@ fn paste_goes_to_popup_not_composer_during_streaming() {
     assert!(app.pending_steers.is_empty());
 }
 
+/// With no popup open, a paste during a turn is type-ahead like typed keys:
+/// it must land in the composer where the user can see and send it, not in
+/// the unacknowledged-steer list nothing ever draws or sends.
+#[test]
+fn paste_during_streaming_lands_in_the_composer() {
+    let mut app = make_app();
+    app.state = AppState::Streaming {
+        start: std::time::Instant::now(),
+    };
+    app.handle_paste("check the logs too".to_string());
+    assert_eq!(app.composer.text(), "check the logs too");
+    assert!(app.pending_steers.is_empty());
+}
+
 #[test]
 fn key_chars_go_to_popup_not_composer_during_streaming() {
     let mut app = make_app();
@@ -2414,20 +2460,6 @@ fn key_chars_go_to_popup_not_composer_during_streaming() {
     app.handle_key(key(KeyCode::Char('c'))).unwrap();
 
     assert!(app.composer.text().is_empty());
-}
-
-/// With no popup open, a paste during a turn is type-ahead like typed keys:
-/// it must land in the composer where the user can see and send it, not in
-/// the unacknowledged-steer list nothing ever draws or sends.
-#[test]
-fn paste_during_streaming_lands_in_the_composer() {
-    let mut app = make_app();
-    app.state = AppState::Streaming {
-        start: std::time::Instant::now(),
-    };
-    app.handle_paste("check the logs too".to_string());
-    assert_eq!(app.composer.text(), "check the logs too");
-    assert!(app.pending_steers.is_empty());
 }
 
 #[test]
@@ -2783,6 +2815,25 @@ fn summarize_tool_args_prefers_known_fields_per_tool() {
     );
 }
 
+/// Session steps carry no command; without the branch the generic fallback
+/// shows whatever string comes first (`"poll"`), which says nothing.
+#[test]
+fn summarize_tool_args_names_shell_session_steps() {
+    use super::events::summarize_tool_args;
+    let cases = [
+        (r#"{"action":"poll","session_id":"sh-2-ab"}"#, "checking sh-2-ab"),
+        (
+            r#"{"action":"write_stdin","session_id":"sh-2-ab","stdin":"q\n"}"#,
+            "input to sh-2-ab",
+        ),
+        (r#"{"action":"kill","session_id":"sh-2-ab"}"#, "stopping sh-2-ab"),
+        (r#"{"action":"start","command":"npm run dev"}"#, "npm run dev"),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(summarize_tool_args("run_shell", args), expected, "{args}");
+    }
+}
+
 #[test]
 fn summarize_tool_args_falls_back_to_first_string_for_unknown_tools() {
     use super::events::summarize_tool_args;
@@ -2829,25 +2880,6 @@ fn think_bare_shows_current_and_effective_levels() {
     assert!(
         sys.contains("effective for claude-sonnet-4 = high"),
         "missing effective resolution: {sys}"
-/// Session steps carry no command; without the branch the generic fallback
-/// shows whatever string comes first (`"poll"`), which says nothing.
-#[test]
-fn summarize_tool_args_names_shell_session_steps() {
-    use super::events::summarize_tool_args;
-    let cases = [
-        (r#"{"action":"poll","session_id":"sh-2-ab"}"#, "checking sh-2-ab"),
-        (
-            r#"{"action":"write_stdin","session_id":"sh-2-ab","stdin":"q\n"}"#,
-            "input to sh-2-ab",
-        ),
-        (r#"{"action":"kill","session_id":"sh-2-ab"}"#, "stopping sh-2-ab"),
-        (r#"{"action":"start","command":"npm run dev"}"#, "npm run dev"),
-    ];
-    for (args, expected) in cases {
-        assert_eq!(summarize_tool_args("run_shell", args), expected, "{args}");
-    }
-}
-
     );
     assert!(
         sys.contains("claude -> high"),
