@@ -47,7 +47,10 @@ fi
 
 # Own profile, so the single-instance lock and window state never touch the
 # user's app; BORG_HOME points the socket probe at the scratch daemon, and the
-# global hotkey stays unregistered so the user's instance keeps it.
+# global hotkey stays unregistered so the user's instance keeps it. The run
+# must not depend on the window staying in front: a covered window stops
+# drawing frames, every step then waits out its timeout, and a property is
+# checked against a page that has not re-rendered yet.
 # shellcheck disable=SC2046
 env $(credential_unsets) \
   BORG_HOME="$PBT_HOME" \
@@ -55,7 +58,9 @@ env $(credential_unsets) \
   BORG_DAEMON_BIN="$(borgd_bin)" \
   BORG_DESKTOP_NO_GLOBAL_HOTKEY=1 \
   "$electron" "$app" --remote-debugging-port="$port" \
-  --user-data-dir="$PBT_ROOT/electron-data" >"$PBT_ROOT/electron.log" 2>&1 &
+  --user-data-dir="$PBT_ROOT/electron-data" \
+  --disable-backgrounding-occluded-windows --disable-renderer-backgrounding \
+  --disable-features=CalculateNativeWinOcclusion >"$PBT_ROOT/electron.log" 2>&1 &
 ELECTRON_PID=$!
 for _ in $(seq 1 60); do
   if curl -sf -o /dev/null "http://127.0.0.1:$port/json/version"; then break; fi
