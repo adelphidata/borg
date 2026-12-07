@@ -1098,6 +1098,18 @@ pub(super) fn summarize_tool_args(name: &str, args: &str) -> String {
         return trimmed.to_string();
     };
 
+    // A step on a persistent shell session has no command of its own; the
+    // header already names the tool, so the details name the step.
+    if name == "run_shell" {
+        let session = obj.get("session_id").and_then(|v| v.as_str());
+        match (obj.get("action").and_then(|v| v.as_str()), session) {
+            (Some("poll"), Some(id)) => return format!("checking {id}"),
+            (Some("write_stdin"), Some(id)) => return format!("input to {id}"),
+            (Some("kill"), Some(id)) => return format!("stopping {id}"),
+            _ => {}
+        }
+    }
+
     // Preferred fields per tool — first hit wins.
     const PREFERRED: &[(&str, &[&str])] = &[
         ("run_shell", &["command"]),

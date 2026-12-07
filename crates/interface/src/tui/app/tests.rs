@@ -2815,6 +2815,25 @@ fn think_bare_shows_current_and_effective_levels() {
     assert!(
         sys.contains("effective for claude-sonnet-4 = high"),
         "missing effective resolution: {sys}"
+/// Session steps carry no command; without the branch the generic fallback
+/// shows whatever string comes first (`"poll"`), which says nothing.
+#[test]
+fn summarize_tool_args_names_shell_session_steps() {
+    use super::events::summarize_tool_args;
+    let cases = [
+        (r#"{"action":"poll","session_id":"sh-2-ab"}"#, "checking sh-2-ab"),
+        (
+            r#"{"action":"write_stdin","session_id":"sh-2-ab","stdin":"q\n"}"#,
+            "input to sh-2-ab",
+        ),
+        (r#"{"action":"kill","session_id":"sh-2-ab"}"#, "stopping sh-2-ab"),
+        (r#"{"action":"start","command":"npm run dev"}"#, "npm run dev"),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(summarize_tool_args("run_shell", args), expected, "{args}");
+    }
+}
+
     );
     assert!(
         sys.contains("claude -> high"),
