@@ -2721,6 +2721,41 @@ fn tool_output_delta_surfaces_latest_nonempty_line_as_details() {
     );
 }
 
+/// A progress bar redraws one line with `\r`. The live preview and the
+/// status row must show its newest frame, even after more frames than the
+/// per-line byte budget holds.
+#[test]
+fn tool_output_progress_redraws_show_the_latest_frame() {
+    use super::super::constants::TOOL_STREAM_MAX_LINE_BYTES;
+
+    let mut app = make_app();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::ToolExecuting {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        args: r#"{"command":"npm install"}"#.into(),
+    });
+    let frames = TOOL_STREAM_MAX_LINE_BYTES / 10 + 50;
+    for i in 0..frames {
+        app.process_agent_event(AgentEvent::ToolOutputDelta {
+            tool_call_id: "call-1".into(),
+            name: "run_shell".into(),
+            delta: format!("\r\x1b[Kfetch {i}/{frames}"),
+            is_stderr: true,
+        });
+    }
+    let last = format!("fetch {}/{frames}", frames - 1);
+    assert_eq!(app.stream_status.details.as_deref(), Some(last.as_str()));
+    let Some(HistoryCell::ToolStreaming { lines, .. }) = app.cells.last() else {
+        panic!("expected a ToolStreaming cell at the tail");
+    };
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        super::super::overwrite::resolve_overwrites(&lines[0].0),
+        last.as_str()
+    );
+}
+
 #[test]
 fn tool_streaming_retention_stays_bounded() {
     use super::super::constants::{TOOL_STREAM_MAX_LINES, TOOL_STREAM_MAX_LINE_BYTES};

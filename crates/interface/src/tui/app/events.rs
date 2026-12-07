@@ -709,8 +709,13 @@ impl<'a> App<'a> {
         // Surface the most recent output line as live status details so the
         // user can see streaming tools (e.g. `cargo build`) are actually
         // making progress — not just sitting on an open pipe.
-        if let Some(last_line) = delta.lines().rev().find(|l| !l.trim().is_empty()) {
-            self.stream_status.set_details(Some(last_line.to_string()));
+        if let Some(last_line) = delta
+            .lines()
+            .rev()
+            .map(super::super::overwrite::resolve_overwrites)
+            .find(|l| !l.trim().is_empty())
+        {
+            self.stream_status.set_details(Some(last_line.into_owned()));
         }
         // Attach to a ToolStreaming cell at the tail of the history. We only
         // consider it "active" if the most recent cell is ToolStreaming or
@@ -736,39 +741,16 @@ impl<'a> App<'a> {
         if let Some(idx) = target {
             debug_assert!(idx >= self.cells_emitted, "mutating flushed cell at {idx}");
             if let HistoryCell::ToolStreaming { lines, dropped } = &mut self.cells[idx] {
-                let parts: Vec<&str> = delta.split('\n').collect();
-                for (i, part) in parts.iter().enumerate() {
-                    if i == 0 {
-                        match lines.last_mut() {
-                            Some((buf, stream)) if *stream == is_stderr => {
-                                // Per-line byte clamp: rendering truncates to
-                                // viewport width anyway, and an unclamped
-                                // newline-free stream grows one String without
-                                // bound and re-parses it every frame.
-                                let budget = super::super::constants::TOOL_STREAM_MAX_LINE_BYTES
-                                    .saturating_sub(buf.len());
-                                if budget > 0 {
-                                    buf.push_str(clamp_at_char_boundary(part, budget));
-                                }
-                            }
-                            _ => lines.push((
-                                clamp_at_char_boundary(
-                                    part,
-                                    super::super::constants::TOOL_STREAM_MAX_LINE_BYTES,
-                                )
-                                .to_string(),
-                                is_stderr,
-                            )),
+                for (i, part) in delta.split('\n').enumerate() {
+                    match lines.last_mut() {
+                        Some((buf, stream)) if i == 0 && *stream == is_stderr => {
+                            append_live_output(buf, part);
                         }
-                    } else {
-                        lines.push((
-                            clamp_at_char_boundary(
-                                part,
-                                super::super::constants::TOOL_STREAM_MAX_LINE_BYTES,
-                            )
-                            .to_string(),
-                            is_stderr,
-                        ));
+                        _ => {
+                            let mut buf = String::new();
+                            append_live_output(&mut buf, part);
+                            lines.push((buf, is_stderr));
+                        }
                     }
                 }
                 // Line-count cap: only the tail is ever rendered live; evict
@@ -1055,6 +1037,21 @@ impl<'a> App<'a> {
 
 /// Truncate `s` to at most `max` bytes without splitting a multi-byte char.
 /// Used to clamp retained live-stream lines; slicing mid-char would panic.
+/// Append one newline-free piece of live tool output to the line it continues.
+///
+/// Progress redraws are collapsed before the byte clamp: a progress bar never
+/// sends `\n`, so its frames are what fill the line, and clamping first would
+/// keep the oldest frames and cut off the newest. The clamp itself stays —
+/// rendering truncates to the viewport anyway, and an unclamped newline-free
+/// stream would grow one String without bound and re-parse it every frame.
+fn append_live_output(buf: &mut String, part: &str) {
+    buf.push_str(part);
+    super::super::overwrite::compact_streaming_line(buf);
+    let keep =
+        clamp_at_char_boundary(buf, super::super::constants::TOOL_STREAM_MAX_LINE_BYTES).len();
+    buf.truncate(keep);
+}
+
 pub(super) fn clamp_at_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;

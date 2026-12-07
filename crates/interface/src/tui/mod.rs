@@ -24,6 +24,7 @@ mod mcp_popup;
 pub(crate) mod migrate_popup;
 mod model_popup;
 mod notify;
+mod overwrite;
 mod pairing_popup;
 mod paste_burst;
 mod plan_overlay;
