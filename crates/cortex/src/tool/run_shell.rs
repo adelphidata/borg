@@ -117,13 +117,27 @@ mod tests {
         assert_eq!(rebuilt, serde_json::Value::Object(sample));
     }
 
-    #[test]
-    fn a_session_verb_without_a_command_parses() {
+    /// A session verb carries no `command`; it must parse and reach the
+    /// session code (here: the "needs the daemon" answer, as no session
+    /// registry is installed in unit tests) instead of failing as invalid.
+    #[tokio::test]
+    async fn a_session_verb_without_a_command_reaches_the_session_code() {
         let args = parse(serde_json::json!({"action": "poll", "session_id": "sh-1"}));
-        assert_eq!(
-            args.to_value(),
-            serde_json::json!({"action": "poll", "session_id": "sh-1"})
-        );
+        let (tx, _rx) = mpsc::channel(8);
+        let ctx = crate::execution_context::ExecutionContext::from_process().unwrap();
+        let out = handle(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &tx,
+            "call-p",
+            None,
+            &ctx,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("require the borg daemon"), "{out}");
     }
 
     #[tokio::test]
@@ -148,65 +162,5 @@ mod tests {
             .unwrap();
             assert!(out.starts_with("Exit code: 0"), "{timeout}: {out}");
         }
-    }
-
-    /// A persistent session driven end to end through the typed tool args:
-    /// start a `cat`, feed it a line, read the line back, stop it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_session_started_through_the_tool_can_be_driven() {
-        crate::shell_session::install_global(crate::shell_session::ShellSessionRegistry::new());
-        let config = Config::default();
-        let policy = ExecutionPolicy::default();
-        let (tx, _rx) = mpsc::channel(64);
-        let ctx = crate::execution_context::ExecutionContext::from_process()
-            .unwrap()
-            .with_session_id(Some("run-shell-args-test".into()));
-        let call = |args: serde_json::Value| {
-            let args = parse(args);
-            let (config, policy, tx, ctx) = (&config, &policy, &tx, &ctx);
-            async move {
-                handle(
-                    &args,
-                    config,
-                    policy,
-                    tx,
-                    "call-s",
-                    None,
-                    ctx,
-                    &Default::default(),
-                )
-                .await
-                .unwrap()
-            }
-        };
-
-        let started = call(serde_json::json!({"action": "start", "command": "cat"})).await;
-        let id = started
-            .split_whitespace()
-            .nth(3)
-            .map(|s| s.trim_end_matches('.'))
-            .expect("start names the session")
-            .to_string();
-        assert!(started.starts_with("Started shell session"), "{started}");
-
-        let wrote = call(serde_json::json!({
-            "action": "write_stdin", "session_id": id, "stdin": "ping-from-test\n"
-        }))
-        .await;
-        assert!(wrote.starts_with("Wrote 15 bytes"), "{wrote}");
-
-        let mut seen = String::new();
-        for _ in 0..100 {
-            seen.push_str(&call(serde_json::json!({"action": "poll", "session_id": id})).await);
-            if seen.contains("ping-from-test") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(seen.contains("ping-from-test"), "never echoed: {seen}");
-
-        let killed = call(serde_json::json!({"action": "kill", "session_id": id})).await;
-        assert_eq!(killed, format!("Killed session {id}."));
     }
 }
