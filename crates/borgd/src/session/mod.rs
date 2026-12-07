@@ -70,6 +70,16 @@ struct HostInner {
     closed: AtomicBool,
 }
 
+/// Clears `busy` when dropped. For work that sets `busy` with no forwarder
+/// of its own to clear it.
+struct SettleOnDrop<'a>(&'a HostInner);
+
+impl Drop for SettleOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set_busy(false);
+    }
+}
+
 impl HostInner {
     /// Store `busy` and announce the transition. Only a real change is
     /// published, so repeated settles (drain, then `close`) stay one event.
@@ -301,7 +311,25 @@ impl SessionHost {
     }
 
     /// Compact the agent's conversation. Forwards to the backend.
+    ///
+    /// Runs as a turn of its own: under the turn lock and with `busy` set. A
+    /// `Send` that arrives meanwhile waits on the same lock and runs once the
+    /// compaction is done, where it would otherwise reach a backend whose
+    /// agent the compaction holds and be refused, losing the user's message.
+    /// A session heartbeat sees `busy` and declines. A compaction asked for
+    /// while a turn runs is refused in plain words rather than left waiting on
+    /// the lock, where it would also hold off a stop of that turn.
     pub async fn compact(&self) -> Result<(usize, usize)> {
+        let _state = self.inner.turn_state.lock().await;
+        if self.inner.busy.load(Ordering::SeqCst) {
+            return Err(anyhow!(
+                "A turn is still running. Compact once it finishes, or stop it first."
+            ));
+        }
+        self.inner.set_busy(true);
+        // Cleared even when the caller goes away mid-compaction, so the
+        // session never stays busy with nothing running.
+        let _settle = SettleOnDrop(&self.inner);
         self.inner.backend.compact().await
     }
 
@@ -1187,6 +1215,87 @@ mod tests {
         let mut rx = host.subscribe();
         let started = host.start_turn_if_idle("heartbeat".into()).await;
         assert!(started.is_some(), "an idle session accepts the turn");
+        assert!(host.is_busy());
+        drain_until_terminal(&mut rx).await;
+        wait_until_idle(&host).await;
+    }
+
+    /// Backend whose agent a compaction holds for a while, and whose turns,
+    /// like the real one's, refuse to run while the agent is held.
+    struct CompactingBackend {
+        agent: tokio::sync::Mutex<()>,
+        compact_for: Duration,
+    }
+
+    #[async_trait]
+    impl SessionBackend for CompactingBackend {
+        async fn run_turn(
+            &self,
+            _text: String,
+            _images: Vec<backend::InlineImage>,
+            event_tx: mpsc::Sender<AgentEvent>,
+            _cancel: CancellationToken,
+            _text_file_bridge: Option<Arc<dyn cortex::execution_context::TextFileBridge>>,
+        ) {
+            let event = match self.agent.try_lock() {
+                Ok(_agent) => AgentEvent::TurnComplete,
+                Err(_) => AgentEvent::Error("Another turn is still running".into()),
+            };
+            let _ = event_tx.send(event).await;
+        }
+
+        fn session_id(&self) -> &str {
+            "s-compact"
+        }
+
+        async fn compact(&self) -> anyhow::Result<(usize, usize)> {
+            let _agent = self.agent.lock().await;
+            tokio::time::sleep(self.compact_for).await;
+            Ok((10, 5))
+        }
+    }
+
+    /// Spec: a message sent while a manual compaction runs is not refused and
+    /// lost — it runs once the compaction is done — and the session reads as
+    /// busy meanwhile, so a session heartbeat holds off.
+    #[tokio::test]
+    async fn a_send_during_compaction_runs_after_it() {
+        let host = SessionHost::new(Arc::new(CompactingBackend {
+            agent: tokio::sync::Mutex::new(()),
+            compact_for: Duration::from_millis(200),
+        }));
+        let compacting = {
+            let host = host.clone();
+            tokio::spawn(async move { host.compact().await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(host.is_busy(), "a compaction must read as busy");
+
+        let mut rx = host.subscribe();
+        host.start_turn("sent mid-compaction".into(), Vec::new(), None, None)
+            .await;
+        let evts = drain_until_terminal(&mut rx).await;
+        assert!(
+            matches!(
+                evts.last().and_then(|e| e.kind.as_ref()),
+                Some(Kind::TurnComplete(_))
+            ),
+            "the message must run after the compaction, got {:?}",
+            evts.last().map(|e| &e.kind)
+        );
+        assert_eq!(compacting.await.unwrap().unwrap(), (10, 5));
+        wait_until_idle(&host).await;
+    }
+
+    /// Spec: a compaction asked for during a turn is refused in plain words
+    /// and leaves the turn's busy state alone.
+    #[tokio::test]
+    async fn compaction_during_a_turn_is_refused() {
+        let host = SessionHost::new(stub("s-compact-busy", &["a", "b"], 30));
+        let mut rx = host.subscribe();
+        host.start_turn("user".into(), Vec::new(), None, None).await;
+        let err = host.compact().await.unwrap_err();
+        assert!(err.to_string().contains("still running"), "{err}");
         assert!(host.is_busy());
         drain_until_terminal(&mut rx).await;
         wait_until_idle(&host).await;
