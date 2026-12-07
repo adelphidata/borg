@@ -388,9 +388,12 @@ impl OnboardingState {
             return;
         }
         // Any other chord (Ctrl+V, Alt+x) is not text: inserting its letter
-        // would put a stray `v` into a name or an API key.
-        if matches!(key.code, KeyCode::Char(_)) && !(key.modifiers - KeyModifiers::SHIFT).is_empty()
-        {
+        // would put a stray `v` into a name or an API key. AltGr arrives as
+        // Ctrl+Alt on Windows and types real characters (`@`, `{`, `\` on many
+        // layouts), so that pair still counts as text.
+        let chord = key.modifiers - KeyModifiers::SHIFT;
+        let alt_gr = chord == KeyModifiers::CONTROL | KeyModifiers::ALT;
+        if matches!(key.code, KeyCode::Char(_)) && !chord.is_empty() && !alt_gr {
             return;
         }
 
@@ -1567,10 +1570,15 @@ mod tests {
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
             KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            // AltGr on Windows: Ctrl+Alt plus the character it typed.
+            KeyEvent::new(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
         ] {
             state.handle_key(key);
         }
-        assert_eq!(state.user_name, "Ab");
+        assert_eq!(state.user_name, "Ab@");
         assert!(!state.cancelled);
     }
 
