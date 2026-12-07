@@ -213,8 +213,8 @@ pub trait SessionBackend: Send + Sync + 'static {
     async fn rollback(&self, _request: RollbackRequest) -> anyhow::Result<RollbackReply> {
         Err(anyhow::anyhow!("rollback not supported by this backend"))
     }
-    /// Rewind history to the Nth user message. Returns # messages removed.
-    fn rewind_to_nth_user_message(&self, _n: usize) -> anyhow::Result<usize> {
+    /// Rewind history to a user message. Returns # messages removed.
+    fn rewind(&self, _target: cortex::conversation::RewindTarget<'_>) -> anyhow::Result<usize> {
         Err(anyhow::anyhow!("rewind not supported by this backend"))
     }
     /// Persist current state to disk.
@@ -444,39 +444,11 @@ impl AgentBackend {
             agent.set_goal_event_sink(bus.as_sink());
         }
 
-        // Register the same hook set the in-process REPL/TUI uses. Failed
-        // registration is non-fatal — log so operators can debug "why is XP
-        // not advancing" rather than have it silently drop.
-        match cortex::vitals::VitalsHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "vitals hook unavailable"),
-        }
-        match cortex::activity_log::ActivityHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "activity_log hook unavailable"),
-        }
-        match cortex::bond::BondHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "bond hook unavailable"),
-        }
-        if agent.config().evolution.enabled {
-            match cortex::evolution::EvolutionHook::new().await {
-                Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-                Err(e) => tracing::warn!(error = %e, "evolution hook unavailable"),
-            }
-        }
-        match cortex::budgets::BudgetHook::new().await {
-            Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
-            Err(e) => tracing::warn!(error = %e, "budget hook unavailable"),
-        }
-        for hook in cortex::hooks::ScriptHook::load_all(agent.config().hooks.enabled) {
-            agent.hook_registry_mut().register(Box::new(hook));
-        }
-        // Outbound signed webhooks (webhooks.endpoints). None when unconfigured;
-        // construction problems are logged inside from_config, never fatal.
-        if let Some(hook) = cortex::hooks::WebhookHook::from_config(&agent.config().webhooks) {
-            agent.hook_registry_mut().register(Box::new(hook));
-        }
+        // Hooks that cannot be built are logged and left out inside the
+        // helper, so operators can debug "why is XP not advancing" rather
+        // than have it silently drop.
+        let hook_config = agent.config().clone();
+        cortex::hooks::register_session_hooks(agent.hook_registry_mut(), &hook_config).await;
 
         if let Some(id) = resume_id {
             if let Err(e) = agent.load_session(id) {
@@ -863,9 +835,9 @@ impl SessionBackend for AgentBackend {
             .map_err(|e| anyhow::anyhow!("the rollback stopped unexpectedly: {e}"))?
     }
 
-    fn rewind_to_nth_user_message(&self, n: usize) -> anyhow::Result<usize> {
+    fn rewind(&self, target: cortex::conversation::RewindTarget<'_>) -> anyhow::Result<usize> {
         let mut agent = lock_agent(&self.agent);
-        Ok(agent.rewind_to_nth_user_message(n))
+        Ok(agent.rewind(target))
     }
 
     fn auto_save(&self) -> anyhow::Result<()> {

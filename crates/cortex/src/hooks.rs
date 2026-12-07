@@ -2,8 +2,10 @@ use async_trait::async_trait;
 use tracing::{debug, trace, warn};
 
 mod script;
+mod sets;
 mod webhook;
 pub use script::ScriptHook;
+pub use sets::{register_session_hooks, register_sub_agent_hooks};
 pub use webhook::WebhookHook;
 
 /// Points in the agent lifecycle where hooks can intercept.

@@ -420,9 +420,13 @@ pub enum AppAction {
         point: u32,
         list_only: bool,
     },
-    /// Rewind conversation to the Nth user message (0-indexed, oldest-first).
+    /// Rewind the conversation to the user message shown at `cell_index`,
+    /// typed as `text`. The daemon finds it by its text; `same_text_after`
+    /// counts the newer messages shown with the very same text.
     RewindTo {
-        nth_user_message: usize,
+        cell_index: usize,
+        text: String,
+        same_text_after: usize,
     },
     LaunchExternalEditor,
     UpdateSetting {
@@ -1032,11 +1036,20 @@ impl<'a> App<'a> {
                 }
                 AppAction::Continue
             }
-            _ => {
-                // While streaming, queue the pasted text
-                self.pending_steers.push_back(text);
+            // Typed keys reach the composer during a turn (type-ahead), so a
+            // paste goes there too: the user sends it as a steer or the next
+            // prompt. `pending_steers` only lists steers the daemon has yet to
+            // echo — text put there is never drawn and never sent.
+            AppState::Streaming { .. } => {
+                self.composer.handle_paste(&text);
                 AppAction::Continue
             }
+            // Modal states take single keys (y/n, 1-3, pager keys) and ignore
+            // typed text; a paste is text, so it is ignored the same way.
+            AppState::AwaitingApproval { .. }
+            | AppState::PlanReview
+            | AppState::TranscriptPager
+            | AppState::ConfirmingUninstall => AppAction::Continue,
         }
     }
 
@@ -1286,7 +1299,16 @@ impl App<'_> {
     pub(super) fn apply_clipboard_paste(&mut self, paste: ClipboardPaste) -> AppAction {
         match paste {
             ClipboardPaste::Image(bytes, mime) => {
-                self.composer.add_image(bytes, mime);
+                let attached = self.composer.attached_image_bytes();
+                if attached + bytes.len() > super::constants::MAX_MESSAGE_IMAGE_BYTES {
+                    self.push_system_message(image_too_large_message(bytes.len(), attached));
+                } else {
+                    self.composer.add_image(bytes, mime);
+                }
+                AppAction::Continue
+            }
+            ClipboardPaste::TooLarge(bytes) => {
+                self.push_system_message(image_too_large_message(bytes, 0));
                 AppAction::Continue
             }
             ClipboardPaste::Text(text) => self.handle_paste(text),
@@ -1321,8 +1343,38 @@ fn extract_at_query(text: &str) -> Option<String> {
 pub(super) enum ClipboardPaste {
     /// Image bytes and their MIME type, attached to the next message.
     Image(Vec<u8>, String),
+    /// An image too big to send, with its size in bytes. Nothing is read or
+    /// attached; the user is told the limit.
+    TooLarge(usize),
     /// Text, inserted into the composer as a terminal paste would be.
     Text(String),
+}
+
+/// Why an image was not attached, in plain words with the limit to aim for.
+pub(super) fn image_too_large_message(bytes: usize, already_attached: usize) -> String {
+    let limit = megabytes(super::constants::MAX_MESSAGE_IMAGE_BYTES);
+    if already_attached == 0 {
+        format!(
+            "Image is too large ({}); the limit is {limit}.",
+            megabytes(bytes)
+        )
+    } else {
+        format!(
+            "Image is too large to add ({}, with {} already attached); one message can carry {limit} of images.",
+            megabytes(bytes),
+            megabytes(already_attached)
+        )
+    }
+}
+
+/// `15 MB`, `15.3 MB`: binary megabytes, one decimal only when it matters.
+fn megabytes(bytes: usize) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if (mb - mb.round()).abs() < 0.05 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{mb:.1} MB")
+    }
 }
 
 /// Read the system clipboard for Ctrl+V. `None` when it is unavailable or
@@ -1361,20 +1413,36 @@ pub(super) fn classify_clipboard(
     text: Option<String>,
 ) -> Option<ClipboardPaste> {
     if let Some(bytes) = png {
+        if bytes.len() > super::constants::MAX_MESSAGE_IMAGE_BYTES {
+            return Some(ClipboardPaste::TooLarge(bytes.len()));
+        }
         return Some(ClipboardPaste::Image(bytes, "image/png".to_string()));
     }
     let text = text.filter(|t| !t.is_empty())?;
-    if let Some((bytes, mime)) = read_pasted_image_path(&text) {
-        return Some(ClipboardPaste::Image(bytes, mime.to_string()));
+    match read_pasted_image_path(&text) {
+        Some(PastedImage::Read(bytes, mime)) => {
+            Some(ClipboardPaste::Image(bytes, mime.to_string()))
+        }
+        Some(PastedImage::TooLarge(bytes)) => Some(ClipboardPaste::TooLarge(bytes)),
+        None => Some(ClipboardPaste::Text(text)),
     }
-    Some(ClipboardPaste::Text(text))
 }
 
-/// The image `text` names, with its MIME type, when `text` is the path of a
-/// regular image file within the attachment size cap. Anything else pastes as
-/// text: a FIFO or device that merely ends in `.png` would block its first
-/// read, and this runs on the TUI's input loop.
-fn read_pasted_image_path(text: &str) -> Option<(Vec<u8>, &'static str)> {
+/// An image file named by pasted text.
+#[derive(Debug, PartialEq)]
+enum PastedImage {
+    /// Its bytes and MIME type.
+    Read(Vec<u8>, &'static str),
+    /// Over the per-message image cap; its size in bytes. Not read.
+    TooLarge(usize),
+}
+
+/// The image `text` names, when `text` is the path of a regular image file:
+/// its bytes and MIME type, or only its size when it is over the per-message
+/// image cap (it is never read then). Anything else pastes as text: a FIFO
+/// or device that merely ends in `.png` would block its first read, and this
+/// runs on the TUI's input loop.
+fn read_pasted_image_path(text: &str) -> Option<PastedImage> {
     let path = std::path::Path::new(text.trim());
     let mime = match path.extension()?.to_str()?.to_lowercase().as_str() {
         "png" => "image/png",
@@ -1386,10 +1454,14 @@ fn read_pasted_image_path(text: &str) -> Option<(Vec<u8>, &'static str)> {
         _ => return None,
     };
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > cortex::constants::MAX_IMAGE_FILE_SIZE as u64 {
+    if !meta.is_file() {
         return None;
     }
-    Some((std::fs::read(path).ok()?, mime))
+    let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if len > super::constants::MAX_MESSAGE_IMAGE_BYTES {
+        return Some(PastedImage::TooLarge(len));
+    }
+    Some(PastedImage::Read(std::fs::read(path).ok()?, mime))
 }
 
 /// Convert raw RGBA pixel data to PNG bytes.

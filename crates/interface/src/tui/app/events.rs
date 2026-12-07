@@ -284,6 +284,11 @@ impl<'a> App<'a> {
                 self.stream_status
                     .set_details(Some(format!("rate limited — retrying in {delay_secs}s")));
             }
+            ReconnectReason::Overloaded => {
+                self.stream_status.set_header("Server is busy");
+                self.stream_status
+                    .set_details(Some(format!("overloaded — retrying in {delay_secs}s")));
+            }
         }
     }
 
@@ -504,6 +509,9 @@ impl<'a> App<'a> {
         };
         self.steer_tx = None;
         self.pending_steers.clear();
+        // A finished turn waits on nothing; an overlay still open belongs to a
+        // question the daemon already settled.
+        self.bottom_pane.clear_view();
         // Clean up any leftover empty thinking or assistant placeholders
         // (e.g. an Assistant cell whose text never arrived because the turn
         // produced only a tool call). Only walk un-flushed cells — anything
@@ -604,12 +612,20 @@ impl<'a> App<'a> {
         } else {
             DEFAULT_FLUSH_WIDTH
         };
-        self.cells.push(HistoryCell::System {
-            text: cortex::error_format::format_error_with_context(
+        // Already written for the user, and the provider-error formatter
+        // would read its "connection" as the AI provider being unreachable.
+        let text = if e == crate::daemon_client::DAEMON_CONNECTION_LOST {
+            e
+        } else {
+            cortex::error_format::format_error_with_context(
                 &e,
                 cortex::error_format::ErrorContext::Tui,
-            ),
-        });
+            )
+        };
+        self.cells.push(HistoryCell::System { text });
+        // A question the turn was waiting on can no longer be answered: the
+        // turn is over. Left open, it would take an answer that goes nowhere.
+        self.bottom_pane.clear_view();
         // Finalize every still-streaming Assistant cell in the un-flushed
         // tail, not just the last: the forced flush below renders them, and a
         // cell still marked streaming skips `collapse_long_lines`.
@@ -709,8 +725,13 @@ impl<'a> App<'a> {
         // Surface the most recent output line as live status details so the
         // user can see streaming tools (e.g. `cargo build`) are actually
         // making progress — not just sitting on an open pipe.
-        if let Some(last_line) = delta.lines().rev().find(|l| !l.trim().is_empty()) {
-            self.stream_status.set_details(Some(last_line.to_string()));
+        if let Some(last_line) = delta
+            .lines()
+            .rev()
+            .map(super::super::overwrite::resolve_overwrites)
+            .find(|l| !l.trim().is_empty())
+        {
+            self.stream_status.set_details(Some(last_line.into_owned()));
         }
         // Attach to a ToolStreaming cell at the tail of the history. We only
         // consider it "active" if the most recent cell is ToolStreaming or
@@ -736,39 +757,16 @@ impl<'a> App<'a> {
         if let Some(idx) = target {
             debug_assert!(idx >= self.cells_emitted, "mutating flushed cell at {idx}");
             if let HistoryCell::ToolStreaming { lines, dropped } = &mut self.cells[idx] {
-                let parts: Vec<&str> = delta.split('\n').collect();
-                for (i, part) in parts.iter().enumerate() {
-                    if i == 0 {
-                        match lines.last_mut() {
-                            Some((buf, stream)) if *stream == is_stderr => {
-                                // Per-line byte clamp: rendering truncates to
-                                // viewport width anyway, and an unclamped
-                                // newline-free stream grows one String without
-                                // bound and re-parses it every frame.
-                                let budget = super::super::constants::TOOL_STREAM_MAX_LINE_BYTES
-                                    .saturating_sub(buf.len());
-                                if budget > 0 {
-                                    buf.push_str(clamp_at_char_boundary(part, budget));
-                                }
-                            }
-                            _ => lines.push((
-                                clamp_at_char_boundary(
-                                    part,
-                                    super::super::constants::TOOL_STREAM_MAX_LINE_BYTES,
-                                )
-                                .to_string(),
-                                is_stderr,
-                            )),
+                for (i, part) in delta.split('\n').enumerate() {
+                    match lines.last_mut() {
+                        Some((buf, stream)) if i == 0 && *stream == is_stderr => {
+                            append_live_output(buf, part);
                         }
-                    } else {
-                        lines.push((
-                            clamp_at_char_boundary(
-                                part,
-                                super::super::constants::TOOL_STREAM_MAX_LINE_BYTES,
-                            )
-                            .to_string(),
-                            is_stderr,
-                        ));
+                        _ => {
+                            let mut buf = String::new();
+                            append_live_output(&mut buf, part);
+                            lines.push((buf, is_stderr));
+                        }
                     }
                 }
                 // Line-count cap: only the tail is ever rendered live; evict
@@ -1055,6 +1053,21 @@ impl<'a> App<'a> {
 
 /// Truncate `s` to at most `max` bytes without splitting a multi-byte char.
 /// Used to clamp retained live-stream lines; slicing mid-char would panic.
+/// Append one newline-free piece of live tool output to the line it continues.
+///
+/// Progress redraws are collapsed before the byte clamp: a progress bar never
+/// sends `\n`, so its frames are what fill the line, and clamping first would
+/// keep the oldest frames and cut off the newest. The clamp itself stays —
+/// rendering truncates to the viewport anyway, and an unclamped newline-free
+/// stream would grow one String without bound and re-parse it every frame.
+fn append_live_output(buf: &mut String, part: &str) {
+    buf.push_str(part);
+    super::super::overwrite::compact_streaming_line(buf);
+    let keep =
+        clamp_at_char_boundary(buf, super::super::constants::TOOL_STREAM_MAX_LINE_BYTES).len();
+    buf.truncate(keep);
+}
+
 pub(super) fn clamp_at_char_boundary(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -1097,6 +1110,18 @@ pub(super) fn summarize_tool_args(name: &str, args: &str) -> String {
     let Some(obj) = parsed.as_object() else {
         return trimmed.to_string();
     };
+
+    // A step on a persistent shell session has no command of its own; the
+    // header already names the tool, so the details name the step.
+    if name == "run_shell" {
+        let session = obj.get("session_id").and_then(|v| v.as_str());
+        match (obj.get("action").and_then(|v| v.as_str()), session) {
+            (Some("poll"), Some(id)) => return format!("checking {id}"),
+            (Some("write_stdin"), Some(id)) => return format!("input to {id}"),
+            (Some("kill"), Some(id)) => return format!("stopping {id}"),
+            _ => {}
+        }
+    }
 
     // Preferred fields per tool — first hit wins.
     const PREFERRED: &[(&str, &[&str])] = &[

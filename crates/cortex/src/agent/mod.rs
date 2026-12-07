@@ -13,7 +13,7 @@ use tracing::{debug, info_span, instrument, warn};
 use crate::config::Config;
 use crate::constants;
 use crate::conversation::{
-    compact_tool_results, history_tokens, normalize_history, rewind_to_nth_user, undo_last_turn,
+    compact_tool_results, history_tokens, normalize_history, undo_last_turn,
 };
 use crate::db::Database;
 use crate::hooks::{HookData, HookPoint, HookRegistry};
@@ -1131,11 +1131,11 @@ impl Agent {
         undo_last_turn(&mut self.history)
     }
 
-    /// Rewind conversation to the Nth user message (0-indexed, oldest-first).
-    /// Removes that message and everything after it.
-    /// Returns the number of messages removed.
-    pub fn rewind_to_nth_user_message(&mut self, n: usize) -> usize {
-        rewind_to_nth_user(&mut self.history, n)
+    /// Rewind the conversation to a user message, removing it and everything
+    /// after it. Returns the number of messages removed; 0 when the target is
+    /// not in this session's history.
+    pub fn rewind(&mut self, target: crate::conversation::RewindTarget<'_>) -> usize {
+        crate::conversation::rewind_to(&mut self.history, target)
     }
 
     /// Returns (message_count, estimated_token_count) for the current session.

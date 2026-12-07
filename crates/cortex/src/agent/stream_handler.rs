@@ -318,6 +318,9 @@ impl Agent {
                     ReconnectReason::RateLimited => {
                         warn!("LLM rate limited; retrying in {delay_secs}s (attempt {attempt})")
                     }
+                    ReconnectReason::Overloaded => {
+                        warn!("LLM provider overloaded; retrying in {delay_secs}s (attempt {attempt})")
+                    }
                 }
                 if event_tx
                     .send(AgentEvent::LlmReconnecting {

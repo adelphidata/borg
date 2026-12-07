@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 use crate::fs_atomic::UTF8_BOM;
@@ -227,7 +228,9 @@ enum FileSnapshot {
 enum CommitAction {
     Write {
         path: String,
-        content: String,
+        /// Shared with the planning overlay: a large file's new text is held
+        /// once, not once per consumer.
+        content: Arc<String>,
         /// Whether the original on-disk file began with a UTF-8 BOM that must
         /// be re-prepended when this content is written. Content is held
         /// BOM-free in memory so hunk matching stays exact.
@@ -276,7 +279,7 @@ impl PlannedPatch {
         let mut files: Vec<PlannedFile> = Vec::new();
         for action in &self.prepared.actions {
             let (path, content) = match action {
-                CommitAction::Write { path, content, .. } => (path, Some(content.clone())),
+                CommitAction::Write { path, content, .. } => (path, Some(String::clone(content))),
                 CommitAction::Delete { path } => (path, None),
             };
             match files.iter_mut().find(|f| &f.path == path) {
@@ -336,7 +339,7 @@ fn reject_symlink(path: &std::path::Path) -> Result<()> {
 
 fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
     let mut errors = Vec::new();
-    let mut overlay: HashMap<String, Option<String>> = HashMap::new();
+    let mut overlay: HashMap<String, Option<Arc<String>>> = HashMap::new();
     // Keyed by resolved path because the overlay above is keyed by the literal
     // one, which is what lets two spellings of one file diverge; see
     // [`ClaimedTargets::claim`].
@@ -370,10 +373,11 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
 
                 match virtual_file_state(path, base_dir, &overlay) {
                     Ok(previous) => {
-                        overlay.insert(path.clone(), Some(content.clone()));
+                        let shared = Arc::new(content.clone());
+                        overlay.insert(path.clone(), Some(Arc::clone(&shared)));
                         actions.push(CommitAction::Write {
                             path: path.clone(),
-                            content: content.clone(),
+                            content: shared,
                             had_bom: false,
                         });
                         affected.added.push(path.clone());
@@ -493,11 +497,12 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                         }
                     }
 
+                    let updated = Arc::new(updated);
                     overlay.insert(path.clone(), None);
-                    overlay.insert(dest.clone(), Some(updated.clone()));
+                    overlay.insert(dest.clone(), Some(Arc::clone(&updated)));
                     actions.push(CommitAction::Write {
                         path: dest.clone(),
-                        content: updated.clone(),
+                        content: Arc::clone(&updated),
                         // A moved file inherits the source file's BOM.
                         had_bom,
                     });
@@ -525,10 +530,11 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                         diffs.push(diff.trim_end().to_string());
                     }
                 } else {
-                    overlay.insert(path.clone(), Some(updated.clone()));
+                    let updated = Arc::new(updated);
+                    overlay.insert(path.clone(), Some(Arc::clone(&updated)));
                     actions.push(CommitAction::Write {
                         path: path.clone(),
-                        content: updated.clone(),
+                        content: Arc::clone(&updated),
                         had_bom,
                     });
                     affected.modified.push(path.clone());
@@ -627,13 +633,13 @@ fn commit_prepared_patch(prepared: PreparedPatch, base_dir: &Path) -> Result<App
                         std::fs::create_dir_all(parent)
                             .with_context(|| format!("Failed to create directory for {path}"))?;
                     }
-                    let bytes = if *had_bom {
+                    let bytes: std::borrow::Cow<'_, [u8]> = if *had_bom {
                         let mut buf = String::with_capacity(content.len() + UTF8_BOM.len_utf8());
                         buf.push(UTF8_BOM);
                         buf.push_str(content);
-                        buf.into_bytes()
+                        buf.into_bytes().into()
                     } else {
-                        content.clone().into_bytes()
+                        content.as_bytes().into()
                     };
                     crate::fs_atomic::atomic_write(&full_path, &bytes)
                         .with_context(|| format!("Failed to write {path}"))?;
@@ -729,10 +735,10 @@ fn commit_prepared_patch(prepared: PreparedPatch, base_dir: &Path) -> Result<App
 fn virtual_file_state(
     path: &str,
     base_dir: &Path,
-    overlay: &HashMap<String, Option<String>>,
+    overlay: &HashMap<String, Option<Arc<String>>>,
 ) -> Result<Option<String>> {
     if let Some(value) = overlay.get(path) {
-        return Ok(value.clone());
+        return Ok(value.as_deref().cloned());
     }
     let full_path = base_dir.join(path);
     let Some(kind) = entry_kind(&full_path).with_context(|| format!("Failed to inspect {path}"))?
@@ -754,7 +760,7 @@ fn virtual_file_state(
 fn deletable_file_state(
     path: &str,
     base_dir: &Path,
-    overlay: &HashMap<String, Option<String>>,
+    overlay: &HashMap<String, Option<Arc<String>>>,
 ) -> Result<Option<String>> {
     if !overlay.contains_key(path) {
         let full_path = base_dir.join(path);

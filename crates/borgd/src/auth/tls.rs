@@ -10,7 +10,13 @@ use tonic::transport::{Certificate, Identity, ServerTlsConfig};
 /// provider on its own: `ClientConfig::builder()` and `ServerConfig::builder()`
 /// panic, and reqwest would otherwise fall back to aws-lc-rs. Call this once
 /// at process start, before any TLS client or server is built. Idempotent.
+///
+/// rustls marks the `ring` provider deprecated because it has no post-quantum
+/// key exchange. It is still the provider every pinned certificate, the mTLS
+/// handshake tests and the Windows build are proven against, so the pin stays
+/// until the move to `aws-lc-rs` is made on purpose, as its own change.
 pub fn install_crypto_provider() {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

@@ -789,6 +789,11 @@ impl<'a> Composer<'a> {
             .push(ImageAttachment { data, mime_type });
     }
 
+    /// Bytes of every image attached to the message being written.
+    pub fn attached_image_bytes(&self) -> usize {
+        self.image_attachments.iter().map(|i| i.data.len()).sum()
+    }
+
     pub fn take_image_attachments(&mut self) -> Vec<ImageAttachment> {
         std::mem::take(&mut self.image_attachments)
     }

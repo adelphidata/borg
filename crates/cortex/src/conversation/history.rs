@@ -128,6 +128,75 @@ pub fn rewind_to_nth_user(history: &mut Vec<Message>, n: usize) -> usize {
     }
 }
 
+/// Which user message a rewind goes back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindTarget<'a> {
+    /// The Nth user-authored message, oldest first ([`rewind_to_nth_user`]).
+    Nth(usize),
+    /// The message the person typed as `text` ([`rewind_to_user_text`]).
+    Typed {
+        /// What the person typed.
+        text: &'a str,
+        /// How many newer messages carry the very same text.
+        same_text_after: usize,
+    },
+}
+
+/// Rewind to `target`, removing it and everything after it. Returns how many
+/// messages went; 0, with history untouched, when the target is not there.
+pub fn rewind_to(history: &mut Vec<Message>, target: RewindTarget<'_>) -> usize {
+    match target {
+        RewindTarget::Nth(n) => rewind_to_nth_user(history, n),
+        RewindTarget::Typed {
+            text,
+            same_text_after,
+        } => rewind_to_user_text(history, text, same_text_after),
+    }
+}
+
+/// Rewind to the user message the person picked, found by what they typed
+/// rather than by its position. A client's list of messages need not match
+/// the history: a resumed session shows none of the earlier ones, a `!command`
+/// is shown as a message but kept as a reply, and a scheduled prompt is kept
+/// but never shown. Counting positions across that gap cuts the wrong message.
+///
+/// Searches newest first for a user-authored message whose text is `typed`,
+/// or `typed` followed by the files its `@` mentions attached, and passes
+/// over `same_text_after` newer matches (the client's count of later messages
+/// with the very same text). Truncates from the match onward and returns how
+/// many messages went; 0, with history untouched, when there is no match.
+pub fn rewind_to_user_text(
+    history: &mut Vec<Message>,
+    typed: &str,
+    same_text_after: usize,
+) -> usize {
+    let found = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == Role::User && !is_agent_authored(m))
+        .filter(|(_, m)| m.text_content().is_some_and(|t| typed_as(t, typed)))
+        .nth(same_text_after)
+        .map(|(i, _)| i);
+    match found {
+        Some(idx) => {
+            let removed = history.len() - idx;
+            history.truncate(idx);
+            removed
+        }
+        None => 0,
+    }
+}
+
+/// Whether a stored user message is what the person typed: the same text, or
+/// that text with the `@` mention attachments appended after a blank line.
+fn typed_as(stored: &str, typed: &str) -> bool {
+    !typed.is_empty()
+        && stored
+            .strip_prefix(typed)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n<attached_"))
+}
+
 /// Content of a tool result synthesized by `normalize_history` for a call
 /// that never received one. Also used to recognize synthetic placeholders
 /// when deduplicating results.
@@ -722,6 +791,67 @@ mod tests {
         let removed = rewind_to_nth_user(&mut history, 0);
         assert_eq!(removed, 1);
         assert!(history.is_empty());
+    }
+
+    // -- rewind_to_user_text --
+
+    /// Spec: the message picked is found by its text, so a history holding
+    /// messages the client never showed (a resumed session's earlier turns, a
+    /// scheduled prompt) still loses exactly the picked message and what
+    /// followed it.
+    #[test]
+    fn rewind_by_text_cuts_the_picked_message_when_the_client_saw_fewer() {
+        let mut history = vec![
+            make_user("earlier turn from before the resume"),
+            make_assistant("a"),
+            make_user("fix the parser"),
+            make_assistant("b"),
+            make_user("scheduled check-in"),
+            make_assistant("c"),
+        ];
+        // The client shows one message; counting positions it would send 0
+        // and wipe the earlier turn too.
+        assert_eq!(rewind_to_user_text(&mut history, "fix the parser", 0), 4);
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].text_content(),
+            Some("earlier turn from before the resume")
+        );
+    }
+
+    /// Spec: with the same text sent twice, the client's count of later
+    /// identical messages picks which one; a mention's attachment does not
+    /// stop the match, but a longer message that merely starts the same does.
+    #[test]
+    fn rewind_by_text_tells_repeats_and_prefixes_apart() {
+        let base = || {
+            vec![
+                make_user("continue"),
+                make_assistant("1"),
+                make_user("continue with tests"),
+                make_assistant("2"),
+                make_user("continue\n\n<attached_file path=\"a.rs\">\nfn a() {}\n</attached_file>"),
+                make_assistant("3"),
+            ]
+        };
+        // (same_text_after, expected removed)
+        for (after, removed) in [(0, 2), (1, 6), (2, 0)] {
+            let mut history = base();
+            assert_eq!(
+                rewind_to_user_text(&mut history, "continue", after),
+                removed,
+                "same_text_after = {after}"
+            );
+            assert_eq!(history.len(), 6 - removed);
+        }
+    }
+
+    #[test]
+    fn rewind_by_text_refuses_what_it_cannot_find() {
+        let mut history = vec![make_user("hello"), make_assistant("hi")];
+        assert_eq!(rewind_to_user_text(&mut history, "!ls", 0), 0);
+        assert_eq!(rewind_to_user_text(&mut history, "", 0), 0);
+        assert_eq!(history.len(), 2);
     }
 
     // -- compaction-marker awareness --

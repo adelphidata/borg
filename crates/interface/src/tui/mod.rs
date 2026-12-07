@@ -24,6 +24,7 @@ mod mcp_popup;
 pub(crate) mod migrate_popup;
 mod model_popup;
 mod notify;
+mod overwrite;
 mod pairing_popup;
 mod paste_burst;
 mod plan_overlay;
@@ -1378,7 +1379,9 @@ async fn run_event_loop(
                                 .await;
                         }
                         Err(e) => {
-                            let _ = event_tx.send(AgentEvent::Error(format!("{e:#}"))).await;
+                            let _ = event_tx
+                                .send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e)))
+                                .await;
                         }
                     }
                     watch.end_own_turn();
@@ -1411,8 +1414,9 @@ async fn run_event_loop(
                                 .await;
                         }
                         Err(e) => {
-                            if let Err(send_err) =
-                                event_tx.send(AgentEvent::Error(format!("{e:#}"))).await
+                            if let Err(send_err) = event_tx
+                                .send(AgentEvent::Error(crate::daemon_client::rpc_error_text(&e)))
+                                .await
                             {
                                 tracing::warn!(error = %send_err, "failed to surface resume error");
                             }
@@ -1551,16 +1555,26 @@ async fn run_event_loop(
                 }
                 Err(e) => app.push_system_message(format!("Undo failed: {e}")),
             },
-            AppAction::RewindTo { nth_user_message } => {
-                match client.rewind(session_id, nth_user_message as u64).await {
+            AppAction::RewindTo {
+                cell_index,
+                text,
+                same_text_after,
+            } => {
+                match client
+                    .rewind(session_id, &text, same_text_after as u64)
+                    .await
+                {
                     Ok(r) => {
                         let removed = r.removed as usize;
                         if removed > 0 {
+                            app.finish_rewind(cell_index, &text);
                             app.push_system_message(format!(
                                 "Rewound conversation ({removed} messages removed). Edit and re-send."
                             ));
-                        } else {
+                        } else if r.refused.is_empty() {
                             app.push_system_message("Nothing to rewind.".to_string());
+                        } else {
+                            app.push_system_message(r.refused);
                         }
                     }
                     Err(e) => app.push_system_message(format!("Rewind failed: {e}")),
@@ -1681,8 +1695,6 @@ async fn run_event_loop(
                 handle_export_to(app, client, &id, format, &destination).await;
             }
             AppAction::LoadSession { id } => {
-                // Clear existing UI state before loading a new session.
-                app.switch_conversation();
                 // Support partial ID matching (prefix) via shared resolver.
                 let load_id = match cortex::session::resolve_session_id(&id) {
                     Ok(meta) => meta.id,
@@ -1702,17 +1714,21 @@ async fn run_event_loop(
                 };
 
                 match client.load_agent_session(session_id, &load_id).await {
-                    Ok(_) => match client.get_state(session_id).await {
-                        Ok(s) => {
-                            app.push_system_message(format!(
+                    // Clear the view only now: until the daemon has switched,
+                    // the session on screen is still the live one, and a
+                    // failed lookup must leave its transcript and counters.
+                    Ok(_) => {
+                        app.switch_conversation();
+                        match client.get_state(session_id).await {
+                            Ok(s) => app.push_system_message(format!(
                                 "Loaded session: {} ({} messages)",
                                 s.title, s.message_count
-                            ));
+                            )),
+                            Err(e) => {
+                                app.push_system_message(format!("Loaded, but GetState failed: {e}"))
+                            }
                         }
-                        Err(e) => {
-                            app.push_system_message(format!("Loaded, but GetState failed: {e}"));
-                        }
-                    },
+                    }
                     Err(e) => {
                         app.push_system_message(format!("Failed to load session: {e}"));
                     }

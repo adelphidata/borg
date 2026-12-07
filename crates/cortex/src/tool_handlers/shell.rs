@@ -451,6 +451,43 @@ pub async fn handle_run_shell_with_context(
     skill_env_allowlist: Option<&std::collections::HashSet<String>>,
     ctx: &ExecutionContext,
 ) -> Result<String> {
+    handle_run_shell_cancellable(
+        args,
+        config,
+        policy,
+        event_tx,
+        tool_call_id,
+        skill_env_allowlist,
+        ctx,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+/// What the model is told when the user stopped the turn while its command
+/// was still running.
+fn command_cancelled_message(command: &str) -> String {
+    format!(
+        "{} The command was stopped before it finished (it and everything it \
+         started were killed); it may have partly run.\nCommand: {command}",
+        crate::constants::TOOL_CANCELLED_BY_USER
+    )
+}
+
+/// [`handle_run_shell_with_context`] that also stops when `cancel` fires: the
+/// command's whole process group is killed and the call returns at once, so a
+/// stopped turn does not wait out a long build or the call's `timeout_ms`.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_run_shell_cancellable(
+    args: &serde_json::Value,
+    config: &Config,
+    policy: &ExecutionPolicy,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    tool_call_id: &str,
+    skill_env_allowlist: Option<&std::collections::HashSet<String>>,
+    ctx: &ExecutionContext,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("run");
 
     // Session-control actions drive an already-running persistent session via
@@ -490,11 +527,37 @@ pub async fn handle_run_shell_with_context(
     // verified patch path. The shell binary `apply_patch` doesn't exist on
     // `$PATH`, so running it raw fails; we also lose blocked-path
     // enforcement, vitals classification, and the patch's own rollback.
+    //
+    // The agent loop already turns such a call into an `apply_patch` call
+    // before hooks run; this covers callers that reach the handler directly.
+    // Either way the patch applies in this session's folder (or `workdir`),
+    // under its confinement — never the daemon's own directory.
     if action == "run" {
         if let Some(patch_text) = coding::maybe_extract_apply_patch_from_shell(command) {
-            let patch_args = serde_json::json!({ "patch": patch_text });
-            return crate::tool_handlers::filesystem::handle_apply_patch(&patch_args, config);
+            let mut patch_args = serde_json::json!({ "patch": patch_text });
+            if let Some(dir) = &workdir {
+                patch_args["workdir"] = serde_json::json!(dir);
+            }
+            return crate::tool_handlers::filesystem::handle_apply_patch_unified_with_context(
+                &patch_args,
+                config,
+                ctx,
+            )
+            .await;
         }
+    }
+
+    // The folder the command will run in must exist and be a folder. The PTY
+    // spawner would otherwise fall back to the home directory without a word,
+    // so `rm -rf build` aimed at a deleted worktree would run in `$HOME`; the
+    // piped spawn fails with a bare OS error that names no path.
+    let run_dir = workdir.as_deref().unwrap_or(ctx.workspace_cwd());
+    if !run_dir.is_dir() {
+        return Ok(format!(
+            "Error: the working folder {} does not exist or is not a folder; the command \
+             was not run. Pass a `workdir` that is an existing folder.",
+            run_dir.display()
+        ));
     }
 
     // Refuse a destructive git operation aimed at the checkout Borg is running
@@ -641,6 +704,7 @@ pub async fn handle_run_shell_with_context(
             ctx,
             resolved_shell_output_cap(config),
             mask_env,
+            cancel,
         )
         .await?;
         // Same env-file value masking as the piped path below: a PTY `cat
@@ -684,13 +748,14 @@ pub async fn handle_run_shell_with_context(
         .kill_on_drop(true)
         .spawn()
         .context("Failed to spawn shell command")?;
+    let pid = child.id();
 
     // Register with the process registry so `borg status` / `/doctor`
     // can see the child mid-flight. The guard's Drop marks the entry
     // Killed if `?` early-returns below, so an error path doesn't
     // leave a phantom Running entry.
     let _guard = ctx.process_registry().and_then(|reg| {
-        child.id().map(|pid| {
+        pid.map(|pid| {
             reg.register(
                 pid,
                 crate::process_registry::ProcessKind::RunShell,
@@ -699,19 +764,33 @@ pub async fn handle_run_shell_with_context(
             )
         })
     });
+    // If this future is dropped before the command is waited for (an aborted
+    // sub-agent, a caller that went away), take the whole tree down with it.
+    let mut group_kill = crate::util::process_tree::GroupKillOnDrop::new(pid);
 
-    match stream_child_output(
-        &mut child,
-        timeout_dur,
-        event_tx,
-        tool_call_id,
-        "run_shell",
-        resolved_shell_output_cap(config),
-        mask_env,
-    )
-    .await
-    {
+    let streamed = tokio::select! {
+        biased;
+        r = stream_child_output(
+            &mut child,
+            timeout_dur,
+            event_tx,
+            tool_call_id,
+            "run_shell",
+            resolved_shell_output_cap(config),
+            mask_env,
+        ) => r,
+        () = cancel.cancelled() => {
+            crate::util::process_tree::kill_process_group(pid);
+            group_kill.disarm();
+            if let Some(g) = _guard {
+                g.killed();
+            }
+            return Ok(command_cancelled_message(command));
+        }
+    };
+    match streamed {
         Ok((stdout, stderr, code)) => {
+            group_kill.disarm();
             if let Some(g) = _guard {
                 g.complete(code);
             }
@@ -754,7 +833,8 @@ pub async fn handle_run_shell_with_context(
             // the shell but not its descendants — signal the group before
             // letting go. A pipe/wait failure abandons the tree just as a
             // timeout does, so both paths need it.
-            crate::util::process_tree::kill_process_group(child.id());
+            crate::util::process_tree::kill_process_group(pid);
+            group_kill.disarm();
             if e.to_string().contains("timed out") {
                 if let Some(g) = _guard {
                     g.timed_out();
@@ -1187,6 +1267,7 @@ async fn run_in_pty(
     ctx: &ExecutionContext,
     max_output_bytes: usize,
     suppress_deltas: bool,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 
@@ -1222,6 +1303,14 @@ async fn run_in_pty(
         .slave
         .spawn_command(builder)
         .context("Failed to spawn PTY child")?;
+    // Kept before the child moves into the wait task: on timeout or cancel
+    // that task is abandoned mid-`wait`, and nothing else holds a handle to
+    // kill with. `portable_pty` gives the child its own session (PGID == PID),
+    // so the group signal reaches whatever it spawned too.
+    let pty_pid = child.process_id();
+    // The wait runs on a blocking thread that outlives this future, so a
+    // dropped call would otherwise leave the command running to completion.
+    let mut group_kill = crate::util::process_tree::GroupKillOnDrop::new(pty_pid);
     // Closing the slave on the parent side is necessary so EOF propagates to
     // the reader once the child exits — otherwise the read loop blocks
     // forever waiting on a dangling fd.
@@ -1302,25 +1391,31 @@ async fn run_in_pty(
         finalize_stream_output(combined, "tty", suppress_deltas, spill_dir.as_deref())
     });
 
-    // Keep the pid before the child moves into the wait task: on timeout that
-    // task is abandoned mid-`wait`, and nothing else holds a handle to kill
-    // with. `portable_pty` gives the child its own session (PGID == PID), so
-    // the group signal reaches whatever it spawned too.
-    let pty_pid = child.process_id();
     let wait_task = tokio::task::spawn_blocking(move || child.wait());
 
-    let combined_result = tokio::time::timeout(timeout, async {
-        let combined = reader_task.await.context("PTY reader task panicked")?;
-        let status = wait_task
-            .await
-            .context("PTY wait task panicked")?
-            .context("Failed to wait for PTY child")?;
-        Ok::<_, anyhow::Error>((combined, status.exit_code()))
-    })
-    .await;
+    let combined_result = tokio::select! {
+        biased;
+        r = tokio::time::timeout(timeout, async {
+            let combined = reader_task.await.context("PTY reader task panicked")?;
+            let status = wait_task
+                .await
+                .context("PTY wait task panicked")?
+                .context("Failed to wait for PTY child")?;
+            Ok::<_, anyhow::Error>((combined, status.exit_code()))
+        }) => r,
+        () = cancel.cancelled() => {
+            crate::util::process_tree::kill_process_group(pty_pid);
+            group_kill.disarm();
+            if let Some(g) = _guard {
+                g.killed();
+            }
+            return Ok(command_cancelled_message(command));
+        }
+    };
 
     match combined_result {
         Ok(Ok((combined, exit_code))) => {
+            group_kill.disarm();
             if let Some(g) = _guard {
                 g.complete(Some(exit_code as i32));
             }
@@ -1341,6 +1436,7 @@ async fn run_in_pty(
             // task, so without this it runs on past the tool call (and past
             // the registry entry we're about to mark timed out).
             crate::util::process_tree::kill_process_group(pty_pid);
+            group_kill.disarm();
             if let Some(g) = _guard {
                 g.timed_out();
             }
@@ -2807,6 +2903,211 @@ mod denial_prefix_tests {
                 out.starts_with(SHELL_DENIED_PREFIX),
                 "refusal for {command:?} must start with the exported prefix, got: {out}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_folder_tests {
+    //! Where a `run_shell` call does its work: the session's folder (or the
+    //! call's `workdir`), never the daemon's own directory.
+
+    use super::*;
+
+    fn ctx_in(dir: &std::path::Path) -> ExecutionContext {
+        ExecutionContext::unrestricted_in(dir).unwrap()
+    }
+
+    async fn run(args: serde_json::Value, ctx: &ExecutionContext) -> String {
+        let (tx, _rx) = mpsc::channel(64);
+        handle_run_shell_with_context(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &tx,
+            "call-f",
+            None,
+            ctx,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A caller that reaches the handler directly (not through the agent
+    /// loop's reroute) still gets the patch applied in its session folder.
+    #[tokio::test]
+    async fn a_wrapped_patch_reaching_the_handler_lands_in_the_session_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = format!("handler-patch-{}.txt", uuid::Uuid::new_v4());
+        let command = format!(
+            "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {file}\n+x\n*** End Patch\nEOF"
+        );
+        run(
+            serde_json::json!({ "command": command }),
+            &ctx_in(folder.path()),
+        )
+        .await;
+
+        assert!(folder.path().join(&file).is_file());
+        assert!(!std::path::Path::new(&file).exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod working_folder_tests {
+    use super::*;
+
+    async fn run(args: serde_json::Value, ctx: &ExecutionContext) -> String {
+        let (tx, _rx) = mpsc::channel(64);
+        handle_run_shell_with_context(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &tx,
+            "call-w",
+            None,
+            ctx,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Each case would otherwise run `pwd` somewhere other than where it was
+    /// aimed (the PTY spawner falls back to the home directory).
+    #[tokio::test]
+    async fn a_command_aimed_at_a_missing_or_non_folder_does_not_run() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-folder.txt");
+        std::fs::write(&file, "x").unwrap();
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        let ctx_in_gone = ExecutionContext::unrestricted_in(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let ctx_in_root = ExecutionContext::unrestricted_in(root.path()).unwrap();
+
+        for tty in [true, false] {
+            let out = run(
+                serde_json::json!({"command": "pwd", "tty": tty, "workdir": file}),
+                &ctx_in_root,
+            )
+            .await;
+            assert!(
+                out.contains("is not a folder; the command was not run"),
+                "tty={tty}: {out}"
+            );
+
+            let out = run(
+                serde_json::json!({"command": "pwd", "tty": tty}),
+                &ctx_in_gone,
+            )
+            .await;
+            assert!(
+                out.contains("is not a folder; the command was not run"),
+                "tty={tty}: {out}"
+            );
+            assert!(!out.contains("Exit code"), "tty={tty}: {out}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    //! A stopped turn, or a dropped call, ends the command and everything it
+    //! started — not just the shell, and not only after `timeout_ms`.
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Starts a background `sleep` (a grandchild the shell's own kill would
+    /// not reach), records its pid, then waits on it.
+    const LONG_COMMAND: &str = "sleep 30 & echo $! > grandchild.pid; wait";
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn grandchild_pid(dir: &std::path::Path) -> i32 {
+        let file = dir.join("grandchild.pid");
+        for _ in 0..200 {
+            if let Some(pid) = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the command never started its background sleep");
+    }
+
+    async fn assert_dies(pid: i32) {
+        for _ in 0..200 {
+            if !alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("pid {pid} outlived the call that started it");
+    }
+
+    #[tokio::test]
+    async fn stopping_the_turn_ends_the_command_and_its_children() {
+        for tty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = ExecutionContext::unrestricted_in(dir.path()).unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let (tx, _rx) = mpsc::channel(64);
+            let args = serde_json::json!({"command": LONG_COMMAND, "tty": tty});
+            let config = Config::default();
+            let policy = ExecutionPolicy::default();
+            let call = handle_run_shell_cancellable(
+                &args, &config, &policy, &tx, "call-c", None, &ctx, &cancel,
+            );
+            tokio::pin!(call);
+
+            let started = Instant::now();
+            let pid = tokio::select! {
+                pid = grandchild_pid(dir.path()) => pid,
+                out = &mut call => panic!("tty={tty}: finished early: {out:?}"),
+            };
+            cancel.cancel();
+            let out = call.await.unwrap();
+
+            assert!(
+                out.starts_with(crate::constants::TOOL_CANCELLED_BY_USER),
+                "tty={tty}: {out}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "tty={tty}: the stop waited for the command"
+            );
+            assert_dies(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_ends_the_command_and_its_children() {
+        for tty in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = ExecutionContext::unrestricted_in(dir.path()).unwrap();
+            let (tx, _rx) = mpsc::channel(64);
+            let args = serde_json::json!({"command": LONG_COMMAND, "tty": tty});
+            let config = Config::default();
+            let policy = ExecutionPolicy::default();
+            // Boxed, not stack-pinned: the future itself must be dropped below.
+            let mut call = Box::pin(handle_run_shell_with_context(
+                &args, &config, &policy, &tx, "call-d", None, &ctx,
+            ));
+
+            let pid = tokio::select! {
+                pid = grandchild_pid(dir.path()) => pid,
+                out = &mut call => panic!("tty={tty}: finished early: {out:?}"),
+            };
+            // What an aborted task does to the call: drop it mid-wait.
+            drop(call);
+            assert_dies(pid).await;
         }
     }
 }

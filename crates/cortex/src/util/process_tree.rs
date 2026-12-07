@@ -111,6 +111,38 @@ pub(crate) fn kill_process_group(pid: Option<u32>) {
     }
 }
 
+/// Kills the process group led by `pid` when dropped, unless disarmed first.
+///
+/// For a spawn whose future can be dropped mid-wait — an aborted task, a
+/// stalled sub-agent the watchdog tears down. `kill_on_drop` reaches only the
+/// leader, and the registry entry is closed as Killed on the same drop, so
+/// without this whatever the command started keeps running with nothing left
+/// that knows about it.
+///
+/// Declare it *after* the child handle so it drops first, while the leader is
+/// still unreaped and its group id cannot have been handed to anything else.
+/// Disarm it once the command has been waited for.
+pub(crate) struct GroupKillOnDrop(Option<u32>);
+
+impl GroupKillOnDrop {
+    /// Arm for the group led by `pid` (spawned via [`spawn_in_own_group`] or
+    /// as a PTY session leader). `None` arms nothing.
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        Self(pid)
+    }
+
+    /// The command finished or was already killed: leave its group alone.
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKillOnDrop {
+    fn drop(&mut self) {
+        kill_process_group(self.0.take());
+    }
+}
+
 /// Current working directory of a live process, if the platform can report it.
 ///
 /// Used by persistent shell sessions to notice when a `cd` moved the session

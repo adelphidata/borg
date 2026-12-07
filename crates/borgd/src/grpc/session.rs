@@ -7,6 +7,7 @@
 
 use crate::session::{convert, SessionHost, SessionRegistry};
 use async_trait::async_trait;
+use cortex::conversation::RewindTarget;
 use futures_util::{Stream, StreamExt};
 use protocols::session::{
     acp_client_message, acp_fs_request, acp_fs_response, acp_server_message,
@@ -807,11 +808,26 @@ impl Session for SessionSvc {
     ) -> Result<Response<RewindResponse>, TStatus> {
         let req = req.into_inner();
         let host = self.host_or_err(&req.session_id)?;
+        let target = if req.text.is_empty() {
+            RewindTarget::Nth(req.n as usize)
+        } else {
+            RewindTarget::Typed {
+                text: &req.text,
+                same_text_after: req.same_text_after as usize,
+            }
+        };
         let removed = host
-            .rewind_to_nth_user_message(req.n as usize)
+            .rewind(target)
             .map_err(|e| TStatus::internal(format!("rewind: {e}")))?;
+        let refused = if removed == 0 {
+            "That message is not in this conversation's saved history, so nothing was rewound."
+                .to_string()
+        } else {
+            String::new()
+        };
         Ok(Response::new(RewindResponse {
             removed: removed as u64,
+            refused,
         }))
     }
 

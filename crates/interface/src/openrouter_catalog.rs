@@ -158,7 +158,7 @@ fn intersect_with_curated(live: &[CatalogEntry]) -> ModelList {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -166,8 +166,10 @@ mod tests {
     /// Serialize tests that touch the process-global [`CACHE`] static —
     /// without this they race and observe each other's writes, producing
     /// flaky `None`/stale values. Uses a Tokio mutex so the guard can be
-    /// held across `await` points without tripping clippy.
-    static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// held across `await` points without tripping clippy. Tests elsewhere in
+    /// the crate that read the OpenRouter model list over several steps take
+    /// it too, so a seeded one-entry cache cannot swap the list under them.
+    pub(crate) static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Curated ids in catalog order. The fixtures build live responses out of
     /// real curated entries, so a catalog edit that breaks the intersect shows

@@ -205,6 +205,11 @@ impl<'a> App<'a> {
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        if is_ctrl_c(&key) {
+            self.push_system_message("Uninstall cancelled.".to_string());
+            self.state = AppState::Idle;
+            return Ok(AppAction::Continue);
+        }
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 return Ok(AppAction::Uninstall);
@@ -223,6 +228,20 @@ impl<'a> App<'a> {
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        // Ctrl+C means "stop": deny the command, then interrupt the turn the
+        // same way Ctrl+C does while it streams.
+        if is_ctrl_c(&key) {
+            if let AppState::AwaitingApproval { respond } = &mut self.state {
+                if let Some(tx) = respond.take() {
+                    let _ = tx.send(false);
+                }
+            }
+            if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
+                *status = ApprovalStatus::Denied;
+            }
+            self.resume_streaming();
+            return self.handle_key_streaming(key);
+        }
         if let AppState::AwaitingApproval { respond } = &mut self.state {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -251,6 +270,11 @@ impl<'a> App<'a> {
 
     fn handle_key_plan_review(&mut self, key: crossterm::event::KeyEvent) -> Result<AppAction> {
         use crossterm::event::KeyCode;
+        if is_ctrl_c(&key) {
+            self.plan_overlay.dismiss();
+            self.state = AppState::Idle;
+            return Ok(AppAction::Continue);
+        }
         match key.code {
             KeyCode::BackTab => {
                 self.plan_overlay.cycle();
@@ -629,6 +653,16 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Show a rewind the daemon carried out: drop the picked message and
+    /// everything after it from the view, and put its text back in the
+    /// composer to edit and re-send.
+    pub(crate) fn finish_rewind(&mut self, cell_index: usize, text: &str) {
+        if matches!(self.cells.get(cell_index), Some(HistoryCell::User { text: t }) if t == text) {
+            self.truncate_cells(cell_index);
+        }
+        self.composer.set_text(text);
+    }
+
     /// Handle keys during backtrack mode (selecting a past user message to rewind to).
     /// Returns `Some(action)` if handled, `None` if backtrack is inactive.
     fn handle_backtrack_key(
@@ -662,16 +696,20 @@ impl<'a> App<'a> {
                     } else {
                         String::new()
                     };
-                    let nth = self.cells[..=cell_idx]
+                    // Counted among the messages shown here, which can be
+                    // fewer than the session holds; the daemon matches the
+                    // text, so only repeats of it need telling apart.
+                    let same_text_after = self.cells[cell_idx + 1..]
                         .iter()
-                        .filter(|c| matches!(c, HistoryCell::User { .. }))
-                        .count()
-                        - 1;
+                        .filter(|c| matches!(c, HistoryCell::User { text: t } if *t == text))
+                        .count();
                     self.backtrack = BacktrackPhase::Inactive;
-                    self.truncate_cells(cell_idx);
-                    self.composer.set_text(&text);
+                    // The view is cut once the daemon has rewound, not
+                    // before: a refused rewind must leave both as they were.
                     return Ok(Some(AppAction::RewindTo {
-                        nth_user_message: nth,
+                        cell_index: cell_idx,
+                        text,
+                        same_text_after,
                     }));
                 }
                 KeyCode::Esc => {
@@ -991,4 +1029,13 @@ mod voice_key_tests {
             );
         }
     }
+}
+
+/// Ctrl+C. Raw mode delivers it as a key, not SIGINT, so every modal state
+/// has to honour it itself.
+fn is_ctrl_c(key: &crossterm::event::KeyEvent) -> bool {
+    key.code == crossterm::event::KeyCode::Char('c')
+        && key
+            .modifiers
+            .contains(crossterm::event::KeyModifiers::CONTROL)
 }

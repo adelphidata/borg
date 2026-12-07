@@ -564,6 +564,10 @@ fn run_sub_agent(
         )
         .await?;
 
+        // The operator's tool-call rules and the spending cap hold one hop
+        // away too; without them delegating a task would get around both.
+        crate::hooks::register_sub_agent_hooks(agent.hook_registry_mut(), &config).await;
+
         // Inherit the parent's sandbox confinement. `Agent::new_sub_agent`
         // builds a process-derived (unrestricted) context, so without this the
         // child runs unsandboxed while holding `auto_approve: ["*"]` — a

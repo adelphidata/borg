@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon_client::DAEMON_CONNECTION_LOST;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -1054,16 +1055,56 @@ fn backtrack_navigate_and_select() {
     // Select it
     let action = app.handle_key(key(KeyCode::Enter)).unwrap();
 
-    assert!(matches!(
-        action,
-        AppAction::RewindTo {
-            nth_user_message: 0
-        }
-    ));
+    let AppAction::RewindTo {
+        cell_index,
+        text,
+        same_text_after,
+    } = action
+    else {
+        panic!("expected a rewind");
+    };
+    assert_eq!(
+        (cell_index, text.as_str(), same_text_after),
+        (0, "first", 0)
+    );
+    // Nothing changes until the daemon has rewound.
+    assert_eq!(app.cells.len(), 4);
+    assert!(matches!(app.backtrack, BacktrackPhase::Inactive));
+
+    app.finish_rewind(cell_index, &text);
     assert_eq!(app.composer.text(), "first");
     // Cells should be truncated to before the first user message
     assert_eq!(app.cells.len(), 0);
-    assert!(matches!(app.backtrack, BacktrackPhase::Inactive));
+}
+
+/// Spec: the rewind names the picked message by its text and by how many
+/// newer messages shown repeat that text, never by its position among the
+/// messages shown — after a resume the view holds fewer than the session.
+#[test]
+fn backtrack_names_a_repeated_message_by_its_later_repeats() {
+    let mut app = make_app();
+    for text in ["continue", "other", "continue"] {
+        app.cells.push(HistoryCell::User { text: text.into() });
+        app.cells.push(HistoryCell::assistant("ok".into(), false));
+    }
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    app.handle_key(key(KeyCode::Up)).unwrap();
+    app.handle_key(key(KeyCode::Up)).unwrap();
+    let action = app.handle_key(key(KeyCode::Enter)).unwrap();
+
+    let AppAction::RewindTo {
+        cell_index,
+        text,
+        same_text_after,
+    } = action
+    else {
+        panic!("expected a rewind");
+    };
+    assert_eq!(
+        (cell_index, text.as_str(), same_text_after),
+        (0, "continue", 1)
+    );
 }
 
 #[test]
@@ -1511,23 +1552,54 @@ fn cells_before_a_tool_call_flush_to_scrollback_mid_turn() {
     }
 }
 
+/// A way into another conversation, named for the assertion message.
+type ConversationSwitch = (&'static str, fn(&mut App));
+
 #[test]
 fn switching_conversations_drops_input_written_for_the_old_one() {
     // Every path into another conversation leaves the old one's input behind:
     // a queued follow-up would submit into the wrong conversation, and an
     // unacknowledged steer would linger in the new one's pending preview.
-    for cmd in ["/new", "/resume abc123"] {
+    // `/new` switches at once; `/resume` switches when the load succeeds,
+    // which runs `switch_conversation` (see the test below for the failure
+    // side).
+    let paths: [ConversationSwitch; 2] = [
+        ("/new", |app| drop(app.try_handle_command("/new"))),
+        ("loaded session", |app| app.switch_conversation()),
+    ];
+    for (path, switch) in paths {
         let mut app = make_app();
         app.queued_messages.push_back(qm("for the old chat"));
         app.pending_steers.push_back("steer the old turn".into());
         app.session_prompt_tokens = 900;
 
-        drop(app.try_handle_command(cmd));
+        switch(&mut app);
 
-        assert!(app.queued_messages.is_empty(), "{cmd}");
-        assert!(app.pending_steers.is_empty(), "{cmd}");
-        assert_eq!(app.session_prompt_tokens, 0, "{cmd}");
+        assert!(app.queued_messages.is_empty(), "{path}");
+        assert!(app.pending_steers.is_empty(), "{path}");
+        assert_eq!(app.session_prompt_tokens, 0, "{path}");
     }
+}
+
+/// `/resume <id>` only asks for the load. A typo or an ambiguous id leaves
+/// the daemon on the current session, so the command itself must not wipe
+/// that session's transcript, queue, steers or token counters.
+#[test]
+fn resume_command_keeps_the_current_session_until_the_load_succeeds() {
+    let mut app = make_app();
+    app.push_system_message("earlier work".to_string());
+    app.queued_messages.push_back(qm("follow-up"));
+    app.pending_steers.push_back("steer".into());
+    app.session_prompt_tokens = 900;
+    let cells = app.cells.len();
+
+    let action = app.try_handle_command("/resume abc123").unwrap().unwrap();
+
+    assert!(matches!(action, AppAction::LoadSession { ref id } if id == "abc123"));
+    assert_eq!(app.cells.len(), cells);
+    assert_eq!(app.queued_messages.len(), 1);
+    assert_eq!(app.pending_steers.len(), 1);
+    assert_eq!(app.session_prompt_tokens, 900);
 }
 
 #[test]
@@ -1535,7 +1607,11 @@ fn a_tool_call_after_new_or_resume_does_not_index_past_the_transcript() {
     // `/new` cleared the cells but kept the scrollback watermark, so the
     // next tool result sliced `cells[watermark..]` past the end and the TUI
     // crashed ("watermark past end").
-    for cmd in ["/new", "/resume abc123"] {
+    let paths: [ConversationSwitch; 2] = [
+        ("/new", |app| drop(app.try_handle_command("/new"))),
+        ("loaded session", |app| app.switch_conversation()),
+    ];
+    for (cmd, switch) in paths {
         let mut app = make_app();
         for i in 0..5 {
             app.push_system_message(format!("line {i}"));
@@ -1543,7 +1619,7 @@ fn a_tool_call_after_new_or_resume_does_not_index_past_the_transcript() {
         app.flush_cell_range_to_scrollback(0, app.cells.len(), 80);
         assert_eq!(app.cells_emitted, 5);
 
-        drop(app.try_handle_command(cmd));
+        switch(&mut app);
         app.enter_streaming();
         app.process_agent_event(AgentEvent::ToolExecuting {
             tool_call_id: "t1".into(),
@@ -2181,9 +2257,10 @@ fn pasted_image_path_attaches_only_regular_files_within_the_cap() {
     // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
     let huge = tmp.path().join("huge.jpg");
+    let huge_len = super::super::constants::MAX_MESSAGE_IMAGE_BYTES + 1;
     std::fs::File::create(&huge)
         .unwrap()
-        .set_len(cortex::constants::MAX_IMAGE_FILE_SIZE as u64 + 1)
+        .set_len(huge_len as u64)
         .unwrap();
     let notes = tmp.path().join("notes.txt");
     std::fs::write(&notes, b"text").unwrap();
@@ -2191,9 +2268,14 @@ fn pasted_image_path_attaches_only_regular_files_within_the_cap() {
     let pasted = format!("  {}\n", photo.display());
     assert_eq!(
         read_pasted_image_path(&pasted),
-        Some((b"png bytes".to_vec(), "image/png"))
+        Some(PastedImage::Read(b"png bytes".to_vec(), "image/png"))
     );
-    for path in [&fifo, &huge, &notes, &tmp.path().join("missing.png")] {
+    // Too big to send: reported by size, never read.
+    assert_eq!(
+        read_pasted_image_path(&huge.display().to_string()),
+        Some(PastedImage::TooLarge(huge_len))
+    );
+    for path in [&fifo, &notes, &tmp.path().join("missing.png")] {
         assert_eq!(
             read_pasted_image_path(&path.display().to_string()),
             None,
@@ -2247,6 +2329,43 @@ fn clipboard_read_attaches_images_and_pastes_other_text() {
             "{label}"
         );
     }
+}
+
+/// The daemon refuses a message over its inbound limit with an error the
+/// user cannot act on. An image that would push the message over must be
+/// turned away at paste time with the size and the limit, alone or on top of
+/// images already attached.
+#[test]
+fn an_image_over_the_message_limit_is_refused_with_its_size() {
+    use super::super::constants::MAX_MESSAGE_IMAGE_BYTES;
+    const MB: usize = 1024 * 1024;
+
+    // Alone: the clipboard image is never attached.
+    let too_big = vec![0u8; MAX_MESSAGE_IMAGE_BYTES + 5 * MB];
+    let paste = classify_clipboard(Some(too_big), None).expect("a paste");
+    assert_eq!(
+        paste,
+        ClipboardPaste::TooLarge(MAX_MESSAGE_IMAGE_BYTES + 5 * MB)
+    );
+    let mut app = make_app();
+    app.apply_clipboard_paste(paste);
+    assert!(app.composer.take_image_attachments().is_empty());
+    assert!(
+        app.cells.iter().any(|c| matches!(c,
+        HistoryCell::System { text } if text == "Image is too large (20 MB); the limit is 15 MB."))
+    );
+
+    // Together: the first fits, the second would overflow the message.
+    let mut app = make_app();
+    app.apply_clipboard_paste(ClipboardPaste::Image(
+        vec![0u8; 10 * MB],
+        "image/png".into(),
+    ));
+    app.apply_clipboard_paste(ClipboardPaste::Image(vec![0u8; 6 * MB], "image/png".into()));
+    let attached = app.composer.take_image_attachments();
+    assert_eq!(attached.len(), 1, "only the first image fits");
+    assert!(app.cells.iter().any(|c| matches!(c,
+        HistoryCell::System { text } if text.contains("6 MB, with 10 MB already attached"))));
 }
 
 /// Clipboard text lands in the composer exactly as a terminal paste does.
@@ -2381,6 +2500,20 @@ fn paste_goes_to_popup_not_composer_during_streaming() {
     // Composer must remain empty
     assert!(app.composer.text().is_empty());
     // pending_steers must remain empty (paste was NOT queued)
+    assert!(app.pending_steers.is_empty());
+}
+
+/// With no popup open, a paste during a turn is type-ahead like typed keys:
+/// it must land in the composer where the user can see and send it, not in
+/// the unacknowledged-steer list nothing ever draws or sends.
+#[test]
+fn paste_during_streaming_lands_in_the_composer() {
+    let mut app = make_app();
+    app.state = AppState::Streaming {
+        start: std::time::Instant::now(),
+    };
+    app.handle_paste("check the logs too".to_string());
+    assert_eq!(app.composer.text(), "check the logs too");
     assert!(app.pending_steers.is_empty());
 }
 
@@ -2675,6 +2808,41 @@ fn tool_output_delta_surfaces_latest_nonempty_line_as_details() {
     );
 }
 
+/// A progress bar redraws one line with `\r`. The live preview and the
+/// status row must show its newest frame, even after more frames than the
+/// per-line byte budget holds.
+#[test]
+fn tool_output_progress_redraws_show_the_latest_frame() {
+    use super::super::constants::TOOL_STREAM_MAX_LINE_BYTES;
+
+    let mut app = make_app();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::ToolExecuting {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        args: r#"{"command":"npm install"}"#.into(),
+    });
+    let frames = TOOL_STREAM_MAX_LINE_BYTES / 10 + 50;
+    for i in 0..frames {
+        app.process_agent_event(AgentEvent::ToolOutputDelta {
+            tool_call_id: "call-1".into(),
+            name: "run_shell".into(),
+            delta: format!("\r\x1b[Kfetch {i}/{frames}"),
+            is_stderr: true,
+        });
+    }
+    let last = format!("fetch {}/{frames}", frames - 1);
+    assert_eq!(app.stream_status.details.as_deref(), Some(last.as_str()));
+    let Some(HistoryCell::ToolStreaming { lines, .. }) = app.cells.last() else {
+        panic!("expected a ToolStreaming cell at the tail");
+    };
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        super::super::overwrite::resolve_overwrites(&lines[0].0),
+        last.as_str()
+    );
+}
+
 #[test]
 fn tool_streaming_retention_stays_bounded() {
     use super::super::constants::{TOOL_STREAM_MAX_LINES, TOOL_STREAM_MAX_LINE_BYTES};
@@ -2767,6 +2935,34 @@ fn summarize_tool_args_prefers_known_fields_per_tool() {
         summarize_tool_args("web_fetch", r#"{"url":"https://example.com"}"#),
         "https://example.com"
     );
+}
+
+/// Session steps carry no command; without the branch the generic fallback
+/// shows whatever string comes first (`"poll"`), which says nothing.
+#[test]
+fn summarize_tool_args_names_shell_session_steps() {
+    use super::events::summarize_tool_args;
+    let cases = [
+        (
+            r#"{"action":"poll","session_id":"sh-2-ab"}"#,
+            "checking sh-2-ab",
+        ),
+        (
+            r#"{"action":"write_stdin","session_id":"sh-2-ab","stdin":"q\n"}"#,
+            "input to sh-2-ab",
+        ),
+        (
+            r#"{"action":"kill","session_id":"sh-2-ab"}"#,
+            "stopping sh-2-ab",
+        ),
+        (
+            r#"{"action":"start","command":"npm run dev"}"#,
+            "npm run dev",
+        ),
+    ];
+    for (args, expected) in cases {
+        assert_eq!(summarize_tool_args("run_shell", args), expected, "{args}");
+    }
 }
 
 #[test]
@@ -3403,4 +3599,119 @@ fn mode_usage_lists_only_modes_that_mode_accepts() {
             "/mode usage lists `{mode}`, but /mode rejects it"
         );
     }
+}
+
+// ── a turn that ends while a question is open ──
+
+fn ask_one_question(
+    app: &mut App,
+) -> tokio::sync::oneshot::Receiver<
+    std::collections::HashMap<String, cortex::tool_handlers::user_input::Answer>,
+> {
+    use cortex::tool_handlers::user_input::{Question, QuestionOption};
+    let (respond, rx) = tokio::sync::oneshot::channel();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::UserInputRequest {
+        questions: vec![Question {
+            id: "q1".into(),
+            header: "Pick".into(),
+            question: "Which one?".into(),
+            multi_select: false,
+            options: vec![
+                QuestionOption {
+                    label: "A".into(),
+                    description: "first".into(),
+                },
+                QuestionOption {
+                    label: "B".into(),
+                    description: "second".into(),
+                },
+            ],
+        }],
+        respond,
+    });
+    assert!(app.bottom_pane.is_active(), "question overlay opens");
+    rx
+}
+
+/// Once the turn has ended — by an error, a lost connection, or completing —
+/// nothing waits on the open question. The overlay must close, and its reply
+/// channel with it, so an answer is not typed into a turn that is gone.
+#[test]
+fn a_question_overlay_closes_when_its_turn_ends() {
+    let endings: [(&str, AgentEvent); 3] = [
+        (
+            "lost connection",
+            AgentEvent::Error(DAEMON_CONNECTION_LOST.into()),
+        ),
+        ("error", AgentEvent::Error("anthropic returned 500".into())),
+        ("complete", AgentEvent::TurnComplete),
+    ];
+    for (why, ending) in endings {
+        let mut app = make_app();
+        let mut rx = ask_one_question(&mut app);
+        app.process_agent_event(ending);
+        assert!(!app.bottom_pane.is_active(), "{why}");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "{why}: the reply channel closes unanswered"
+        );
+    }
+}
+
+/// The daemon going away is not the AI provider being unreachable; the
+/// message must say what happened and what to do, not send the user to
+/// check their network.
+#[test]
+fn a_lost_daemon_connection_is_not_reported_as_a_provider_failure() {
+    let mut app = make_app();
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::Error(DAEMON_CONNECTION_LOST.into()));
+    let shown = app
+        .cells
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            HistoryCell::System { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("an error cell");
+    assert_eq!(shown, DAEMON_CONNECTION_LOST);
+    assert!(matches!(app.state, AppState::Idle));
+}
+
+/// Raw mode delivers Ctrl+C as a key, so a modal prompt that ignores it
+/// leaves the user no way to say "stop". At the shell-approval prompt it
+/// denies the command and interrupts the turn; at the plan review and the
+/// uninstall confirmation it backs out like Esc.
+#[test]
+fn ctrl_c_backs_out_of_every_modal_prompt() {
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+    let mut app = make_app();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let token = CancellationToken::new();
+    app.cancel_token = Some(token.clone());
+    app.state = AppState::AwaitingApproval { respond: Some(tx) };
+    app.handle_key(ctrl_c).unwrap();
+    assert_eq!(rx.try_recv(), Ok(false), "the command is denied");
+    assert!(token.is_cancelled(), "the turn is interrupted");
+    assert!(matches!(app.state, AppState::Idle));
+
+    let mut app = make_app();
+    app.state = AppState::PlanReview;
+    app.handle_key(ctrl_c).unwrap();
+    assert!(matches!(app.state, AppState::Idle));
+
+    let mut app = make_app();
+    app.state = AppState::ConfirmingUninstall;
+    let action = app.handle_key(ctrl_c).unwrap();
+    assert!(
+        matches!(action, AppAction::Continue),
+        "nothing is uninstalled"
+    );
+    assert!(matches!(app.state, AppState::Idle));
 }

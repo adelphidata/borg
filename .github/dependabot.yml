@@ -10,6 +10,19 @@ updates:
         update-types:
           - minor
           - patch
+    # The terminal UI stack moves together. tui-textarea 0.7 (its latest
+    # release) needs ratatui 0.29, which holds crossterm at 0.28,
+    # throbber-widgets-tui at 0.9 and ansi-to-tui at 7. A bump of any one of
+    # them alone does not compile; lift these when tui-textarea moves.
+    ignore:
+      - dependency-name: ratatui
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: crossterm
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: throbber-widgets-tui
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: ansi-to-tui
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: "/"

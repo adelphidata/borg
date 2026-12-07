@@ -941,6 +941,23 @@ fn parse_ansi_line_strips_non_sgr_escapes() {
     assert!(joined.contains("hostile"));
 }
 
+/// Every rendered tool-output line goes through `parse_ansi_line`. A raw
+/// `\r` written to the terminal sends the cursor back over the gutter, so
+/// only the final frame of a progress redraw may reach the spans.
+#[test]
+fn parse_ansi_line_draws_only_the_last_progress_frame() {
+    let raw = "\x1b[32m 12%\x1b[0m\r\x1b[K\x1b[32m100%\x1b[0m done";
+    let line = parse_ansi_line(raw, theme::dim());
+    let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(joined, "100% done");
+    let green = line
+        .spans
+        .iter()
+        .find(|s| s.content.contains("100%"))
+        .expect("frame span");
+    assert_eq!(green.style.fg, Some(ratatui::style::Color::Green));
+}
+
 #[test]
 fn parse_ansi_line_no_escapes_uses_fallback() {
     let line = parse_ansi_line("plain output", theme::error_style());

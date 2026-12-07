@@ -213,11 +213,18 @@ fn best_color(r: u8, g: u8, b: u8) -> Option<Color> {
 }
 
 pub(super) fn supports_truecolor() -> bool {
-    if let Ok(ct) = std::env::var("COLORTERM") {
-        matches!(ct.as_str(), "truecolor" | "24bit")
-    } else {
-        false
-    }
+    truecolor_from_env(
+        std::env::var("COLORTERM").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    )
+}
+
+/// `COLORTERM` is the usual signal, but SSH does not forward it by default.
+/// `TERM` does travel, and Ghostty's own terminfo name always means 24-bit
+/// colour, so a Ghostty session over SSH keeps its tints instead of falling
+/// back to 16 colours.
+fn truecolor_from_env(colorterm: Option<&str>, term: Option<&str>) -> bool {
+    matches!(colorterm, Some("truecolor" | "24bit")) || term == Some("xterm-ghostty")
 }
 
 fn supports_256color() -> bool {
@@ -295,6 +302,27 @@ pub(super) fn user_message_bg() -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SSH forwards `TERM` but not `COLORTERM`; Ghostty must still be seen as
+    /// 24-bit, while an unknown terminal without `COLORTERM` must not be.
+    #[test]
+    fn truecolor_is_read_from_colorterm_or_a_ghostty_term() {
+        let cases = [
+            (Some("truecolor"), Some("xterm-256color"), true),
+            (Some("24bit"), None, true),
+            (None, Some("xterm-ghostty"), true),
+            (None, Some("xterm-256color"), false),
+            (None, Some("ghostty-ish"), false),
+            (None, None, false),
+        ];
+        for (colorterm, term, expected) in cases {
+            assert_eq!(
+                truecolor_from_env(colorterm, term),
+                expected,
+                "COLORTERM={colorterm:?} TERM={term:?}"
+            );
+        }
+    }
 
     #[test]
     fn parse_osc11_handles_all_digit_widths_and_both_terminators() {

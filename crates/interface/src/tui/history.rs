@@ -145,6 +145,10 @@ pub(super) fn sanitize_user_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// span and logs via `tracing::warn!` per the project error-handling
 /// invariant.
 fn parse_ansi_line(text: &str, fallback_style: Style) -> Line<'static> {
+    // Progress redraws (`\r`, erase-line) first: only the frame a terminal
+    // would show is drawn, and no raw `\r` reaches the screen.
+    let resolved = super::overwrite::resolve_overwrites(text);
+    let text = resolved.as_ref();
     match text.into_text() {
         Ok(parsed) => {
             // Callers split on `.lines()` so `\n` shouldn't reach us, but

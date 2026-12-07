@@ -20,6 +20,65 @@ use tonic::Streaming;
 
 use super::DaemonClient;
 
+/// What the user reads when the connection to `borgd` itself drops during a
+/// turn. Without it the raw transport error ("connection reset", "broken
+/// pipe") is classified as a provider network failure, which sends the user
+/// to check a network connection that is fine.
+pub const DAEMON_CONNECTION_LOST: &str =
+    "Lost connection to Borg's background service. Send your message again to retry.";
+
+/// Phrases tonic, hyper and h2 put in a status when the channel to `borgd`
+/// breaks (the socket is gone, refused, or reset mid-stream). An error Borg
+/// itself returns never carries them.
+const TRANSPORT_LOSS_PHRASES: &[&str] = &[
+    "transport error",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "error trying to connect",
+    "tcp connect error",
+    "error reading a body from connection",
+    "connection closed before message completed",
+    "stream closed because of a broken pipe",
+    "h2 protocol error",
+    "no such file or directory",
+];
+
+/// Is this status the channel to `borgd` breaking, rather than an error the
+/// daemon returned?
+pub fn is_daemon_transport_loss(status: &tonic::Status) -> bool {
+    use tonic::Code;
+    if !matches!(
+        status.code(),
+        Code::Unavailable | Code::Unknown | Code::Internal | Code::Cancelled
+    ) {
+        return false;
+    }
+    let message = status.message().to_ascii_lowercase();
+    TRANSPORT_LOSS_PHRASES.iter().any(|p| message.contains(p))
+}
+
+/// The text a turn shows for a stream error: [`DAEMON_CONNECTION_LOST`] when
+/// the channel broke, the daemon's own error otherwise.
+pub fn turn_stream_error_text(status: &tonic::Status) -> String {
+    if is_daemon_transport_loss(status) {
+        DAEMON_CONNECTION_LOST.to_string()
+    } else {
+        status.to_string()
+    }
+}
+
+/// [`turn_stream_error_text`] for an RPC error wrapped in `anyhow` context.
+pub fn rpc_error_text(error: &anyhow::Error) -> String {
+    match error
+        .chain()
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+    {
+        Some(status) if is_daemon_transport_loss(status) => DAEMON_CONNECTION_LOST.to_string(),
+        _ => format!("{error:#}"),
+    }
+}
+
 /// Spawn a translator task that drains `stream` (gRPC events for a single
 /// turn or long-lived subscription) and emits `CoreEvent`s on the returned
 /// receiver. Prompt responses are forwarded back to the daemon using a clone
@@ -38,7 +97,7 @@ pub fn spawn_event_adapter(
         loop {
             match stream.message().await {
                 Ok(Some(pb)) => {
-                    if let Some(core_evt) = convert_pb_event(pb, &client, &session_id) {
+                    if let Some(core_evt) = convert_pb_event(pb, &client, &session_id, &tx) {
                         if tx.send(core_evt).await.is_err() {
                             break;
                         }
@@ -46,7 +105,7 @@ pub fn spawn_event_adapter(
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = tx.send(CoreEvent::Error(e.to_string())).await;
+                    let _ = tx.send(CoreEvent::Error(turn_stream_error_text(&e))).await;
                     break;
                 }
             }
@@ -175,7 +234,7 @@ pub async fn forward_event_stream(
             }
             Ok(None) => break,
             Err(e) => {
-                let _ = tx.send(CoreEvent::Error(e.to_string())).await;
+                let _ = tx.send(CoreEvent::Error(turn_stream_error_text(&e))).await;
                 break;
             }
         }
@@ -191,7 +250,7 @@ async fn forward_one(
     session_id: &str,
     tx: &mpsc::Sender<CoreEvent>,
 ) -> bool {
-    if let Some(core_evt) = convert_pb_event(pb, client, session_id) {
+    if let Some(core_evt) = convert_pb_event(pb, client, session_id, tx) {
         if tx.send(core_evt).await.is_err() {
             return false;
         }
@@ -202,10 +261,14 @@ async fn forward_one(
 /// Translate one wire event. Returns `None` for events we don't know how to
 /// represent (forward-compat: a future proto variant is silently skipped
 /// rather than crashing the render loop).
+/// `tx` is the channel the converted events go to; a prompt reply that fails
+/// to reach the daemon is reported on it, so the user sees that their answer
+/// was lost.
 pub(crate) fn convert_pb_event(
     pb: PbEvent,
     client: &DaemonClient,
     session_id: &str,
+    tx: &mpsc::Sender<CoreEvent>,
 ) -> Option<CoreEvent> {
     let kind = pb.kind?;
     Some(match kind {
@@ -239,6 +302,7 @@ pub(crate) fn convert_pb_event(
                 session_id.to_string(),
                 s.prompt_id,
                 respond_rx,
+                tx.clone(),
             );
             CoreEvent::ShellConfirmation {
                 command: s.command,
@@ -286,6 +350,7 @@ pub(crate) fn convert_pb_event(
                 session_id.to_string(),
                 u.prompt_id,
                 respond_rx,
+                tx.clone(),
             );
             let questions: Vec<Question> = u
                 .questions
@@ -334,11 +399,42 @@ fn parse_plan_status(s: &str) -> PlanStepStatus {
     }
 }
 
+/// Tell the user an answer they gave never reached the daemon. The turn that
+/// asked is still waiting on it, so they must know to answer again.
+async fn report_lost_reply(notify: &mpsc::Sender<CoreEvent>, error: &anyhow::Error) {
+    let text = lost_reply_text(error);
+    if notify
+        .send(CoreEvent::SystemNotice {
+            category: "prompt".to_string(),
+            text,
+        })
+        .await
+        .is_err()
+    {
+        tracing::warn!("lost-reply notice had no listener: the view already closed");
+    }
+}
+
+fn lost_reply_text(error: &anyhow::Error) -> String {
+    match error
+        .chain()
+        .find_map(|e| e.downcast_ref::<tonic::Status>())
+    {
+        Some(status) if is_daemon_transport_loss(status) => {
+            "Your answer did not reach Borg: the connection to its background service was lost. \
+             Send your message again to retry."
+                .to_string()
+        }
+        _ => format!("Your answer did not reach Borg ({error:#}). Send it again as a message."),
+    }
+}
+
 fn spawn_shell_responder(
     mut client: DaemonClient,
     session_id: String,
     prompt_id: String,
     rx: oneshot::Receiver<bool>,
+    notify: mpsc::Sender<CoreEvent>,
 ) {
     tokio::spawn(async move {
         match rx.await {
@@ -354,6 +450,7 @@ fn spawn_shell_responder(
                         error = %e,
                         "shell-confirmation reply failed",
                     );
+                    report_lost_reply(&notify, &e).await;
                 }
             }
             Err(_) => {
@@ -375,6 +472,7 @@ fn spawn_input_responder(
     session_id: String,
     prompt_id: String,
     rx: oneshot::Receiver<HashMap<String, Answer>>,
+    notify: mpsc::Sender<CoreEvent>,
 ) {
     tokio::spawn(async move {
         match rx.await {
@@ -393,6 +491,7 @@ fn spawn_input_responder(
                         error = %e,
                         "user-input reply failed",
                     );
+                    report_lost_reply(&notify, &e).await;
                 }
             }
             Err(_) => {
@@ -529,5 +628,74 @@ mod tests {
             !proceed,
             "forward_one must return false once the receiver is dropped"
         );
+    }
+
+    /// Only a broken channel to `borgd` reads as "lost connection". An error
+    /// the daemon returned itself — even with an `Unavailable` code — keeps
+    /// its own text.
+    #[test]
+    fn transport_loss_is_told_apart_from_daemon_errors() {
+        use tonic::{Code, Status};
+        let cases = [
+            (Status::unavailable("transport error"), true),
+            (
+                Status::unknown("error reading a body from connection: Connection reset by peer"),
+                true,
+            ),
+            (
+                Status::internal("h2 protocol error: stream closed because of a broken pipe"),
+                true,
+            ),
+            (Status::unavailable("steer: no turn is running"), false),
+            (Status::new(Code::FailedPrecondition, "broken pipe"), false),
+            (Status::invalid_argument("message too long"), false),
+        ];
+        for (status, lost) in cases {
+            assert_eq!(is_daemon_transport_loss(&status), lost, "{status:?}");
+            let text = turn_stream_error_text(&status);
+            assert_eq!(text == DAEMON_CONNECTION_LOST, lost, "{status:?}");
+        }
+
+        // A Send that fails before the stream opens arrives wrapped in
+        // `anyhow` context; the status underneath still decides.
+        let wrapped = anyhow::Error::new(Status::unavailable("transport error"))
+            .context("Session.Send failed");
+        assert_eq!(rpc_error_text(&wrapped), DAEMON_CONNECTION_LOST);
+        let other =
+            anyhow::Error::new(Status::invalid_argument("too big")).context("Session.Send failed");
+        assert!(rpc_error_text(&other).contains("too big"));
+    }
+
+    /// The user answers a question, but the daemon is gone. The reply's
+    /// failure must reach the view, not only the log: the turn that asked is
+    /// still waiting on an answer that never arrived.
+    #[tokio::test]
+    async fn an_answer_that_never_reaches_the_daemon_is_reported() {
+        use protocols::session::UserInputRequest;
+
+        // Nothing listens on port 1, so the reply RPC fails to connect.
+        let client = dummy_client();
+        let (tx, mut rx) = mpsc::channel::<CoreEvent>(4);
+        let request = pb(PbKind::UserInputRequest(UserInputRequest {
+            prompt_id: "p-1".into(),
+            ..Default::default()
+        }));
+        let Some(CoreEvent::UserInputRequest { respond, .. }) =
+            convert_pb_event(request, &client, "sess-1", &tx)
+        else {
+            panic!("expected a user-input request");
+        };
+        respond
+            .send(HashMap::new())
+            .expect("responder is listening");
+
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("a notice within the timeout")
+            .expect("channel open");
+        let CoreEvent::SystemNotice { text, .. } = notice else {
+            panic!("expected a system notice");
+        };
+        assert!(text.starts_with("Your answer did not reach Borg"), "{text}");
     }
 }

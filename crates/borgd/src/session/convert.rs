@@ -35,6 +35,9 @@ pub const NOTICE_RECONNECTING: &str = "reconnecting";
 /// (429). Separate from [`NOTICE_RECONNECTING`] so a surface can word the wait
 /// as the provider being busy rather than unreachable.
 pub const NOTICE_RATE_LIMITED: &str = "rate-limited";
+/// `SystemNotice.category` for a provider that said it is overloaded or
+/// unavailable (5xx). Like [`NOTICE_RATE_LIMITED`], the next action is to wait.
+pub const NOTICE_OVERLOADED: &str = "overloaded";
 
 /// Translate one core event. Returns `None` when the event has no useful wire
 /// representation — currently only `LlmAttemptStarted`, which is an in-process
@@ -60,6 +63,10 @@ pub fn to_proto(event: CoreEvent, prompts: &Arc<PromptRegistry>) -> Option<pb::A
             ReconnectReason::RateLimited => pb::SystemNotice {
                 category: NOTICE_RATE_LIMITED.to_string(),
                 text: format!("Server is busy — rate limited. Retrying in {delay_secs}s."),
+            },
+            ReconnectReason::Overloaded => pb::SystemNotice {
+                category: NOTICE_OVERLOADED.to_string(),
+                text: format!("Server is busy — overloaded. Retrying in {delay_secs}s."),
             },
         }),
         CoreEvent::TextDelta(text) => Kind::TextDelta(pb::TextDelta { text }),
@@ -316,6 +323,14 @@ mod tests {
             busy.text
         );
         assert!(!busy.text.contains("network"), "{}", busy.text);
+        let overloaded = notice_for(ReconnectReason::Overloaded);
+        assert_eq!(overloaded.category, NOTICE_OVERLOADED);
+        assert!(
+            overloaded.text.contains("busy") && overloaded.text.contains("20s"),
+            "{}",
+            overloaded.text
+        );
+        assert!(!overloaded.text.contains("network"), "{}", overloaded.text);
         let lost = notice_for(ReconnectReason::ConnectionLost);
         assert_eq!(lost.category, NOTICE_RECONNECTING);
         assert!(

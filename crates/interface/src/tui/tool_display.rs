@@ -15,16 +15,79 @@ pub enum ExploreEntry {
 /// Semantic display category for a tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolDisplayCategory {
-    Explored { entries: Vec<ExploreEntry> },
-    Ran { command: String },
-    Edited { files: Vec<String>, count: usize },
-    WroteMemory { target: String },
-    ReadMemory { target: String },
-    SearchedMemory { query: String },
-    Browsed { action: String, url: Option<String> },
-    Tasks { action: String },
-    Listed { what: String },
-    Generic { name: String, preview: String },
+    Explored {
+        entries: Vec<ExploreEntry>,
+    },
+    Ran {
+        command: String,
+    },
+    /// A step on a persistent `run_shell` session (`action` = start, poll,
+    /// write_stdin or kill). `target` is the command for `start` and the
+    /// session id otherwise; `input` is the text sent by `write_stdin`.
+    ShellSession {
+        action: ShellAction,
+        target: String,
+        input: Option<String>,
+    },
+    Edited {
+        files: Vec<String>,
+        count: usize,
+    },
+    WroteMemory {
+        target: String,
+    },
+    ReadMemory {
+        target: String,
+    },
+    SearchedMemory {
+        query: String,
+    },
+    Browsed {
+        action: String,
+        url: Option<String>,
+    },
+    Tasks {
+        action: String,
+    },
+    Listed {
+        what: String,
+    },
+    Generic {
+        name: String,
+        preview: String,
+    },
+}
+
+/// What a `run_shell` call with an `action` does to a persistent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellAction {
+    Start,
+    Poll,
+    WriteStdin,
+    Kill,
+}
+
+impl ShellAction {
+    fn parse(action: &str) -> Option<Self> {
+        match action {
+            "start" => Some(Self::Start),
+            "poll" => Some(Self::Poll),
+            "write_stdin" => Some(Self::WriteStdin),
+            "kill" => Some(Self::Kill),
+            _ => None,
+        }
+    }
+
+    /// Verb shown before the target: the command for `start`, the session
+    /// id for the others.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Start => "Started",
+            Self::Poll => "Checked shell",
+            Self::WriteStdin => "Sent input to shell",
+            Self::Kill => "Stopped shell",
+        }
+    }
 }
 
 /// Extract the last path component (basename) from a file path.
@@ -129,7 +192,19 @@ pub fn classify_tool(name: &str, args_json: &str) -> ToolDisplayCategory {
         }
         "run_shell" => {
             let command = args["command"].as_str().unwrap_or("?").to_string();
-            ToolDisplayCategory::Ran { command }
+            match args["action"].as_str().and_then(ShellAction::parse) {
+                Some(ShellAction::Start) => ToolDisplayCategory::ShellSession {
+                    action: ShellAction::Start,
+                    target: command,
+                    input: None,
+                },
+                Some(action) => ToolDisplayCategory::ShellSession {
+                    action,
+                    target: args["session_id"].as_str().unwrap_or("?").to_string(),
+                    input: args["stdin"].as_str().map(ToString::to_string),
+                },
+                None => ToolDisplayCategory::Ran { command },
+            }
         }
         "apply_patch" | "apply_skill_patch" | "create_channel" => {
             let patch = args["patch"].as_str().unwrap_or("");
@@ -189,6 +264,18 @@ pub fn tool_header_spans(cat: &ToolDisplayCategory) -> Vec<Span<'static>> {
             vec![
                 Span::styled("Ran", bold),
                 Span::styled(format!(" `{cmd_display}`"), code),
+            ]
+        }
+        ToolDisplayCategory::ShellSession { action, target, .. } => {
+            let target = truncate(target, 60);
+            let target = if *action == ShellAction::Start {
+                format!(" `{target}`")
+            } else {
+                format!(" {target}")
+            };
+            vec![
+                Span::styled(action.verb(), bold),
+                Span::styled(target, code),
             ]
         }
         ToolDisplayCategory::Edited { .. } => {
@@ -305,6 +392,22 @@ pub fn tool_detail_line(cat: &ToolDisplayCategory) -> Option<Vec<Span<'static>>>
                 Span::styled(cmd, dim),
             ])
         }
+        ToolDisplayCategory::ShellSession {
+            action: ShellAction::Start,
+            target,
+            ..
+        } => Some(vec![
+            Span::styled("$ ", theme::shell_prompt_style()),
+            Span::styled(truncate(target, 120), dim),
+        ]),
+        // What was typed into the session, escaped so a trailing newline
+        // reads as `\n` instead of breaking the line.
+        ToolDisplayCategory::ShellSession {
+            input: Some(input), ..
+        } => Some(vec![Span::styled(
+            truncate(&input.escape_debug().to_string(), 120),
+            dim,
+        )]),
         // Listed and most others don't have a detail line from ToolStart
         _ => None,
     }
@@ -317,6 +420,13 @@ pub fn tool_result_label(cat: &ToolDisplayCategory) -> String {
         ToolDisplayCategory::Ran { command } => {
             let cmd = truncate(command, 40);
             format!("Ran `{cmd}`")
+        }
+        ToolDisplayCategory::ShellSession { action, target, .. } => {
+            let target = truncate(target, 40);
+            match action {
+                ShellAction::Start => format!("Started `{target}`"),
+                _ => format!("{} {target}", action.verb()),
+            }
         }
         ToolDisplayCategory::Edited { .. } => "Edited".to_string(),
         ToolDisplayCategory::WroteMemory { target } => format!("Wrote {target}"),
@@ -683,6 +793,60 @@ mod tests {
         ];
         for (cat, expected) in &cases {
             assert_eq!(tool_result_label(cat), *expected, "category: {cat:?}");
+        }
+    }
+
+    /// A session step on `run_shell` carries no `command` (poll, write_stdin,
+    /// kill) or carries one that starts a session; each must say what it did
+    /// to which session rather than echo a missing command as `?`.
+    #[test]
+    fn run_shell_session_actions_name_the_step_and_its_target() {
+        // (args, header, detail line, result label)
+        let cases: &[(&str, &str, Option<&str>, &str)] = &[
+            (
+                r#"{"action":"start","command":"python3 -i"}"#,
+                "Started `python3 -i`",
+                Some("$ python3 -i"),
+                "Started `python3 -i`",
+            ),
+            (
+                r#"{"action":"poll","session_id":"sh-1-00ab"}"#,
+                "Checked shell sh-1-00ab",
+                None,
+                "Checked shell sh-1-00ab",
+            ),
+            (
+                r#"{"action":"write_stdin","session_id":"sh-1-00ab","stdin":"print(1)\n"}"#,
+                "Sent input to shell sh-1-00ab",
+                Some("print(1)\\n"),
+                "Sent input to shell sh-1-00ab",
+            ),
+            (
+                r#"{"action":"kill","session_id":"sh-1-00ab"}"#,
+                "Stopped shell sh-1-00ab",
+                None,
+                "Stopped shell sh-1-00ab",
+            ),
+            // `run` (and no action at all) stays the one-shot form.
+            (
+                r#"{"action":"run","command":"ls"}"#,
+                "Ran `ls`",
+                Some("$ ls"),
+                "Ran `ls`",
+            ),
+        ];
+        let join = |spans: Vec<Span<'static>>| -> String {
+            spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        for (args, header, detail, label) in cases {
+            let cat = classify_tool("run_shell", args);
+            assert_eq!(join(tool_header_spans(&cat)), *header, "args={args}");
+            assert_eq!(
+                tool_detail_line(&cat).map(join).as_deref(),
+                *detail,
+                "args={args}"
+            );
+            assert_eq!(tool_result_label(&cat), *label, "args={args}");
         }
     }
 

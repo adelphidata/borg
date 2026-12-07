@@ -296,14 +296,11 @@ fn resolve_local_link(dest: &str) -> Option<String> {
     if raw.starts_with("mailto:") || raw.starts_with("tel:") {
         return None;
     }
-    // Split off optional `#Lnnn` line anchor. A bare fragment (`#install`)
-    // means an in-document anchor reference, not a file link — skip.
+    // Split off an optional line anchor (`#L12`, `#L2-L4`, `#L4C2`). A bare
+    // fragment (`#install`) means an in-document anchor reference, not a
+    // file link — skip.
     let (path_part, anchor) = if let Some((p, rest)) = raw.rsplit_once('#') {
-        let n = rest.strip_prefix('L')?;
-        if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        (p, Some(format!(":L{n}")))
+        (p, Some(format!(":{}", line_anchor(rest)?)))
     } else {
         (raw, None)
     };
@@ -333,6 +330,34 @@ fn resolve_local_link(dest: &str) -> Option<String> {
         return None;
     }
     Some(format!("{resolved}{}", anchor.unwrap_or_default()))
+}
+
+/// Normalize a line anchor — `L<n>[C<n>]`, optionally followed by
+/// `-[L]<n>[C<n>]` for a range — to `L2-L4` / `L4C2` form. `None` for any
+/// other fragment.
+fn line_anchor(fragment: &str) -> Option<String> {
+    fn position(s: &str) -> Option<String> {
+        let (line, column) = match s.split_once('C') {
+            Some((line, column)) => (line, Some(column)),
+            None => (s, None),
+        };
+        let digits = |d: &str| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit());
+        if !digits(line) || !column.is_none_or(digits) {
+            return None;
+        }
+        Some(match column {
+            Some(column) => format!("L{line}C{column}"),
+            None => format!("L{line}"),
+        })
+    }
+    let rest = fragment.strip_prefix('L')?;
+    match rest.split_once('-') {
+        Some((start, end)) => {
+            let end = end.strip_prefix('L').unwrap_or(end);
+            Some(format!("{}-{}", position(start)?, position(end)?))
+        }
+        None => position(rest),
+    }
 }
 
 /// Start a line inside a list item under the item's text column.
@@ -634,5 +659,27 @@ mod tests {
 
         let texts = text_of(&render_markdown("[docs/guide.md](docs/guide.md#L12)", 80));
         assert_eq!(texts, vec!["docs/guide.md (docs/guide.md:L12)"]);
+    }
+
+    /// Spec: ranges and columns in a line anchor keep the destination; a
+    /// fragment that is not a line anchor still means "not a file link".
+    #[test]
+    fn a_file_link_shows_line_ranges_and_columns() {
+        let cases = [
+            ("[Map](guide.md#L2-L4)", "Map (guide.md:L2-L4)"),
+            ("[Map](guide.md#L2-4)", "Map (guide.md:L2-L4)"),
+            ("[Map](guide.md#L4C2)", "Map (guide.md:L4C2)"),
+            ("[Map](guide.md#L4C2-L6C10)", "Map (guide.md:L4C2-L6C10)"),
+            ("[Map](guide.md#install)", "Map"),
+            ("[Map](guide.md#L2-)", "Map"),
+            ("[Map](guide.md#L4C)", "Map"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                text_of(&render_markdown(input, 80)),
+                vec![expected],
+                "{input}"
+            );
+        }
     }
 }

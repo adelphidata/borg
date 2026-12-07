@@ -28,6 +28,33 @@ use super::tool_validation::{
 };
 use super::{Agent, AgentEvent};
 
+/// The `apply_patch` arguments a `run_shell` call stands for, when that call
+/// is only a patch wrapped in a shell heredoc (`apply_patch <<'EOF' … EOF`,
+/// optionally behind `bash -lc`).
+///
+/// The loop swaps such a call for the `apply_patch` call before any hook or
+/// gate sees it, so `PreToolUse`/`PostToolUse` hooks matching `apply_patch`,
+/// plan mode, the loop guard and the rate limiter all judge the edit for what
+/// it is. The call's `workdir` rides along so the patch lands where the shell
+/// command would have run it.
+fn shell_wrapped_patch_args(name: &str, args: &str) -> Option<String> {
+    if name != crate::tool::names::RUN_SHELL {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(args).ok()?;
+    match value.get("action").and_then(serde_json::Value::as_str) {
+        None | Some("run") => {}
+        Some(_) => return None,
+    }
+    let command = value.get("command")?.as_str()?;
+    let patch = coding::maybe_extract_apply_patch_from_shell(command)?;
+    let mut patch_args = serde_json::json!({ "patch": patch });
+    if let Some(dir) = value.get("workdir").and_then(serde_json::Value::as_str) {
+        patch_args["workdir"] = serde_json::json!(dir);
+    }
+    Some(patch_args.to_string())
+}
+
 const GOALS_DISABLED_ERROR: &str = r#"{"error":"goals are disabled"}"#;
 const MEETINGS_DISABLED_ERROR: &str =
     r#"{"error":"meetings are off; the user can turn them on in Settings → Meetings"}"#;
@@ -290,10 +317,21 @@ impl Agent {
                 continue;
             }
 
+            // A patch wrapped in a shell heredoc runs as the `apply_patch` call
+            // it is, from here on (hooks, gates, dispatch, result). Only when
+            // the session may use `apply_patch`; otherwise the shell handler
+            // still applies it in the session's folder.
+            let rerouted = shell_wrapped_patch_args(name, args)
+                .filter(|_| self.tool_available_in_session(crate::tool::names::APPLY_PATCH));
+            let (name, args): (&str, &str) = match &rerouted {
+                Some(patch_args) => (crate::tool::names::APPLY_PATCH, patch_args.as_str()),
+                None => (name.as_str(), args),
+            };
+
             let hook_ctx = self.hook_ctx(
                 HookPoint::BeforeToolCall,
                 HookData::ToolCall {
-                    name: name.clone(),
+                    name: name.to_string(),
                     args: args.to_string(),
                 },
             );
@@ -394,7 +432,7 @@ impl Agent {
             let _ = event_tx
                 .send(AgentEvent::ToolExecuting {
                     tool_call_id: tool_call.id.clone(),
-                    name: name.clone(),
+                    name: name.to_string(),
                     args: args.to_string(),
                 })
                 .await;
@@ -512,7 +550,7 @@ impl Agent {
                 continue;
             }
 
-            let name = tool_call.function.name.clone();
+            let mut name = tool_call.function.name.clone();
             let mut args = tool_call.function.arguments.clone();
 
             // Same session-availability gate as the sequential path, so a
@@ -523,6 +561,14 @@ impl Agent {
                     reason: crate::tool::policy::unavailable_tool_message(&name),
                 });
                 continue;
+            }
+
+            // Same shell-wrapped-patch swap as the sequential path.
+            if let Some(patch_args) = shell_wrapped_patch_args(&name, &args)
+                .filter(|_| self.tool_available_in_session(crate::tool::names::APPLY_PATCH))
+            {
+                name = crate::tool::names::APPLY_PATCH.to_string();
+                args = patch_args;
             }
 
             let hook_ctx = self.hook_ctx(
@@ -937,6 +983,9 @@ impl Agent {
                 &self.execution_context,
             ),
             crate::tool::Tool::RunShell(args) => {
+                // `run_shell` is exempt from the builtin deadline, so the
+                // turn's cancel is the only thing that can end a long command
+                // early: it stops the command instead of waiting it out.
                 crate::tool::run_shell::handle(
                     args,
                     &self.config,
@@ -945,6 +994,7 @@ impl Agent {
                     tool_call_id,
                     Some(&self.skill_env_allowlist),
                     &self.execution_context,
+                    cancel,
                 )
                 .await
             }
@@ -1751,6 +1801,187 @@ mod session_availability_tests {
             );
             assert!(executing, "parallel={parallel}: dispatch must be announced");
         }
+    }
+}
+
+#[cfg(test)]
+mod shell_wrapped_patch_tests {
+    //! A patch the model wraps in a shell heredoc must behave as the
+    //! `apply_patch` call it is: it lands in the session's folder (not the
+    //! daemon's), honours `workdir`, and hooks see `apply_patch`.
+
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use super::super::tests::minimal_test_agent;
+    use super::*;
+    use crate::hooks::{Hook, HookContext};
+
+    struct SeenNames(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl Hook for SeenNames {
+        fn name(&self) -> &str {
+            "seen-names"
+        }
+        fn points(&self) -> &[HookPoint] {
+            &[HookPoint::BeforeToolCall]
+        }
+        async fn execute(&self, ctx: &HookContext) -> HookAction {
+            if let HookData::ToolCall { name, .. } = &ctx.data {
+                self.0.lock().unwrap().push(name.clone());
+            }
+            HookAction::Continue
+        }
+    }
+
+    fn heredoc_call(file: &str, workdir: Option<&str>) -> ToolCall {
+        let command = format!(
+            "bash -lc \"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {file}\n+landed\n*** End Patch\nEOF\""
+        );
+        let mut args = serde_json::json!({ "command": command });
+        if let Some(dir) = workdir {
+            args["workdir"] = serde_json::json!(dir);
+        }
+        ToolCall {
+            id: "p1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: crate::tool::names::RUN_SHELL.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    async fn run_in(folder: &std::path::Path, call: ToolCall, parallel: bool) -> Vec<String> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = minimal_test_agent(Config::default());
+        agent.set_execution_context(
+            crate::execution_context::ExecutionContext::unrestricted_in(folder).unwrap(),
+        );
+        agent
+            .hook_registry_mut()
+            .register(Box::new(SeenNames(Arc::clone(&seen))));
+        let (tx, _rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        if parallel {
+            agent
+                .run_tool_group_parallel(&[&call], 4, &tx, &cancel)
+                .await;
+        } else {
+            agent.run_tool_calls(&[&call], &tx, &cancel).await;
+        }
+        let names = seen.lock().unwrap().clone();
+        names
+    }
+
+    #[tokio::test]
+    async fn the_patch_lands_in_the_session_folder_and_hooks_see_apply_patch() {
+        for parallel in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let file = format!("wrapped-patch-{}.txt", uuid::Uuid::new_v4());
+            let names = run_in(folder.path(), heredoc_call(&file, None), parallel).await;
+
+            assert_eq!(
+                std::fs::read_to_string(folder.path().join(&file)).unwrap(),
+                "landed",
+                "parallel={parallel}"
+            );
+            assert!(
+                !std::path::Path::new(&file).exists(),
+                "parallel={parallel}: the patch must not land in the daemon's own folder"
+            );
+            assert_eq!(names, vec![crate::tool::names::APPLY_PATCH.to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_patch_honours_the_shell_calls_workdir() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("sub")).unwrap();
+        let names = run_in(
+            folder.path(),
+            heredoc_call("in-sub.txt", Some("sub")),
+            false,
+        )
+        .await;
+
+        assert!(folder.path().join("sub/in-sub.txt").is_file());
+        assert!(!folder.path().join("in-sub.txt").exists());
+        assert_eq!(names, vec![crate::tool::names::APPLY_PATCH.to_string()]);
+    }
+
+    #[test]
+    fn only_a_plain_run_of_a_patch_heredoc_is_rerouted() {
+        let patch = "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF";
+        let run_shell = crate::tool::names::RUN_SHELL;
+        let reroute =
+            |args: serde_json::Value| shell_wrapped_patch_args(run_shell, &args.to_string());
+
+        assert!(reroute(serde_json::json!({"command": patch})).is_some());
+        assert!(reroute(serde_json::json!({"command": patch, "action": "run"})).is_some());
+        assert!(reroute(serde_json::json!({"command": patch, "action": "start"})).is_none());
+        assert!(reroute(serde_json::json!({"command": "ls"})).is_none());
+        assert!(shell_wrapped_patch_args(
+            crate::tool::names::READ_FILE,
+            &serde_json::json!({"command": patch}).to_string()
+        )
+        .is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_shell_cancel_tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::tests::minimal_test_agent;
+    use super::*;
+    use crate::types::Role;
+
+    /// `run_shell` has no builtin deadline, so the turn's stop must reach
+    /// the running command rather than wait out its `timeout_ms`.
+    #[tokio::test]
+    async fn stopping_the_turn_stops_a_running_shell_command() {
+        let mut agent = minimal_test_agent(Config::default());
+        let call = ToolCall {
+            id: "sh1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: crate::tool::names::RUN_SHELL.to_string(),
+                arguments: serde_json::json!({"command": "sleep 30"}).to_string(),
+            },
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, AgentEvent::ToolExecuting { .. }) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    trigger.cancel();
+                }
+            }
+        });
+
+        let started = Instant::now();
+        agent.run_tool_calls(&[&call], &tx, &cancel).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the stop waited for the command"
+        );
+        let result = agent
+            .history
+            .iter()
+            .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("sh1"))
+            .and_then(|m| m.text_content())
+            .expect("a tool result for the stopped call")
+            .to_string();
+        assert!(
+            result.contains(crate::constants::TOOL_CANCELLED_BY_USER),
+            "{result}"
+        );
     }
 }
 

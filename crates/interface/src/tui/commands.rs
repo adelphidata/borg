@@ -199,7 +199,9 @@ impl App<'_> {
                 );
                 return Some(Ok(AppAction::Continue));
             }
-            self.switch_conversation();
+            // The view is cleared only once the load succeeds: a typo or an
+            // ambiguous id leaves the daemon on the current session, and the
+            // view must stay on it too.
             return Some(Ok(AppAction::LoadSession { id: id.to_string() }));
         }
 

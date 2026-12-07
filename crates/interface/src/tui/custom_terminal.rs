@@ -172,12 +172,14 @@ where
     B: Backend,
     B: Write,
 {
-    #[allow(clippy::print_stderr)]
     fn drop(&mut self) {
-        // Attempt to restore the cursor state
+        // Attempt to restore the cursor state. A failure here usually means
+        // the terminal is gone, and stderr with it: `eprintln!` would panic
+        // on the closed stream, and a panic inside a drop during unwinding
+        // aborts the process. The log file is still there.
         if self.hidden_cursor {
             if let Err(err) = self.show_cursor() {
-                eprintln!("Failed to show the cursor: {err}");
+                tracing::warn!(error = %err, "failed to show the cursor on exit");
             }
         }
     }
