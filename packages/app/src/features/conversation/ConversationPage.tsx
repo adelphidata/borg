@@ -173,7 +173,9 @@ export function ConversationPage() {
   const showEarlierRef = useRef(showEarlier);
   showEarlierRef.current = showEarlier;
   const hasHidden = cutIndex > 0;
-  useEffect(() => {
+  // Before paint, so the listeners are there as soon as the button is: a wheel
+  // turned in between would be lost, and at the very top nothing follows it.
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !hasHidden) return;
     let previousTop = el.scrollTop;
