@@ -1352,6 +1352,38 @@ mod tests {
         assert_eq!(refused, None);
     }
 
+    /// An edit that keeps the file's size and lands in the same second as the
+    /// checkpoint leaves nothing but the content to tell it by. Looking a
+    /// second later must still find it.
+    #[tokio::test]
+    async fn an_edit_in_the_second_of_the_checkpoint_is_found_later() {
+        async fn next_second() {
+            let into = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos();
+            tokio::time::sleep(Duration::from_nanos(1_010_000_000 - u64::from(into))).await;
+        }
+        let fx = Fixture::new();
+        // Sets the store up, so the steps below fit in one second.
+        fx.write("a.txt", "0\n");
+        fx.take().await;
+
+        next_second().await;
+        fx.write("a.txt", "1\n");
+        let checkpoint = fx.take().await;
+        fx.write("a.txt", "2\n");
+        next_second().await;
+
+        let differing = fx
+            .store
+            .compare_with_now(&fx.ws, &[&checkpoint.commit_id])
+            .await
+            .expect("compare")
+            .expect("a project");
+        assert_eq!(differing, [Some(1)]);
+    }
+
     /// A directory the store will not snapshot is refused before anything
     /// is compared or written.
     #[tokio::test]

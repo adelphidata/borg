@@ -407,7 +407,18 @@ impl CheckpointStore {
         let scratch = tempfile::tempdir().context("create a scratch index directory")?;
         let index = scratch.path().join("index");
         match std::fs::copy(&ws.index, &index) {
-            Ok(_) => {}
+            // git rehashes a file whose timestamp is not older than the
+            // index's, as an edit could hide in the same second. A copy
+            // dated now would turn that check off and miss such an edit.
+            Ok(_) => std::fs::metadata(&ws.index)
+                .and_then(|meta| meta.modified())
+                .and_then(|staged_at| {
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&index)?
+                        .set_modified(staged_at)
+                })
+                .with_context(|| format!("date the copy of {}", ws.index.display()))?,
             // No snapshot yet: git starts from an empty index.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("copy {}", ws.index.display())),
