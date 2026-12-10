@@ -272,7 +272,7 @@ pub fn classify_offline(url: &str, cfg: &UrlPolicyConfig) -> ClassifyOutcome {
 /// `Ipv4Addr::is_private` is *not* sufficient — it omits the CGNAT range
 /// (`100.64.0.0/10`) which Tailscale and carrier-grade NAT use heavily.
 ///
-/// IPv6 addresses that encode a v4 equivalent (mapped, compat, 6to4) are
+/// IPv6 addresses that encode a v4 equivalent (mapped, compat, 6to4, NAT64) are
 /// unwrapped and re-checked as v4. Otherwise the bypass `::ffff:10.0.0.1`
 /// would slip past the v6-only check below.
 pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
@@ -291,6 +291,7 @@ pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 // link-local (fe80::/10)
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || ssrf::is_local_nat64(v6)
             {
                 return true;
             }
@@ -300,6 +301,16 @@ pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
             false
         }
     }
+}
+
+/// Whether `ip` certainly stays on the local network, for gates that *permit*
+/// something on that ground (air-gap mode, plain http with a credential).
+///
+/// [`is_private_class`] exists to refuse, so it counts a doubtful address as
+/// private. A local-use NAT64 address is one: its gateway can forward it to a
+/// public v4 host.
+pub(crate) fn is_provably_private(ip: &IpAddr) -> bool {
+    is_private_class(ip) && !matches!(ip, IpAddr::V6(v6) if ssrf::is_local_nat64(v6))
 }
 
 fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {

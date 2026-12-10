@@ -1,9 +1,10 @@
 //! When a steer can still reach the turn it was typed into.
 //!
-//! A steer sits in the agent's `steer_rx` until a tool boundary or the
-//! end-of-turn check drains it. Once that last check has run, nothing reads
-//! the channel until some later turn, so a steer queued then was stranded: the
-//! RPC said OK, the text left the composer, and the agent never saw it.
+//! A steer sits in the agent's `steer_rx` until the next request, a tool
+//! boundary or the end-of-turn check drains it. Once that last check has run,
+//! nothing reads the channel until some later turn, so a steer queued then was
+//! stranded: the RPC said OK, the text left the composer, and the agent never
+//! saw it.
 //!
 //! The gate makes "is anything waiting?" and "stop taking steers" one step.
 //! A sender takes the lock to queue, and the agent takes it to close only

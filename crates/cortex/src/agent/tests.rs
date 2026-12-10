@@ -790,7 +790,7 @@ async fn a_finished_background_sub_agent_reaches_the_model() {
         "the report must sit inside an untrusted block"
     );
     assert_eq!(
-        agent.latest_user_message_text(),
+        agent.current_request_text(),
         "audit the deps",
         "the notice must not stand in for what the user asked"
     );
@@ -2316,6 +2316,248 @@ async fn a_finished_turn_keeps_its_queued_steer_and_refuses_later_ones() {
     );
 }
 
+/// What a turn did whose opening compaction was still running when the user
+/// sent a steer.
+struct SteeredTurn {
+    /// The first request after the compaction, if the turn got that far.
+    request: Option<String>,
+    events: Vec<AgentEvent>,
+    /// What the hooks were told started the turn.
+    hook_saw: Vec<String>,
+}
+
+/// `follow_up` is a second steer, sent as soon as the first one is taken. With
+/// `stop`, the user also stops the turn right after the first one.
+async fn steer_during_compaction(
+    max_history_tokens: usize,
+    steer: &str,
+    follow_up: Option<&str>,
+    stop: bool,
+) -> SteeredTurn {
+    /// A reply that queues a steer at the moment it goes out.
+    struct Reply {
+        body: String,
+        steer: Option<(tokio::sync::mpsc::UnboundedSender<String>, String)>,
+        stop: Option<CancellationToken>,
+    }
+    impl AsRef<str> for Reply {
+        fn as_ref(&self) -> &str {
+            if let Some((tx, text)) = &self.steer {
+                // A refused send fails the assertion on the next request.
+                let _ = tx.send(text.clone());
+            }
+            if let Some(turn) = &self.stop {
+                turn.cancel();
+            }
+            &self.body
+        }
+    }
+
+    struct Recorder(Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl crate::hooks::Hook for Recorder {
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn points(&self) -> &[HookPoint] {
+            &[HookPoint::BeforeAgentStart]
+        }
+        async fn execute(&self, ctx: &crate::hooks::HookContext) -> crate::hooks::HookAction {
+            if let HookData::AgentStart { user_message } = &ctx.data {
+                self.0.lock().expect("recorder").push(user_message.clone());
+            }
+            crate::hooks::HookAction::Continue
+        }
+    }
+
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reply = |text: &str| crate::llm::test_server::reply_with_usage(text, "stop");
+    let cancel = CancellationToken::new();
+    let mut replies = vec![Reply {
+        body: reply("The user asked for a dependency audit."),
+        steer: Some((steer_tx.clone(), steer.to_string())),
+        stop: stop.then(|| cancel.clone()),
+    }];
+    replies.extend((0..15).map(|_| Reply {
+        body: reply("The audit is done."),
+        steer: None,
+        stop: None,
+    }));
+    let (url, requests) = crate::llm::test_server::serve_sse(replies);
+
+    let mut config = Config::default();
+    config.llm.provider = Some("custom".to_string());
+    config.llm.model = "test-model".to_string();
+    config.llm.base_url = Some(url);
+    config.llm.max_retries = 0;
+    config.conversation.max_history_tokens = max_history_tokens;
+    config.memory.flush_before_compaction = false;
+    let mut agent = minimal_test_agent(config);
+    *agent.db.lock().await = Some(crate::db::Database::test_db().await);
+    agent.set_steer_channel(steer_rx);
+    let hook_saw = Arc::new(std::sync::Mutex::new(Vec::new()));
+    agent
+        .hook_registry
+        .register(Box::new(Recorder(hook_saw.clone())));
+    fill_history(&mut agent);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let mut follow_up = follow_up.map(str::to_string);
+    let events = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if matches!(event, AgentEvent::SteerReceived { .. }) {
+                if let Some(text) = follow_up.take() {
+                    steer_tx.send(text).expect("the turn takes steers");
+                }
+            }
+            seen.push(event);
+        }
+        seen
+    });
+    agent
+        .send_message_with_cancel("Finish the audit", tx, cancel)
+        .await
+        .expect("the turn completes");
+    let events = events.await.expect("drain events");
+
+    let seen = requests.lock().expect("requests");
+    let is_summary = |r: &&String| r.contains("You are a conversation summarizer");
+    assert!(
+        seen.first().is_some_and(|r| is_summary(&r)),
+        "the turn must start with a compaction"
+    );
+    let request = seen.iter().find(|r| !is_summary(r)).cloned();
+    let hook_saw = hook_saw.lock().expect("recorder").clone();
+    SteeredTurn {
+        request,
+        events,
+        hook_saw,
+    }
+}
+
+/// Spec: a message the user sends while the history is being compacted is in
+/// the first request after the compaction. It used to wait for the next tool
+/// call, so the model first answered without it. The turn is still the one the
+/// user's own prompt started, and the hooks are told so.
+#[tokio::test]
+async fn a_steer_sent_during_compaction_is_in_the_next_request() {
+    let turn = steer_during_compaction(400, "skip the vendored crates", None, false).await;
+    let request = turn.request.expect("the turn's own request");
+    assert!(
+        request.contains("skip the vendored crates"),
+        "the request after the compaction must carry the steer"
+    );
+    assert_eq!(turn.hook_saw, ["Finish the audit"]);
+}
+
+/// Spec: a steer that takes the compacted history over the budget again is
+/// compacted for before the request, not sent on to overflow the provider. A
+/// steer sent during that second compaction is in the request too, and so is
+/// the prompt, word for word: the model has not read it yet.
+#[tokio::test]
+async fn a_large_steer_sent_during_compaction_is_made_room_for() {
+    // Over the budget by itself, so the pass has no room to keep the prompt.
+    let large = "skip this crate too ".repeat(800);
+    let turn = steer_during_compaction(2000, &large, Some("only list the files"), false).await;
+    let steered = turn
+        .events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::SteerReceived { .. }))
+        .expect("the steer is taken");
+    let compacted = |events: &[AgentEvent]| {
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::HistoryCompacted { .. }))
+    };
+    assert!(compacted(&turn.events[..steered]), "the opening compaction");
+    assert!(
+        compacted(&turn.events[steered..]),
+        "the steer must be followed by a second compaction"
+    );
+    let request = turn.request.expect("the turn's own request");
+    assert!(request.contains("only list the files"));
+    assert!(request.contains("Finish the audit"));
+}
+
+/// Spec: once the user stops the turn, no further compaction is paid for. The
+/// steer they sent before is still kept.
+#[tokio::test]
+async fn a_stop_during_compaction_starts_no_second_one() {
+    let turn = steer_during_compaction(2000, &"skip this crate too ".repeat(300), None, true).await;
+    let count = |is: fn(&AgentEvent) -> bool| turn.events.iter().filter(|e| is(e)).count();
+    assert_eq!(
+        count(|e| matches!(e, AgentEvent::HistoryCompacted { .. })),
+        1
+    );
+    assert_eq!(count(|e| matches!(e, AgentEvent::SteerReceived { .. })), 1);
+}
+
+/// A steer can land before the reply that is then cut short. The resumed turn
+/// is still the one the prompt started, not the steer.
+#[tokio::test]
+async fn a_resumed_turn_keeps_its_opening_prompt() {
+    let mut agent = minimal_test_agent(Config::default());
+    let prompt = Message::user("take a screenshot of the page");
+    agent.turn_opening = Some(prompt.clone());
+    agent.history = vec![
+        prompt,
+        Message::user("be quick"),
+        Message::assistant("Opening\n\n[response interrupted]"),
+    ];
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    agent
+        .resume_interrupted_turn(tx, stopped)
+        .await
+        .expect("the turn resumes");
+    assert_eq!(
+        agent.current_request_text(),
+        "take a screenshot of the page\nbe quick"
+    );
+}
+
+/// Spec: a steer sent while a resumed reply is being prepared waits until the
+/// reply is finished. Put after the partial text, it would be answered in place
+/// of the rest of the reply.
+#[tokio::test]
+async fn a_steer_waits_for_a_resumed_reply_to_finish() {
+    let reply = |text: &str| crate::llm::test_server::reply_with_usage(text, "stop");
+    let (url, requests) =
+        crate::llm::test_server::serve_sse(vec![reply(" and the rest."), reply("Noted.")]);
+    let mut config = Config::default();
+    config.llm.provider = Some("custom".to_string());
+    config.llm.model = "test-model".to_string();
+    config.llm.base_url = Some(url);
+    config.llm.max_retries = 0;
+    let mut agent = minimal_test_agent(config);
+    *agent.db.lock().await = Some(crate::db::Database::test_db().await);
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
+    agent.set_steer_channel(steer_rx);
+    agent.history.push(Message::user("write me a plan"));
+    agent
+        .history
+        .push(Message::assistant("Step one is\n\n[response interrupted]"));
+    steer_tx.send("use short steps".into()).expect("queue");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let events = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    agent
+        .resume_interrupted_turn(tx, CancellationToken::new())
+        .await
+        .expect("the turn resumes");
+    events.await.expect("drain events");
+
+    let carries_steer: Vec<bool> = requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .map(|r| r.contains("use short steps"))
+        .collect();
+    assert_eq!(carries_steer, [false, true]);
+}
+
 // NOTE: the `build_system_prompt_*_after_*` ordering tests above are the
 // prompt-cache guards (an explicitly-allowed source-grep exception). The
 // section *content* itself is verified by the tests below, which call the
@@ -2695,7 +2937,7 @@ const FORBIDDEN_USER_REPLAY_TOKENS: &[&str] = &[
     "Message::user(",
     "Role::User",
     "inject_history_message",
-    "latest_user_message_text",
+    "current_request_text",
 ];
 
 #[test]

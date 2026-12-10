@@ -1149,22 +1149,9 @@ async fn bedrock_endpoint_is_private(endpoint_override: Option<&str>) -> bool {
         tracing::warn!(%base, "Bedrock endpoint override has no host; refusing under air-gap policy");
         return false;
     };
-    let port = url.port_or_known_default().unwrap_or(443);
     // VPC / split-horizon DNS resolves the endpoint to its private address
     // locally, so this lookup does not itself breach the air-gap.
-    let addrs: Vec<std::net::SocketAddr> =
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(addrs) => addrs.collect(),
-            Err(e) => {
-                tracing::warn!(
-                    host = host.as_str(),
-                    error = %e,
-                    "Bedrock endpoint override did not resolve; refusing under air-gap policy"
-                );
-                return false;
-            }
-        };
-    all_addrs_private(&addrs)
+    reaches_only_private_addrs(&host, "Bedrock endpoint override").await
 }
 
 /// Whether a Custom-provider `llm.base_url` provably targets a private or
@@ -1176,7 +1163,7 @@ async fn bedrock_endpoint_is_private(endpoint_override: Option<&str>) -> bool {
 ///
 /// Fail-closed, mirroring [`bedrock_endpoint_is_private`]: a missing URL, a
 /// non-http(s) scheme, a cloud-metadata host (refused by name *and* by
-/// resolved link-local address — link-local counts as "private" in
+/// resolved address — most metadata addresses count as "private" in
 /// [`all_addrs_private`], so IMDS must be excluded explicitly), an
 /// unresolvable host, or *any* publicly-routable resolved address all return
 /// `false` and fall through to the standard air-gap refusal. Unlike Bedrock,
@@ -1215,57 +1202,45 @@ async fn custom_endpoint_is_private(base_url: Option<&str>) -> bool {
         );
         return false;
     }
-    let Some(port) = url.port_or_known_default() else {
-        return false;
+    reaches_only_private_addrs(&host, "custom base_url").await
+}
+
+/// The address half of both air-gap gates above: whether `host`, a URL's host,
+/// resolves, and only to private addresses that are not a cloud metadata
+/// service. `setting` names the endpoint in the log.
+async fn reaches_only_private_addrs(host: &str, setting: &str) -> bool {
+    let addrs = match crate::url_policy::ssrf::resolve_host(host).await {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            tracing::warn!(
+                host,
+                error = %e,
+                "{setting} did not resolve; refusing under air-gap policy"
+            );
+            return false;
+        }
     };
-    let addrs: Vec<std::net::SocketAddr> =
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(addrs) => addrs.collect(),
-            Err(e) => {
-                tracing::warn!(
-                    host = host.as_str(),
-                    error = %e,
-                    "custom base_url did not resolve; refusing under air-gap policy"
-                );
-                return false;
-            }
-        };
-    // The by-name metadata guard above only catches IP literals and known
-    // FQDNs; a hostname RESOLVING to link-local (IMDS et al.) would still
-    // pass `all_addrs_private`. No legitimate local LLM server lives on a
-    // link-local address, so reject those outright.
-    if any_addr_link_local(&addrs) {
+    // The callers check the host as written, so they see only literals and
+    // known names. A name that resolves to a metadata address would pass
+    // `all_addrs_private`, and no real model server lives on one.
+    if addrs
+        .iter()
+        .any(|ip| crate::llm::bedrock::is_metadata_ip(*ip))
+    {
         tracing::warn!(
-            host = host.as_str(),
-            "custom base_url resolves to a link-local (cloud-metadata range) address; refusing under air-gap policy"
+            host,
+            "{setting} resolves to a cloud-metadata or link-local address; refusing under air-gap policy"
         );
         return false;
     }
     all_addrs_private(&addrs)
 }
 
-/// True when any resolved address is link-local: v4 `169.254/16` (covers
-/// IMDS 169.254.169.254 and ECS 169.254.170.2), v6 `fe80::/10`, the AWS
-/// IMDS v6 literal, or a v4-mapped equivalent.
-fn any_addr_link_local(addrs: &[std::net::SocketAddr]) -> bool {
-    addrs.iter().any(|a| match a.ip() {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
-        }
-    })
-}
-
 /// True only when `addrs` is non-empty and *every* address is private/loopback.
 /// Split out so the "all private, not just the first" guarantee is unit-testable
 /// without a live resolver.
-fn all_addrs_private(addrs: &[std::net::SocketAddr]) -> bool {
-    !addrs.is_empty()
-        && addrs
-            .iter()
-            .all(|a| crate::url_policy::is_private_class(&a.ip()))
+fn all_addrs_private(addrs: &[std::net::IpAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(crate::url_policy::is_provably_private)
 }
 
 /// `(scheme, lowercased host, effective port)` of `url`, with the scheme's
@@ -4041,11 +4016,11 @@ pub(crate) mod test_server;
 
 #[cfg(test)]
 mod bedrock_air_gap_tests {
-    use super::{all_addrs_private, any_addr_link_local, bedrock_endpoint_is_private};
-    use std::net::SocketAddr;
+    use super::{all_addrs_private, bedrock_endpoint_is_private};
+    use std::net::IpAddr;
 
-    fn addr(s: &str) -> SocketAddr {
-        s.parse().expect("socket addr")
+    fn ip(s: &str) -> IpAddr {
+        s.parse().expect("ip address")
     }
 
     // IP-literal endpoints resolve without touching the network, so these
@@ -4054,6 +4029,7 @@ mod bedrock_air_gap_tests {
     #[tokio::test]
     async fn private_when_override_is_loopback() {
         assert!(bedrock_endpoint_is_private(Some("https://127.0.0.1:8443")).await);
+        assert!(bedrock_endpoint_is_private(Some("https://[::1]:8443")).await);
     }
 
     #[tokio::test]
@@ -4113,45 +4089,63 @@ mod bedrock_air_gap_tests {
     #[tokio::test]
     async fn not_private_when_override_is_metadata_host() {
         // IMDS must never be treated as a legitimate private endpoint.
-        assert!(!bedrock_endpoint_is_private(Some("https://169.254.169.254")).await);
+        for host in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::169.254.169.254]",
+            "[64:ff9b:1::169.254.169.254]",
+        ] {
+            let url = format!("https://{host}");
+            assert!(!bedrock_endpoint_is_private(Some(&url)).await, "{url}");
+            // The request path signs with live credentials, air gap or not.
+            assert!(
+                crate::llm::bedrock::validated_endpoint_override(&url).is_err(),
+                "{url}"
+            );
+        }
     }
 
     #[test]
     fn all_addrs_private_requires_every_address_private() {
         // The whole point of the gate: a dual-homed name resolving to one public
         // address must fail even if the others are private.
-        assert!(all_addrs_private(&[
-            addr("10.0.0.1:443"),
-            addr("192.168.1.9:443")
-        ]));
-        assert!(!all_addrs_private(&[
-            addr("10.0.0.1:443"),
-            addr("52.94.1.1:443")
-        ]));
-        assert!(!all_addrs_private(&[addr("52.94.1.1:443")]));
+        assert!(all_addrs_private(&[ip("10.0.0.1"), ip("192.168.1.9")]));
+        assert!(!all_addrs_private(&[ip("10.0.0.1"), ip("52.94.1.1")]));
+        assert!(!all_addrs_private(&[ip("52.94.1.1")]));
+        // NAT64 to a private v4 address is private. The local-use prefix does
+        // not prove where its gateway leads.
+        assert!(all_addrs_private(&[ip("64:ff9b::10.0.0.1")]));
+        assert!(!all_addrs_private(&[ip("64:ff9b::52.94.1.1")]));
+        assert!(!all_addrs_private(&[ip("64:ff9b:1::52.94.1.1")]));
         // Empty resolution is not "all private" — it must fail closed.
         assert!(!all_addrs_private(&[]));
     }
 
     #[test]
-    fn any_addr_link_local_rejects_metadata_ranges() {
-        // A hostname resolving to link-local (IMDS 169.254.169.254, ECS
-        // 169.254.170.2, fe80::/10) would pass `all_addrs_private` — the
-        // custom air-gap gate must catch it by address, not just by name.
-        assert!(any_addr_link_local(&[addr("169.254.169.254:80")]));
-        assert!(any_addr_link_local(&[addr("169.254.170.2:80")]));
-        assert!(any_addr_link_local(&[addr("[fe80::1]:80")]));
-        assert!(any_addr_link_local(&[addr("[fd00:ec2::254]:80")]));
-        // One link-local among private addrs still rejects.
-        assert!(any_addr_link_local(&[
-            addr("10.0.0.1:80"),
-            addr("169.254.169.254:80")
-        ]));
-        // Ordinary loopback/RFC1918 stays allowed.
-        assert!(!any_addr_link_local(&[
-            addr("127.0.0.1:8080"),
-            addr("10.0.0.5:8080")
-        ]));
+    fn metadata_addresses_are_recognized_in_every_form() {
+        use crate::llm::bedrock::is_metadata_ip;
+        // Each of these but the Azure one also counts as private, so a name
+        // resolving to it passes `all_addrs_private`: the gates must refuse
+        // it by address, not just by name.
+        for metadata in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "168.63.129.16",
+            "fe80::1",
+            "fd00:ec2::254",
+            // The same v4 address inside each v6 form that reaches it.
+            "::ffff:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "2002:a9fe:a9fe::1",
+        ] {
+            assert!(is_metadata_ip(ip(metadata)), "{metadata}");
+        }
+        // Ordinary loopback/RFC1918/tailnet stays allowed.
+        for ordinary in ["127.0.0.1", "10.0.0.5", "100.100.100.201", "::1", "fd00::5"] {
+            assert!(!is_metadata_ip(ip(ordinary)), "{ordinary}");
+        }
     }
 }
 

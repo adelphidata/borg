@@ -236,31 +236,60 @@ fn ip_is_always_blocked(ip: IpAddr) -> bool {
                 || o == [168, 63, 129, 16]
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6_mapped_v4(v6) {
+            if let Some(v4) = v6_embedded_v4(v6) {
                 return ip_is_always_blocked(IpAddr::V4(v4));
             }
             // AWS IPv6 metadata endpoint fd00:ec2::254.
             v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
+                || local_nat64_v4_candidates(v6).is_some_and(|v4s| {
+                    v4s.into_iter()
+                        .any(|v4| ip_is_always_blocked(IpAddr::V4(v4)))
+                })
         }
     }
 }
 
-/// Extract an equivalent IPv4 address from an IPv6 mapped/compat/6to4 form so
-/// the v4 metadata checks apply to `::ffff:169.254.169.254` and friends.
-fn v6_mapped_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+/// `64:ff9b:1::/48` — NAT64 prefix for use inside one network (RFC 8215).
+fn is_local_nat64(v6: Ipv6Addr) -> bool {
+    v6.segments()[..3] == [0x64, 0xff9b, 1]
+}
+
+/// Every v4 address a local NAT64 address can stand for, one for each prefix
+/// length RFC 6052 allows inside the range (/48, /56, /64, /96; octet 8 is
+/// always skipped). `None` for any other address.
+fn local_nat64_v4_candidates(v6: Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
+    let o = v6.octets();
+    is_local_nat64(v6).then(|| {
+        [
+            Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+            Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+            Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+            Ipv4Addr::new(o[12], o[13], o[14], o[15]),
+        ]
+    })
+}
+
+/// The IPv4 address an IPv6 address reaches, for the mapped, compat, 6to4 and
+/// NAT64 (`64:ff9b::/96`) forms, so the v4 checks apply to
+/// `::ffff:169.254.169.254` and friends.
+fn v6_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
     }
     let segs = v6.segments();
     if segs[0..6].iter().all(|&s| s == 0) {
         if let Some(v4) = v6.to_ipv4() {
-            if !v4.is_loopback() && !v4.is_unspecified() {
+            if !v4.is_unspecified() {
                 return Some(v4);
             }
         }
     }
     if segs[0] == 0x2002 {
         let b = (u32::from(segs[1]) << 16) | u32::from(segs[2]);
+        return Some(Ipv4Addr::from(b));
+    }
+    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let b = (u32::from(segs[6]) << 16) | u32::from(segs[7]);
         return Some(Ipv4Addr::from(b));
     }
     None
@@ -287,6 +316,9 @@ fn ip_is_local(ip: IpAddr) -> bool {
             (seg[0] & 0xfe00) == 0xfc00
             // fe80::/10 link-local
                 || (seg[0] & 0xffc0) == 0xfe80
+                || is_local_nat64(v6)
+            // `::ffff:127.0.0.1` is not `is_loopback()` as a v6 address.
+                || v6_embedded_v4(v6).is_some_and(|v4| ip_is_local(IpAddr::V4(v4)))
         }
     }
 }
@@ -335,6 +367,13 @@ mod tests {
             "https://172.16.0.1/mcp",
             "https://[fc00::1]/mcp",
             "https://[fe80::1]/mcp",
+            // A private v4 address inside each v6 form that reaches it.
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://[::127.0.0.1]/mcp",
+            "https://[::ffff:10.0.0.5]/mcp",
+            "https://[2002:c0a8:0101::1]/mcp", // 192.168.1.1
+            "https://[64:ff9b::10.0.0.5]/mcp",
+            "https://[64:ff9b:1::10.0.0.5]/mcp",
             "https://169.254.169.254/latest/meta-data/",
             "https://metadata.google.internal/computeMetadata/v1/",
         ] {
@@ -494,8 +533,11 @@ mod tests {
             "https://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/",
             "https://[::ffff:169.254.169.254]/",
-            "https://168.63.129.16/",   // Azure wireserver
-            "https://100.100.100.200/", // Alibaba metadata
+            "https://[64:ff9b::169.254.169.254]/",
+            "https://[64:ff9b:1::169.254.169.254]/",
+            "https://[64:ff9b:1:a9fe:a9:fe00::]/", // the same, /48 layout
+            "https://168.63.129.16/",              // Azure wireserver
+            "https://100.100.100.200/",            // Alibaba metadata
         ] {
             let err = check_url_syntactic(url, &permissive).unwrap_err();
             assert!(

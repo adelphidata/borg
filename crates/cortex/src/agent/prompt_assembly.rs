@@ -635,7 +635,7 @@ impl Agent {
             return self.load_memory(max_tokens, LoadStrategy::Recency).await;
         }
 
-        let query = self.latest_user_query();
+        let query = self.current_request_text();
 
         // Trivial queries (acks like "ok", greetings like "hey how are you
         // doing") won't produce meaningful semantic rankings — skip the
@@ -683,16 +683,12 @@ impl Agent {
 
     #[instrument(skip_all)]
     pub(super) async fn load_knowledge_with_ranking(&self) -> Result<String> {
-        let query = self.latest_user_query();
+        let query = self.current_request_text();
         load_knowledge_context(
             &self.config,
             &query,
             self.config.memory.max_context_tokens / 2,
         )
-    }
-
-    pub(super) fn latest_user_query(&self) -> String {
-        crate::conversation::latest_user_text(&self.history).to_string()
     }
 
     /// Pre-compaction flush: extract durable information from messages about to be dropped
@@ -1406,7 +1402,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
 
         if dropped > 0 {
             if let Some(brief) = brief {
-                restore_subagent_brief(&mut self.history, brief);
+                crate::conversation::restore_folded_row(&mut self.history, &brief);
             }
         }
 
@@ -1451,7 +1447,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
 
     /// Warm the skills context cache on first call (avoids re-parsing every turn).
     pub(super) fn warm_skills_cache(&mut self) {
-        let user_request = self.latest_user_message_text().to_string();
+        let user_request = self.current_request_text();
         if !self.config.skills.enabled || !self.caches.skills_stale_for(&user_request) {
             return;
         }
@@ -1494,7 +1490,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
     /// identity/skills caches and executes memory + knowledge ranking —
     /// deliberately, since that is the only way the numbers stay honest.
     pub async fn context_breakdown(&mut self) -> Result<ContextBreakdown> {
-        let user_msg = self.latest_user_message_text().to_string();
+        let user_msg = self.current_request_text();
         let tool_defs = self.build_tool_definitions(&user_msg).await;
         let built = self
             .build_system_prompt(&tool_defs)
@@ -1604,7 +1600,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
         // hooks. Rows Borg wrote are skipped: gating tools on a summary or a
         // sub-agent's report instead of the user's request loads the wrong
         // toolset.
-        let user_msg = crate::conversation::latest_user_text(&self.history).to_string();
+        let user_msg = self.current_request_text();
 
         // Tools are resolved BEFORE the system prompt: the prompt's `<tooling>`
         // section is rendered from this exact slice, so it can never advertise a
@@ -1634,8 +1630,10 @@ goals, or habits the conversation does not state. When unsure, leave it out.
             HookPoint::BeforeLlmCall
         };
         let hook_data = if iteration == 1 {
+            // The message that started the turn, not a steer that came after.
+            let opening = self.turn_opening.as_ref().and_then(Message::text_content);
             HookData::AgentStart {
-                user_message: user_msg,
+                user_message: opening.map_or(user_msg, str::to_string),
             }
         } else {
             HookData::LlmCall {
@@ -1749,20 +1747,6 @@ pub(super) fn apply_request_hint(messages: &mut [crate::types::Message], hint: &
     true
 }
 
-/// Put a sub-agent's brief back verbatim when a compaction folded it away:
-/// right after the summary marker, so the child reads its task before the
-/// recent turns. A brief that survived the fold is left where it is.
-fn restore_subagent_brief(history: &mut Vec<crate::types::Message>, brief: crate::types::Message) {
-    if history.iter().any(crate::multi_agent::is_subagent_brief) {
-        return;
-    }
-    let at = history
-        .iter()
-        .rposition(crate::conversation::is_compaction_marker)
-        .map_or(0, |i| i + 1);
-    history.insert(at, brief);
-}
-
 /// Build the role-tagged transcript fed to the pre-compaction memory writer.
 /// When `exclude_external` is set, messages carrying an untrusted trust boundary
 /// are dropped so externally-sourced text cannot seed durable memory. Each
@@ -1820,8 +1804,8 @@ mod tests {
     use super::{
         apply_request_hint, breakdown_components, build_flush_transcript, compaction_llm_config,
         compaction_paused_notice, contains_untrusted_marker, flush_reply_has_signal,
-        restore_subagent_brief, CompactionGate, CompactionStrikes, ContextBreakdown,
-        MAX_INEFFECTIVE_COMPACTIONS, SUMMARY_OUTPUT_TOKENS_FLOOR,
+        CompactionGate, CompactionStrikes, ContextBreakdown, MAX_INEFFECTIVE_COMPACTIONS,
+        SUMMARY_OUTPUT_TOKENS_FLOOR,
     };
     use crate::error_format::ErrorCategory;
     use crate::types::Message;
@@ -2089,12 +2073,12 @@ mod tests {
             Message::assistant("reading auth.rs"),
             Message::user("parent: also check the token refresh"),
         ];
-        restore_subagent_brief(&mut history, brief.clone());
+        crate::conversation::restore_folded_row(&mut history, &brief);
         assert_eq!(history.len(), 4);
         assert_eq!(history[1].text_content(), brief.text_content());
 
         // A brief that survived the fold is not duplicated.
-        restore_subagent_brief(&mut history, brief);
+        crate::conversation::restore_folded_row(&mut history, &brief);
         assert_eq!(history.len(), 4);
     }
 

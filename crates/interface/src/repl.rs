@@ -6,6 +6,7 @@
 //! response. The agent itself only ever runs inside `borgd`.
 
 use anyhow::{Context, Result};
+use std::fmt;
 use std::io::{self, Write};
 
 use cortex::agent::AgentEvent;
@@ -68,6 +69,8 @@ pub async fn one_shot(
     let mode = mode
         .map(str::parse::<cortex::config::CollaborationMode>)
         .transpose()?;
+    let mut out = crate::console_out::stdout().context("open stdout")?;
+    let mut err = crate::console_out::stderr().context("open stderr")?;
     let client = connect_or_spawn()
         .await
         .context("connect to borgd for one-shot")?;
@@ -85,7 +88,7 @@ pub async fn one_shot(
         .await
         .context("open one-shot session")?;
     if let Some(notice) = opened.elsewhere_notice() {
-        eprintln!("{notice}");
+        note(&mut err, format_args!("{notice}"));
     }
     let session_id = opened.id;
     let stream = session_client
@@ -108,11 +111,11 @@ pub async fn one_shot(
     };
     if !json_output {
         for w in &warnings {
-            eprintln!("Warning: {w}");
+            note(&mut err, format_args!("Warning: {w}"));
         }
     }
 
-    let exit_code = drain_one_shot(event_rx, json_output, &warnings, &mut io::stdout()).await;
+    let exit_code = drain_one_shot(event_rx, json_output, &warnings, &mut out, &mut err).await;
 
     // Best-effort close — the daemon evicts idle sessions on shutdown anyway.
     if let Err(e) = session_client.close_session(&session_id).await {
@@ -127,17 +130,54 @@ pub async fn one_shot(
 
 /// Exit code of a one-shot turn that completed with no error.
 const EXIT_OK: i32 = 0;
-/// Exit code when the turn reported an error.
+/// Exit code when the turn reported an error, or its response could not be
+/// written.
 const EXIT_TURN_ERROR: i32 = 1;
 /// Exit code when the event stream closed before the turn completed.
 const EXIT_INCOMPLETE: i32 = 2;
 
+/// Print one progress or error line to `err`.
+fn note(err: &mut impl Write, text: fmt::Arguments<'_>) {
+    // One write for the whole line, so lines of two programs do not mix.
+    if let Err(e) = err.write_all(format!("{text}\n").as_bytes()) {
+        tracing::warn!(error = %e, "stderr write failed");
+    }
+}
+
+/// The response side of a one-shot run. The first write that fails ends the
+/// output: text after a hole would read as the whole answer.
+struct ResponseOut<'a, W> {
+    out: &'a mut W,
+    failure: Option<io::Error>,
+}
+
+impl<W: Write> ResponseOut<'_, W> {
+    fn print(&mut self, text: fmt::Arguments<'_>) {
+        if self.failure.is_none() {
+            self.failure = self
+                .out
+                .write_fmt(text)
+                .and_then(|()| self.out.flush())
+                .err();
+        }
+    }
+
+    /// The error that cost the caller part of the response. A reader that
+    /// closed the pipe (`borg ask … | head`) took what it wanted, so that is
+    /// not one.
+    fn lost(self) -> Option<io::Error> {
+        self.failure
+            .filter(|e| e.kind() != io::ErrorKind::BrokenPipe)
+    }
+}
+
 /// Print one turn's events and return the process exit code.
 ///
 /// The exit code is the contract for scripts: `0` only when the turn
-/// completed and reported no error, `1` when it reported an error, `2` when
-/// the stream closed with no completion (daemon exit, session eviction). The
-/// response goes to `out`; progress and errors go to stderr. In JSON mode the
+/// completed, reported no error and its response was written, `1` when it
+/// reported an error or the response could not be written, `2` when the
+/// stream closed with no completion (daemon exit, session eviction). The
+/// response goes to `out`; progress and errors go to `err`. In JSON mode the
 /// envelope is printed one time after the last event, so its `exit_code` is
 /// the final one.
 async fn drain_one_shot(
@@ -145,7 +185,9 @@ async fn drain_one_shot(
     json_output: bool,
     warnings: &[String],
     out: &mut impl Write,
+    err: &mut impl Write,
 ) -> i32 {
+    let mut out = ResponseOut { out, failure: None };
     let mut full_response = String::new();
     let mut saw_turn_complete = false;
     let mut saw_error = false;
@@ -155,8 +197,8 @@ async fn drain_one_shot(
             AgentEvent::TextDelta(delta) => {
                 if json_output {
                     full_response.push_str(&delta);
-                } else if let Err(e) = write!(out, "{delta}").and_then(|()| out.flush()) {
-                    tracing::warn!(error = %e, "stdout write failed");
+                } else {
+                    out.print(format_args!("{delta}"));
                 }
             }
             // The attempt that sent this text failed; the full response
@@ -168,18 +210,17 @@ async fn drain_one_shot(
                 if json_output {
                     cortex::agent::retract_text_tail(&mut full_response, bytes);
                 } else {
-                    eprintln!("[connection lost; the response starts again]");
-                    if let Err(e) = writeln!(out).and_then(|()| out.flush()) {
-                        tracing::warn!(error = %e, "stdout write failed");
-                    }
+                    note(
+                        err,
+                        format_args!("[connection lost; the response starts again]"),
+                    );
+                    out.print(format_args!("\n"));
                 }
             }
             AgentEvent::TurnComplete => {
                 saw_turn_complete = true;
                 if !json_output {
-                    if let Err(e) = writeln!(out) {
-                        tracing::warn!(error = %e, "stdout write failed");
-                    }
+                    out.print(format_args!("\n"));
                 }
             }
             AgentEvent::ShellConfirmation { respond, command } => {
@@ -188,20 +229,20 @@ async fn drain_one_shot(
                     tracing::warn!("shell-deny channel closed before reply");
                 }
                 if !json_output {
-                    eprintln!("Shell command denied by daemon policy.");
+                    note(err, format_args!("Shell command denied by daemon policy."));
                 }
             }
             AgentEvent::Error(e) => {
-                eprintln!("Error: {e}");
+                note(err, format_args!("Error: {e}"));
                 saw_error = true;
             }
             // A notice (budget warning, posture change) is not a failure.
             AgentEvent::SystemNotice { text, .. } => {
-                eprintln!("{text}");
+                note(err, format_args!("{text}"));
             }
             AgentEvent::ToolExecuting { name, .. } => {
                 if !json_output {
-                    eprintln!("[running {name}]");
+                    note(err, format_args!("[running {name}]"));
                 }
             }
             AgentEvent::ToolResult { name, result, .. } => {
@@ -215,14 +256,14 @@ async fn drain_one_shot(
                     } else {
                         &result
                     };
-                    eprintln!("[{name} done] {preview}");
+                    note(err, format_args!("[{name} done] {preview}"));
                 }
             }
             AgentEvent::ToolOutputDelta {
                 delta, is_stderr, ..
             } if !json_output => {
                 let prefix = if is_stderr { "! " } else { "" };
-                eprintln!("  {prefix}{delta}");
+                note(err, format_args!("  {prefix}{delta}"));
             }
             _ => {}
         }
@@ -233,7 +274,10 @@ async fn drain_one_shot(
     } else if saw_turn_complete {
         EXIT_OK
     } else {
-        eprintln!("Error: the connection to borgd closed before the turn finished");
+        note(
+            err,
+            format_args!("Error: the connection to borgd closed before the turn finished"),
+        );
         EXIT_INCOMPLETE
     };
 
@@ -245,13 +289,20 @@ async fn drain_one_shot(
             "warnings": warnings,
         });
         match serde_json::to_string_pretty(&envelope) {
-            Ok(text) => {
-                if let Err(e) = writeln!(out, "{text}") {
-                    tracing::warn!(error = %e, "stdout write failed");
-                }
-            }
+            Ok(text) => out.print(format_args!("{text}\n")),
             Err(e) => tracing::warn!(error = %e, "serialize one-shot envelope"),
         }
+    }
+    if let Some(e) = out.lost() {
+        note(
+            err,
+            format_args!("Error: the response could not be written: {e}"),
+        );
+        return if exit_code == EXIT_OK {
+            EXIT_TURN_ERROR
+        } else {
+            exit_code
+        };
     }
     exit_code
 }
@@ -263,15 +314,56 @@ mod drain_one_shot_tests {
 
     /// Feed `events`, close the channel, and return (exit code, stdout).
     async fn drain(events: Vec<AgentEvent>, json_output: bool) -> (i32, String) {
+        let mut out = Vec::new();
+        let (code, _) = drain_into(events, json_output, &mut out).await;
+        (code, String::from_utf8(out).expect("utf8"))
+    }
+
+    /// [`drain`] into a writer of the caller's; returns (exit code, stderr).
+    async fn drain_into(
+        events: Vec<AgentEvent>,
+        json_output: bool,
+        out: &mut impl Write,
+    ) -> (i32, String) {
         let (tx, rx) = mpsc::channel(16);
         for event in events {
             tx.send(event).await.expect("send");
         }
         drop(tx);
-        let mut out = Vec::new();
+        let mut err = Vec::new();
         let warnings = vec!["degraded".to_string()];
-        let code = drain_one_shot(rx, json_output, &warnings, &mut out).await;
-        (code, String::from_utf8(out).expect("utf8"))
+        let code = drain_one_shot(rx, json_output, &warnings, out, &mut err).await;
+        (code, String::from_utf8(err).expect("utf8"))
+    }
+
+    /// Spec: a script that sees exit code 0 has the whole response. A full
+    /// disk is a failure with a message; a reader that stopped early is not.
+    #[tokio::test]
+    async fn a_response_that_could_not_be_written_is_not_a_success() {
+        struct Broken(io::ErrorKind);
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for json_output in [false, true] {
+            for (kind, want) in [
+                (io::ErrorKind::StorageFull, EXIT_TURN_ERROR),
+                (io::ErrorKind::BrokenPipe, EXIT_OK),
+            ] {
+                let events = vec![text("42"), AgentEvent::TurnComplete];
+                let (code, err) = drain_into(events, json_output, &mut Broken(kind)).await;
+                assert_eq!(code, want, "{kind:?}, json {json_output}");
+                assert_eq!(
+                    err.contains("could not be written"),
+                    want != EXIT_OK,
+                    "{kind:?}, json {json_output}: {err}"
+                );
+            }
+        }
     }
 
     fn text(s: &str) -> AgentEvent {

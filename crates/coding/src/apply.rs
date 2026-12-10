@@ -321,6 +321,22 @@ fn entry_kind(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
     }
 }
 
+/// Read the text of the file at `path`, following a symlink.
+///
+/// A pipe, socket or device is refused before it is opened: opening a pipe
+/// with no writer blocks, with no way for the caller to cancel it.
+fn read_file_text(path: &Path) -> std::io::Result<String> {
+    let kind = std::fs::metadata(path)?.file_type();
+    // A directory goes on to the read, whose own error says what it is.
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "it is a pipe, socket or device, not a regular file",
+        ));
+    }
+    std::fs::read_to_string(path)
+}
+
 fn is_symlink(path: &Path) -> std::io::Result<bool> {
     Ok(entry_kind(path)?.is_some_and(|kind| kind.is_symlink()))
 }
@@ -389,7 +405,7 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                             &format!("b/{path}"),
                         ));
                     }
-                    Err(err) => errors.push(err.to_string()),
+                    Err(err) => errors.push(format!("{err:#}")),
                 }
             }
             PatchOperation::UpdateFile {
@@ -440,7 +456,7 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                         continue;
                     }
                     Err(err) => {
-                        errors.push(err.to_string());
+                        errors.push(format!("{err:#}"));
                         continue;
                     }
                 };
@@ -487,7 +503,7 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                             }
                             Ok(None) => {}
                             Err(err) => {
-                                errors.push(err.to_string());
+                                errors.push(format!("{err:#}"));
                                 continue;
                             }
                         }
@@ -569,7 +585,7 @@ fn prepare_patch(patch: &Patch, base_dir: &Path) -> Result<PreparedPatch> {
                         debug!("File already absent during preflight: {path}");
                         affected.deleted.push(path.clone());
                     }
-                    Err(err) => errors.push(err.to_string()),
+                    Err(err) => errors.push(format!("{err:#}")),
                 }
             }
         }
@@ -743,7 +759,7 @@ fn virtual_file_state(
         bail!("{path} is a symlink with no target; refusing to treat it as a new file");
     }
     Ok(Some(
-        std::fs::read_to_string(&full_path).with_context(|| format!("Failed to read {path}"))?,
+        read_file_text(&full_path).with_context(|| format!("Failed to read {path}"))?,
     ))
 }
 
@@ -759,7 +775,7 @@ fn deletable_file_state(
     if !overlay.contains_key(path) {
         let full_path = base_dir.join(path);
         if is_symlink(&full_path).with_context(|| format!("Failed to inspect {path}"))? {
-            return Ok(Some(match std::fs::read_to_string(&full_path) {
+            return Ok(Some(match read_file_text(&full_path) {
                 Ok(content) => content,
                 Err(err) => {
                     debug!("Symlink target of {path} is not readable for the diff: {err}");
@@ -800,7 +816,7 @@ fn snapshot_file_state(path: &str, base_dir: &Path) -> Result<FileSnapshot> {
     #[cfg(not(unix))]
     let _ = kind;
     Ok(FileSnapshot::Existed {
-        content: std::fs::read_to_string(&full_path)
+        content: read_file_text(&full_path)
             .with_context(|| format!("Failed to read existing {path}"))?,
         permissions: std::fs::metadata(&full_path)
             .with_context(|| format!("Failed to inspect {path}"))?
@@ -1375,6 +1391,49 @@ mod tests {
             "a\n",
             "a rejected patch must not touch the filesystem"
         );
+    }
+
+    /// Opening a pipe with no writer blocks for good, and nothing can cancel
+    /// it. Every operation on one, or on a link to one, must fail at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_on_a_named_pipe_is_refused_without_opening_it() {
+        let update = |path: &str| PatchOperation::UpdateFile {
+            path: path.to_string(),
+            move_to: None,
+            hunks: vec![simple_hunk("a", "b")],
+        };
+        let delete = PatchOperation::DeleteFile {
+            path: "pipe".to_string(),
+        };
+        for (name, op) in [
+            ("update", update("pipe")),
+            ("update through a link", update("link")),
+            ("delete", delete),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let pipe = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .expect("run mkfifo");
+            assert!(made.success(), "mkfifo failed");
+            std::os::unix::fs::symlink(&pipe, dir.path().join("link")).unwrap();
+
+            let (done, result) = std::sync::mpsc::channel();
+            let root = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let outcome = apply_patch(&make_patch(vec![op]), &root);
+                // The receiver is gone only after the test already failed.
+                let _ = done.send(outcome.map(|_| ()).map_err(|e| format!("{e:#}")));
+            });
+            let err = result
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{name}: the patch blocked on the pipe"))
+                .expect_err(name);
+            assert!(err.contains("not a regular file"), "{name}: {err}");
+            assert!(pipe.exists(), "{name}: the pipe must be left alone");
+        }
     }
 
     /// The same defect reached through a symlink: two different names, one

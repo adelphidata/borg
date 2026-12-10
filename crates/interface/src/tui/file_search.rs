@@ -124,17 +124,27 @@ async fn run_search_loop(
         let cwd_clone = cwd.clone();
         let blocked = blocked_paths.clone();
         let q_for_walk = query.clone();
+        let watch_query = query_rx.clone();
 
-        let matches =
-            match tokio::task::spawn_blocking(move || run_walk(&q_for_walk, &cwd_clone, &blocked))
-                .await
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    tracing::warn!("file_search: blocking walk failed: {e}");
-                    Vec::new()
-                }
-            };
+        let matches = match tokio::task::spawn_blocking(move || {
+            let cut_short = std::cell::Cell::new(false);
+            let matches = run_walk(&q_for_walk, &cwd_clone, &blocked, &|| {
+                cut_short.set(is_superseded(&watch_query, &q_for_walk));
+                cut_short.get()
+            });
+            (!cut_short.get()).then_some(matches)
+        })
+        .await
+        {
+            Ok(Some(m)) => m,
+            // Cut short: the next turn of the loop takes the newer query, or
+            // ends the task when the service is gone.
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!("file_search: blocking walk failed: {e}");
+                Vec::new()
+            }
+        };
 
         if result_tx.send(FileSearchResult { query, matches }).is_err() {
             tracing::debug!("file_search: result channel closed, exiting");
@@ -143,17 +153,42 @@ async fn run_search_loop(
     }
 }
 
-/// Dispatch on the query shape: path-like goes through single-level
-/// `read_dir` completion; bare names go through a recursive `ignore::Walk`.
-pub(crate) fn run_walk(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatch> {
-    if is_path_like(query) {
-        walk_path(query, cwd, blocked_paths)
-    } else {
-        walk_fuzzy(query, cwd, blocked_paths)
+/// Whether a different query is waiting, or the service is gone, so the result
+/// of a walk for `query` is of no use to anyone. The composer publishes the
+/// query again on keys that do not change it, such as the arrows; that must
+/// not throw away a walk in progress.
+fn is_superseded(query_rx: &watch::Receiver<String>, query: &str) -> bool {
+    match query_rx.has_changed() {
+        Ok(changed) => changed && *query_rx.borrow() != query,
+        Err(_) => true,
     }
 }
 
-fn walk_fuzzy(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatch> {
+/// Dispatch on the query shape: path-like goes through single-level
+/// `read_dir` completion; bare names go through a recursive `ignore::Walk`.
+///
+/// The recursive walk stops as soon as `cancelled` says so. In a big folder it
+/// takes seconds: a walk left to finish holds back the newer query, and the
+/// exit too, because the runtime waits for its blocking tasks.
+pub(crate) fn run_walk(
+    query: &str,
+    cwd: &Path,
+    blocked_paths: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<FileMatch> {
+    if is_path_like(query) {
+        walk_path(query, cwd, blocked_paths)
+    } else {
+        walk_fuzzy(query, cwd, blocked_paths, cancelled)
+    }
+}
+
+fn walk_fuzzy(
+    query: &str,
+    cwd: &Path,
+    blocked_paths: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<FileMatch> {
     let query_lower = fold(query);
     let walker = WalkBuilder::new(cwd)
         .max_depth(Some(MAX_FUZZY_DEPTH))
@@ -167,7 +202,7 @@ fn walk_fuzzy(query: &str, cwd: &Path, blocked_paths: &[String]) -> Vec<FileMatc
     let mut by_name: Vec<(NameMatch, FileMatch)> = Vec::new();
     let mut by_dir: Vec<FileMatch> = Vec::new();
     for entry in walker.flatten() {
-        if by_name.len() >= MAX_RESULTS {
+        if by_name.len() >= MAX_RESULTS || cancelled() {
             break;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
@@ -342,7 +377,7 @@ mod tests {
         fs::write(tmp.path().join("οδός-notes.txt"), "x").unwrap();
 
         for query in ["ΟΔΟΣ", "οδοσ", "οδος", "./ΟΔΟΣ"] {
-            let found = run_walk(query, tmp.path(), &[]);
+            let found = run_walk(query, tmp.path(), &[], &|| false);
             assert!(
                 found.iter().any(|m| m.full_path.ends_with("ΟΔΟΣ.txt")),
                 "{query:?} must find ΟΔΟΣ.txt, got {:?}",
@@ -373,7 +408,7 @@ mod tests {
             fs::write(lib.join(name), "x").unwrap();
         }
 
-        let found = run_walk("ViewModel", tmp.path(), &[]);
+        let found = run_walk("ViewModel", tmp.path(), &[], &|| false);
         let names: Vec<String> = found
             .iter()
             .map(|m| {
@@ -391,6 +426,50 @@ mod tests {
         );
         assert_eq!(found.len(), MAX_RESULTS, "directory matches fill the rest");
         assert!(found[3..].iter().all(|m| m.full_path.starts_with(&crowd)));
+    }
+
+    /// Spec: a walk ends at the first entry after its query is superseded,
+    /// also when nothing matched yet, and not while the query is current.
+    #[test]
+    fn a_walk_stops_once_its_query_is_superseded() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..200 {
+            fs::write(tmp.path().join(format!("file{i}.rs")), "x").unwrap();
+        }
+        let (tx, mut rx) = watch::channel(String::new());
+        tx.send("nomatch".into()).unwrap();
+        rx.borrow_and_update();
+        // Entries visited before and after the user types on.
+        let walk = |supersede: &dyn Fn(usize)| {
+            let seen = std::cell::Cell::new(0);
+            run_walk("nomatch", tmp.path(), &[], &|| {
+                seen.set(seen.get() + 1);
+                supersede(seen.get());
+                is_superseded(&rx, "nomatch")
+            });
+            seen.get()
+        };
+
+        assert!(walk(&|_| ()) >= 200, "a current query sees every file");
+        let same_again = walk(&|n| {
+            if n == 5 {
+                tx.send("nomatch".into()).unwrap();
+            }
+        });
+        assert!(same_again >= 200, "the same query again is not a newer one");
+        let stopped_at = walk(&|n| {
+            if n == 5 {
+                tx.send("nomatch-longer".into()).unwrap();
+            }
+        });
+        assert_eq!(stopped_at, 5);
+
+        rx.borrow_and_update();
+        drop(tx);
+        assert!(
+            is_superseded(&rx, "nomatch-longer"),
+            "no service is left to take a result"
+        );
     }
 
     #[tokio::test]

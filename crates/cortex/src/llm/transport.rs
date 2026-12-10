@@ -1505,6 +1505,22 @@ fn parse_usage_cost(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Add user blocks to the request. Converse rejects two user messages in a row,
+/// which a steer after another message, or two tool results, would make, so
+/// blocks that follow a user message join it.
+fn push_bedrock_user_blocks(
+    messages: &mut Vec<serde_json::Value>,
+    mut blocks: Vec<serde_json::Value>,
+) {
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "user") {
+        if let Some(content) = last["content"].as_array_mut() {
+            content.append(&mut blocks);
+            return;
+        }
+    }
+    messages.push(serde_json::json!({ "role": "user", "content": blocks }));
+}
+
 fn build_bedrock_request(request: &TransportRequest<'_>) -> serde_json::Value {
     let mut bedrock_messages = Vec::new();
     let mut system_blocks = Vec::new();
@@ -1535,10 +1551,7 @@ fn build_bedrock_request(request: &TransportRequest<'_>) -> serde_json::Value {
                         "text": crate::llm::anthropic::EMPTY_ASSISTANT_PLACEHOLDER,
                     }));
                 }
-                bedrock_messages.push(serde_json::json!({
-                    "role": "user",
-                    "content": content,
-                }));
+                push_bedrock_user_blocks(&mut bedrock_messages, content);
             }
             Role::Assistant => {
                 let mut content = Vec::new();
@@ -1622,15 +1635,13 @@ fn build_bedrock_request(request: &TransportRequest<'_>) -> serde_json::Value {
                         "text": crate::llm::anthropic::EMPTY_ASSISTANT_PLACEHOLDER,
                     }));
                 }
-                bedrock_messages.push(serde_json::json!({
-                    "role": "user",
-                    "content": [{
-                        "toolResult": {
-                            "toolUseId": message.tool_call_id.as_deref().unwrap_or(""),
-                            "content": tool_result_content,
-                        }
-                    }],
-                }));
+                let tool_result = serde_json::json!({
+                    "toolResult": {
+                        "toolUseId": message.tool_call_id.as_deref().unwrap_or(""),
+                        "content": tool_result_content,
+                    }
+                });
+                push_bedrock_user_blocks(&mut bedrock_messages, vec![tool_result]);
             }
         }
     }
@@ -3222,10 +3233,46 @@ mod tests {
         assert_eq!(body["messages"][1]["role"], "assistant");
     }
 
+    fn bedrock_tool_call(id: &str) -> Message {
+        let mut message = Message::assistant("");
+        message.tool_calls = Some(vec![crate::types::ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::FunctionCall {
+                name: "run_shell".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]);
+        message
+    }
+
+    /// Converse rejects two messages in a row from one role. A steer makes
+    /// that shape: next to the prompt it follows, or after a tool result.
+    #[test]
+    fn build_bedrock_request_alternates_roles_around_steers() {
+        let messages = vec![
+            Message::user("audit the deps"),
+            Message::user("skip vendored"),
+            bedrock_tool_call("call_1"),
+            Message::tool_result("call_1", "done"),
+            Message::user("be quick"),
+        ];
+        let body = build_bedrock_request(&bedrock_request(&messages));
+
+        let wire = body["messages"].as_array().expect("messages");
+        let roles: Vec<_> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(wire[0]["content"][0]["text"], "audit the deps");
+        assert_eq!(wire[0]["content"][1]["text"], "skip vendored");
+        assert_eq!(wire[2]["content"][0]["toolResult"]["toolUseId"], "call_1");
+        assert_eq!(wire[2]["content"][1]["text"], "be quick");
+    }
+
     #[test]
     fn build_bedrock_request_includes_tool_config_and_tool_result() {
         let messages = vec![
             Message::user("run pwd"),
+            bedrock_tool_call("call_42"),
             Message::tool_result("call_42", "/tmp"),
         ];
         let tools = vec![crate::types::ToolDefinition::new(
@@ -3250,7 +3297,7 @@ mod tests {
 
         // Tool results travel under the `user` role with a `toolResult` block
         // referencing the originating tool-use id — Converse's contract.
-        let tool_result_msg = &body["messages"][1];
+        let tool_result_msg = &body["messages"][2];
         assert_eq!(tool_result_msg["role"], "user");
         let tool_result = &tool_result_msg["content"][0]["toolResult"];
         assert_eq!(tool_result["toolUseId"], "call_42");
@@ -3277,10 +3324,11 @@ mod tests {
         ];
         let messages = vec![
             Message::user("screenshot"),
+            bedrock_tool_call("call_cap"),
             Message::tool_result_multimodal("call_cap", parts),
         ];
         let body = build_bedrock_request(&bedrock_request(&messages));
-        let tool_result = &body["messages"][1]["content"][0]["toolResult"];
+        let tool_result = &body["messages"][2]["content"][0]["toolResult"];
         assert_eq!(tool_result["toolUseId"], "call_cap");
         let inner = tool_result["content"]
             .as_array()
