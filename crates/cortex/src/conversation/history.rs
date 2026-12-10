@@ -12,17 +12,54 @@ pub fn is_agent_authored(msg: &Message) -> bool {
     is_compaction_marker(msg) || crate::multi_agent::is_completion_notice(msg)
 }
 
-/// Text of the person's latest message. Rows Borg wrote
-/// ([`is_agent_authored`]) are skipped, so a summary or a sub-agent's report
-/// never stands in for what the person asked when tools are picked, memory is
-/// searched, or hooks are told what started the turn.
-pub fn latest_user_text(history: &[Message]) -> &str {
-    history
+/// Whether `a` and `b` are the same row of a history, not just the same text.
+fn is_same_row(a: &Message, b: &Message) -> bool {
+    a.role == b.role && a.timestamp == b.timestamp && a.content == b.content
+}
+
+/// Put `row` back verbatim when a compaction folded it away: right after the
+/// summary marker, so the model reads it before the recent turns. A row that
+/// survived the fold is left where it is.
+pub(crate) fn restore_folded_row(history: &mut Vec<Message>, row: &Message) {
+    if history.iter().any(|m| is_same_row(m, row)) {
+        return;
+    }
+    let at = history
+        .iter()
+        .rposition(is_compaction_marker)
+        .map_or(0, |i| i + 1);
+    history.insert(at, row.clone());
+}
+
+/// What the person is asking for: their latest message, together with the ones
+/// right before it that the model had not answered yet, oldest first. A steer
+/// can land before the first request of a turn; on its own it would lose the
+/// request it adds to.
+///
+/// `opening` is the message the turn started from. Nothing before it counts: a
+/// turn stopped before its first token leaves its prompt unanswered, and the
+/// person has moved on from it.
+///
+/// Rows Borg wrote ([`is_agent_authored`]) are skipped, so a summary or a
+/// sub-agent's report never stands in for what the person asked when tools are
+/// picked or memory is searched.
+pub fn current_request_text(history: &[Message], opening: Option<&Message>) -> String {
+    let mut texts = Vec::new();
+    let unanswered = history
         .iter()
         .rev()
-        .find(|m| m.role == Role::User && !is_agent_authored(m))
-        .and_then(|m| m.text_content())
-        .unwrap_or("")
+        .skip_while(|m| m.role != Role::User || is_agent_authored(m))
+        .take_while(|m| m.role == Role::User && !is_compaction_marker(m));
+    for message in unanswered {
+        if !is_agent_authored(message) {
+            texts.extend(message.text_content());
+        }
+        if opening.is_some_and(|o| is_same_row(message, o)) {
+            break;
+        }
+    }
+    texts.reverse();
+    texts.join("\n")
 }
 
 /// Undo the last agent turn: remove everything after the last user message.
@@ -79,11 +116,8 @@ pub fn undo_last_turn(history: &mut Vec<Message>) -> usize {
 /// last user-authored row is the best boundary left. A compaction marker is
 /// never removed.
 pub fn drop_current_turn(history: &mut Vec<Message>, opening: Option<&Message>) -> usize {
-    let same = |m: &Message, o: &Message| {
-        m.role == o.role && m.timestamp == o.timestamp && m.content == o.content
-    };
     let keep = opening
-        .and_then(|o| history.iter().rposition(|m| same(m, o)))
+        .and_then(|o| history.iter().rposition(|m| is_same_row(m, o)))
         .or_else(|| {
             history
                 .iter()
@@ -779,6 +813,45 @@ mod tests {
         Message::user(crate::multi_agent::completion_notice(&reports))
     }
 
+    /// Spec: a steer that lands before the model answers adds to the request,
+    /// for the whole turn. Once the model has spoken, a new message stands on
+    /// its own.
+    #[test]
+    fn a_steer_before_the_first_answer_adds_to_the_request() {
+        let mut history = vec![
+            make_user("an older request"),
+            make_assistant("done"),
+            make_user("open the page and take a screenshot"),
+            make_notice(),
+            make_user("be quick"),
+        ];
+        let both = "open the page and take a screenshot\nbe quick";
+        assert_eq!(current_request_text(&history, None), both);
+
+        history.push(make_tool_call_msg("", "call_1", "browser"));
+        history.push(make_tool_result("call_1", "opened"));
+        assert_eq!(current_request_text(&history, None), both);
+
+        history.push(make_user("use dark mode"));
+        assert_eq!(current_request_text(&history, None), "use dark mode");
+        assert_eq!(current_request_text(&[], None), "");
+    }
+
+    /// Spec: a prompt the user stopped before any answer is not part of what
+    /// they ask next.
+    #[test]
+    fn a_stopped_prompt_is_not_part_of_the_next_request() {
+        let history = vec![
+            make_user("open the browser"),
+            make_user("what did we decide about pricing?"),
+            make_user("be brief"),
+        ];
+        assert_eq!(
+            current_request_text(&history, Some(&history[1])),
+            "what did we decide about pricing?\nbe brief"
+        );
+    }
+
     /// The notice lands between two iterations of one agent turn. It is not
     /// what the user asked, it is not a user message the client shows, and it
     /// is not a turn boundary.
@@ -792,7 +865,7 @@ mod tests {
             make_assistant("Scout found 3 stale crates"),
         ];
 
-        assert_eq!(latest_user_text(&history), "audit the deps");
+        assert_eq!(current_request_text(&history, None), "audit the deps");
 
         let mut undone = history.clone();
         assert_eq!(

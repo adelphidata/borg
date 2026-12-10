@@ -187,7 +187,11 @@ async fn air_gap_custom_endpoint_policy_by_resolved_address() {
     let cases: &[(&str, bool)] = &[
         ("http://127.0.0.1:8080/v1/chat/completions", true),
         ("http://10.0.0.5:8080/v1/chat/completions", true),
+        ("http://[::1]:8080/v1/chat/completions", true),
+        ("http://[fd00::5]:8080/v1/chat/completions", true),
         ("http://8.8.8.8/v1/chat/completions", false),
+        ("http://[2606:4700::1111]/v1/chat/completions", false),
+        ("http://100.100.100.200/v1/chat/completions", false),
         ("http://169.254.169.254/v1/chat/completions", false),
         ("ftp://127.0.0.1/v1/chat/completions", false),
     ];

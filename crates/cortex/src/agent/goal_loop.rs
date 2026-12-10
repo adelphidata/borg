@@ -112,9 +112,10 @@ impl Agent {
     /// iteration instead of a synthetic continuation nudge.
     ///
     /// `steer_rx` is the mid-turn channel into the agent. `drain_steers` runs
-    /// at tool boundaries, but the end-of-turn path taken by a *text-only*
-    /// response (`tool_calls.is_empty()` → `EndTurn`) never hits that drain, so
-    /// a steer that landed after the last boundary is still buffered here. If we
+    /// before each request and at tool boundaries, but the end-of-turn path
+    /// taken by a *text-only* response (`tool_calls.is_empty()` → `EndTurn`)
+    /// never hits that drain, so a steer that landed after the last drain is
+    /// still buffered here. If we
     /// injected a continuation nudge in that state, the user's fresh input would
     /// be delayed behind a synthetic message it should have superseded. We peek
     /// the queue non-destructively via `is_empty()` (tokio ≥1.30 exposes it on
@@ -138,9 +139,9 @@ impl Agent {
     }
 
     /// At the end of an otherwise-final turn, absorb a user steer that landed
-    /// after the last tool boundary. Because `drain_steers` only runs at tool
-    /// boundaries, a text-only `EndTurn` would otherwise strand the buffered
-    /// steer in `steer_rx` until an unrelated future turn injected it out of
+    /// after the last drain. Because `drain_steers` runs only before a request
+    /// and at tool boundaries, a text-only `EndTurn` would otherwise strand the
+    /// buffered steer in `steer_rx` until an unrelated future turn injected it out of
     /// context — the agent would simply halt and the user's redirect would be
     /// lost. Draining it into history here and returning `true` lets the caller
     /// re-enter the loop so the model responds to the redirect immediately;
