@@ -1337,25 +1337,31 @@ mod tests {
         );
     }
 
-    /// Spec: the `context_length_exceeded` code alone means the prompt is
+    /// Spec: the overflow code alone, in either spelling, means the prompt is
     /// over the window, whatever the message says and whether it arrives on
     /// a 400 response, a status-less stream frame, or as opaque text. Each
     /// path must route to reactive compaction rather than a generic failure.
     #[test]
-    fn context_length_exceeded_code_is_overflow_on_every_path() {
-        let body = r#"{"error":{"code":"context_length_exceeded","message":"Request rejected"}}"#;
-        assert_eq!(
-            classify_error_text(body),
-            Some(FailoverReason::ContextOverflow)
-        );
-        assert_eq!(
-            classify_stream_error_frame(body, "openai").reason(),
-            FailoverReason::ContextOverflow
-        );
-        assert_eq!(
-            classify_status(reqwest::StatusCode::BAD_REQUEST, body, Provider::Custom).reason(),
-            FailoverReason::ContextOverflow
-        );
+    fn an_overflow_code_is_overflow_on_every_path() {
+        for code in ["context_length_exceeded", "context_window_exceeded"] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"Request rejected"}}}}"#);
+            let body = body.as_str();
+            assert_eq!(
+                classify_error_text(body),
+                Some(FailoverReason::ContextOverflow),
+                "{code}"
+            );
+            assert_eq!(
+                classify_stream_error_frame(body, "openai").reason(),
+                FailoverReason::ContextOverflow,
+                "{code}"
+            );
+            assert_eq!(
+                classify_status(reqwest::StatusCode::BAD_REQUEST, body, Provider::Custom).reason(),
+                FailoverReason::ContextOverflow,
+                "{code}"
+            );
+        }
     }
 
     /// Spec: the stream-frame classifier reaches the embedded header, so a
