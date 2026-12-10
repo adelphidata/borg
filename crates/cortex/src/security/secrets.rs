@@ -353,6 +353,50 @@ fn json_credential_key_is_real(full_match: &str) -> bool {
     json_key_names_credential(&body[..key_end])
 }
 
+/// Final key words that make a *number* a measurement: `auth_time` is a
+/// standard OIDC claim and `token_budget` a spending cap. A quoted value under
+/// the same keys keeps the plain verdict.
+const NUMERIC_METADATA_WORDS: &[&str] = &[
+    "time",
+    "timestamp",
+    "date",
+    "on",
+    "changed",
+    "duration",
+    "epoch",
+    "iat",
+    "nbf",
+    "balance",
+    "supply",
+    "amount",
+    "created",
+    "updated",
+    "issued",
+    "ms",
+    "seconds",
+    "budget",
+    "usage",
+    "used",
+    "remaining",
+    "total",
+    "spent",
+    "cost",
+    "index",
+    "offset",
+    "bytes",
+];
+
+/// Post-match validator for a bare number under a credential key.
+fn json_numeric_credential_is_real(full_match: &str) -> bool {
+    json_credential_key_is_real(full_match)
+        && full_match
+            .trim_start_matches(['\\', '"'])
+            .split(['"', '\\'])
+            .next()
+            .and_then(|key| identifier_words(key).pop())
+            .is_some_and(|last| !NUMERIC_METADATA_WORDS.contains(&last.as_str()))
+}
+
 /// The JSON Credential pattern for JSON escaped inside a string value
 /// (`"SecretString":"{\"password\":\"…\"}"`). The inner value's own escapes
 /// arrive doubled: `\\\"` is an inner `\"`, `\\n` / `\\/` / `\\u00e9` are
@@ -828,13 +872,24 @@ static SECRET_PATTERNS: LazyLock<Vec<SecretPattern>> = LazyLock::new(|| {
         // stay readable) and rejects metadata keys (`token_type`,
         // `auth_uri`). See `json_key_names_credential`. Only the quoted value
         // is masked and both quotes survive; a value under 8 chars or a
-        // non-string value (`"max_tokens": 1024`) is never touched. A
+        // short number (`"max_tokens": 1024`) is never touched. A
         // backslash escape (`\"`) inside the value is part of the value.
         (
             r#"(?i)"[\w.-]*(?:passw(?:or)?d|passphrase|secret|token|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key)[\w.-]*"\s*:\s*"((?:[^"\\]|\\.){8,})""#,
             "JSON Credential",
             true,
             Some(json_plain_credential_is_real as fn(&str) -> bool),
+        ),
+        // The same keys over a bare number: YAML and most serializers turn an
+        // all-digit credential into an integer. Plain or escaped key quotes.
+        // Only a whole integer of eight digits or more counts, the floor the
+        // quoted form has; `json_numeric_credential_is_real` keeps counters
+        // and timestamps readable.
+        (
+            r#"(?i)\\*"[\w.-]*(?:passw(?:or)?d|passphrase|secret|token|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key)[\w.-]*\\*"\s*:\s*(\d{8,})(?:[\s,}\]\\]|$)"#,
+            "JSON Credential",
+            true,
+            Some(json_numeric_credential_is_real as fn(&str) -> bool),
         ),
         // The same fields inside JSON that is itself a string value, with
         // escaped quotes: `"SecretString":"{\"password\":\"…\"}"` from a
@@ -2713,6 +2768,41 @@ mod gitlab_pattern_tests {
 #[cfg(test)]
 mod credential_carrier_tests {
     use super::redact_secrets;
+
+    /// A credential made of digits loses its quotes when YAML or a serializer
+    /// reads it as a number. The key still names it, so it is still masked;
+    /// a measurement under a similar key is not.
+    #[test]
+    fn a_credential_typed_as_a_json_number_is_masked() {
+        for (input, expected) in [
+            (
+                r#"{"api_key": 918273645546372819, "model": "gpt"}"#,
+                r#"{"api_key": [REDACTED JSON Credential], "model": "gpt"}"#,
+            ),
+            (
+                r#"{"user":"bob","password":12345678}"#,
+                r#"{"user":"bob","password":[REDACTED JSON Credential]}"#,
+            ),
+            (
+                r#"log: {\"bot_token\":918273645546}"#,
+                r#"log: {\"bot_token\":[REDACTED JSON Credential]}"#,
+            ),
+        ] {
+            assert_eq!(redact_secrets(input), expected);
+        }
+        for readable in [
+            r#"{"max_tokens": 100000000, "token_count": 12345678}"#,
+            r#"{"auth_time": 1765300000, "token_expires_at": 1765300000}"#,
+            r#"{"auth_date": 1765300000, "password_last_changed": 1765300000}"#,
+            r#"{"token_iat": 1765300000, "token_balance": 250000000}"#,
+            r#"{"token_budget": 50000000, "token_usage": 48000000}"#,
+            r#"{"password": 1234567}"#,
+            r#"{"token": 12345678.5}"#,
+            r#"{"author": 918273645546372819}"#,
+        ] {
+            assert_eq!(redact_secrets(readable), readable);
+        }
+    }
 
     /// JSON fields whose key carries a credential word at a word boundary
     /// are masked, value only, in plain and escaped-quote JSON.
