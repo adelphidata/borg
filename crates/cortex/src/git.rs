@@ -61,6 +61,21 @@ const DIFF_EXTERNAL_OVERRIDE: &str = "diff.external=";
 /// redirect an innocuous-looking URL into `ext::`.
 const PROTOCOL_EXT_OVERRIDE: &str = "protocol.ext.allow=never";
 
+/// Never verify signatures on `log`/`show`. Verification runs `gpg.program`,
+/// and a repository's own config can both ask for it and pick the program.
+const SHOW_SIGNATURE_OVERRIDE: &str = "log.showSignature=false";
+/// Pin the default `log`/`show` format, for the same reason: a `%G?` in a
+/// repository's `format.pretty` verifies signatures whatever
+/// `log.showSignature` says.
+const FORMAT_PRETTY_OVERRIDE: &str = "format.pretty=medium";
+/// Keep diffs in the plain form their readers parse. `color.ui=always` in a
+/// repository wraps every hunk in escape codes, and `diff.suppressBlankEmpty`
+/// drops the leading space of a blank context line. `color.diff` outranks
+/// `color.ui`, so both are pinned.
+const COLOR_UI_OVERRIDE: &str = "color.ui=false";
+const COLOR_DIFF_OVERRIDE: &str = "color.diff=false";
+const DIFF_BLANK_CONTEXT_OVERRIDE: &str = "diff.suppressBlankEmpty=false";
+
 /// Config `-c` overrides prepended to every git invocation so a repository's
 /// own configuration can't execute code while we operate inside its tree.
 /// Returned as a slice, not a fixed-size array: the arity is an implementation
@@ -82,6 +97,16 @@ pub(crate) fn hardened_prelude() -> &'static [&'static str] {
         DIFF_EXTERNAL_OVERRIDE,
         "-c",
         PROTOCOL_EXT_OVERRIDE,
+        "-c",
+        SHOW_SIGNATURE_OVERRIDE,
+        "-c",
+        FORMAT_PRETTY_OVERRIDE,
+        "-c",
+        COLOR_UI_OVERRIDE,
+        "-c",
+        COLOR_DIFF_OVERRIDE,
+        "-c",
+        DIFF_BLANK_CONTEXT_OVERRIDE,
     ]
 }
 
@@ -1794,6 +1819,90 @@ mod tests {
                 "git {args:?} ran the repository's textconv driver"
             );
         }
+    }
+
+    /// Spec: reading history must never run the repository's `gpg.program`, and
+    /// a diff must come back in the plain form its readers parse. The control
+    /// runs prove the fixture's settings really bite.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repository_log_and_color_settings_do_not_reach_run_git() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let marker = tmp.path().join("gpg-ran");
+        // Signs well enough for `commit -S`, and leaves the marker whenever
+        // git starts it, to sign or to verify.
+        let gpg = tmp.path().join("gpg.sh");
+        std::fs::write(
+            &gpg,
+            format!(
+                "#!/bin/sh\ntouch '{}'\ncat >/dev/null\n\
+                 echo '-----BEGIN PGP SIGNATURE-----'\necho x\n\
+                 echo '-----END PGP SIGNATURE-----'\n\
+                 printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gpg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@borg.test"]);
+        git(&["config", "user.name", "borg-test"]);
+        git(&["config", "gpg.format", "openpgp"]);
+        git(&["config", "gpg.program", &gpg.display().to_string()]);
+        std::fs::write(repo.join("a.txt"), "one\n\nthree\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-S", "-m", "init"]);
+        std::fs::write(repo.join("a.txt"), "one\n\nTHREE\n").unwrap();
+
+        for (key, value) in [("log.showSignature", "true"), ("format.pretty", "%G? %s")] {
+            git(&["config", key, value]);
+            std::fs::remove_file(&marker).unwrap();
+            git(&["log", "-1"]);
+            assert!(marker.exists(), "control: {key} must start gpg.program");
+            std::fs::remove_file(&marker).unwrap();
+            for args in [
+                &["log", "-1"][..],
+                &["show", "HEAD"],
+                &["log", "--oneline", "-5", "--no-decorate"],
+            ] {
+                run_git(args, &repo).await.unwrap();
+                assert!(!marker.exists(), "{key}: git {args:?} ran gpg.program");
+            }
+            git(&["config", "--unset", key]);
+            // Put the marker back for the next round's control.
+            std::fs::write(&marker, "").unwrap();
+        }
+
+        for key in ["color.ui", "color.diff"] {
+            git(&["config", key, "always"]);
+        }
+        git(&["config", "diff.suppressBlankEmpty", "true"]);
+        assert!(git(&["diff"]).contains('\u{1b}'), "control: colour is on");
+        let diff = run_git(&["diff"], &repo).await.unwrap();
+        assert!(
+            !diff.contains('\u{1b}'),
+            "escape codes in the diff: {diff:?}"
+        );
+        assert!(
+            diff.contains("\n one\n \n-three\n+THREE"),
+            "a blank context line keeps its marker: {diff:?}"
+        );
     }
 
     /// A command that outlives [`GIT_COMMAND_TIMEOUT`] must not leave orphans

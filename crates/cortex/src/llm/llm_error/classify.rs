@@ -38,6 +38,9 @@ const OVERFLOW_NEEDLES: &[&str] = &[
     // quotes the code elsewhere also reads as overflow; the rate-limit guard
     // still wins, and a spurious compaction costs less than a missed one.
     "context_length_exceeded",
+    // The same code as several compatible gateways spell it, often beside a
+    // generic message ("request was rejected by the upstream gateway").
+    "context_window_exceeded",
 ];
 
 const AUTH_PERMANENT_NEEDLES: &[&str] = &[

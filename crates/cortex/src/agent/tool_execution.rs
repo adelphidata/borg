@@ -23,8 +23,9 @@ use crate::types::{ContentPart, FunctionCall, Message, ToolCall, ToolOutput};
 
 use super::tool_classification::{classify_action, is_mutating_tool_call};
 use super::tool_validation::{
-    expensive_budget_block_message, format_invalid_tool_result, repeated_tool_call_block_message,
-    unknown_tool_refusal_message, InvalidToolCall, RepeatDecision,
+    closest_tool_name, expensive_budget_block_message, format_invalid_tool_result,
+    repeated_tool_call_block_message, unknown_tool_refusal_message, InvalidToolCall,
+    RepeatDecision,
 };
 use super::{Agent, AgentEvent};
 
@@ -825,7 +826,15 @@ impl Agent {
                     self.metrics.unknown_tools_refused.add(1, &[]);
                     return Ok(ToolOutput::Text(unknown_tool_refusal_message(&n, count)));
                 }
-                return Err(anyhow::anyhow!("Unknown tool: {n}"));
+                let known = crate::tool::definitions::TOOL_SUMMARIES
+                    .iter()
+                    .chain(crate::multi_agent::tools::MULTI_AGENT_TOOL_SUMMARIES)
+                    .map(|(name, _)| *name)
+                    .filter(|name| self.tool_available_in_session(name));
+                return Err(match closest_tool_name(&n, known) {
+                    Some(close) => anyhow::anyhow!("Unknown tool: {n}. Did you mean `{close}`?"),
+                    None => anyhow::anyhow!("Unknown tool: {n}"),
+                });
             }
             Err(crate::tool::ToolParseError::InvalidArgs { tool, source }) => {
                 return Ok(ToolOutput::Text(format!(

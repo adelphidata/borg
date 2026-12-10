@@ -296,12 +296,48 @@ async fn affinity_cookie_is_stored_and_echoed_on_subsequent_requests() {
     );
 }
 
+/// Spec: a server that forgot this session — it restarted, or the session TTL
+/// lapsed while we were idle — is initialized again, transparently, and the
+/// call goes on. Tearing the transport down instead makes every server restart
+/// cost the operator a daemon restart. The spec's refusal is a 404; servers
+/// built on the reference TypeScript SDK answer with one of two 400s.
 #[tokio::test]
-async fn a_404_reinitializes_the_session_and_retries_the_request() {
-    // Spec: a 404 means the server forgot this session — it restarted, or the
-    // session TTL lapsed while we were idle. The remedy is to initialize
-    // again, transparently, and carry on. Tearing the transport down instead
-    // makes every server restart cost the operator a daemon restart.
+async fn a_lost_session_is_reinitialized_and_the_request_retried() {
+    let gate = |message: &str| json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": message}});
+    recovers_from(404, json!({})).await;
+    recovers_from(400, gate("Bad Request: No valid session ID provided")).await;
+    recovers_from(400, gate("Bad Request: Server not initialized")).await;
+}
+
+/// A 400 that only quotes the refusal is the answer to the call. Reading it as
+/// a lost session would send the call a second time.
+#[tokio::test]
+async fn a_400_that_quotes_the_session_refusal_is_not_replayed() {
+    for error in [
+        json!({"code": -32602, "message": "Bad Request: No valid session ID provided"}),
+        json!({"code": -32000, "message": "upstream said: Bad Request: Server not initialized"}),
+    ] {
+        let (url, server, _shutdown) = spawn_fixture().await;
+        let mut transport = open(config(url)).await.expect("open");
+        let ok = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        server.script_reply(200, ok, Some("session-X")).await;
+        transport
+            .send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await
+            .expect("initialize");
+
+        let refusal = json!({"jsonrpc": "2.0", "id": 2, "error": error});
+        server.script_reply(400, refusal, None).await;
+        let err = transport
+            .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call"}))
+            .await
+            .expect_err("an ordinary 400 is a failure");
+        assert!(matches!(err, McpError::TransportClosed(_)), "{err:?}");
+        assert_eq!(server.bodies.lock().await.len(), 2, "sent exactly once");
+    }
+}
+
+async fn recovers_from(status: u16, refusal: Value) {
     let (url, server, _shutdown) = spawn_fixture().await;
     let mut transport = open(config(url)).await.expect("open");
 
@@ -316,8 +352,8 @@ async fn a_404_reinitializes_the_session_and_retries_the_request() {
     let _ = transport.recv().await.expect("recv 1");
     assert_eq!(transport.session_id(), Some("session-X"));
 
-    // 404 on the next call, then a healthy re-handshake, then the retry.
-    server.script_reply(404, json!({}), None).await;
+    // The refusal on the next call, then a healthy re-handshake, then the retry.
+    server.script_reply(status, refusal, None).await;
     server
         .script_reply(
             200,
@@ -337,7 +373,7 @@ async fn a_404_reinitializes_the_session_and_retries_the_request() {
     transport
         .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         .await
-        .expect("a 404 must be recovered, not surfaced");
+        .expect("a lost session must be recovered, not surfaced");
     let msg = transport
         .recv()
         .await

@@ -143,6 +143,14 @@ pub const RUN_STATUS_MISSED: &str = "missed";
 /// `RUN_STATUS_FAILED`: the work succeeded, the handoff didn't. Without this
 /// the run row said `success` while the user got nothing.
 pub const RUN_STATUS_DELIVERY_FAILED: &str = "delivery_failed";
+
+/// `meta` key set while the user knows that a task's results do not arrive.
+/// Run history cannot say so: a silent run in between reads like a delivered
+/// one.
+pub fn outage_reported_key(task_id: &str) -> String {
+    format!("task_outage_reported:{task_id}")
+}
+
 /// The run was refused before it started, because the task itself is
 /// misconfigured — a delivery channel with nowhere to send, an unsupported
 /// channel, a missing channel token, or no LLM provider for a task that needs

@@ -373,6 +373,20 @@ impl Database {
         Ok(())
     }
 
+    /// v12: the paths a quality gate froze. `SCHEMA_SQL` carries the column
+    /// for a fresh database; a gate already stored froze nothing.
+    pub(super) async fn migrate_v12(&self) -> Result<()> {
+        if !self.column_exists("goal_gates", "frozen_json").await? {
+            self.conn
+                .execute(
+                    "ALTER TABLE goal_gates ADD COLUMN frozen_json TEXT NOT NULL DEFAULT '[]'",
+                    (),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Remove `tools.include` from every server whose list is empty; returns
     /// the names of the servers that changed.
     fn drop_empty_include_lists(servers: &mut serde_json::Value) -> Vec<String> {
@@ -851,6 +865,7 @@ CREATE TABLE IF NOT EXISTS goal_gates (
     last_output      TEXT,
     last_fingerprint TEXT,
     created_at       INTEGER NOT NULL,
+    frozen_json      TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (session_id, ordinal)
 );
 
@@ -1975,6 +1990,36 @@ mod tests {
             .expect("a write to the upgraded table");
         assert!(db.set_skill_pinned("old-skill", true).await.unwrap());
         assert_eq!(db.pinned_skill_names().await.unwrap(), vec!["old-skill"]);
+    }
+
+    /// A gate stored by the previous release keeps its command and result,
+    /// froze nothing, and the upgraded table takes a frozen gate.
+    #[tokio::test]
+    async fn a_v11_database_keeps_its_gates_and_takes_frozen_ones() {
+        let db = Database::test_db().await;
+        db.upsert_session("s", 0, 0, 0, "m", "t").await.unwrap();
+        db.add_goal_gate("s", "cargo test").await.unwrap();
+        db.conn
+            .execute("ALTER TABLE goal_gates DROP COLUMN frozen_json", ())
+            .await
+            .expect("rebuild the v11 table");
+        db.set_meta("schema_version", "11").await.unwrap();
+
+        db.run_migrations().await.unwrap();
+
+        let frozen = crate::goals::freeze::FrozenPath {
+            name: "tests".into(),
+            path: "/w/tests".into(),
+            files: [("a.py".to_string(), "abc".to_string())].into(),
+        };
+        db.add_frozen_goal_gate("s", "make check", std::slice::from_ref(&frozen))
+            .await
+            .unwrap();
+        let gates = db.list_goal_gates("s").await.unwrap();
+        assert_eq!(gates.len(), 2);
+        assert_eq!(gates[0].command, "cargo test");
+        assert_eq!(gates[0].frozen, []);
+        assert_eq!(gates[1].frozen, [frozen]);
     }
 
     /// A fresh database and an upgraded one must have the same columns, or

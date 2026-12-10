@@ -62,7 +62,7 @@ pub(crate) fn validate_endpoint_syntax(
                  refusing to send credentials there"
             )));
         }
-        if url.scheme() == "http" && !crate::url_policy::is_private_class(&ip) {
+        if url.scheme() == "http" && !crate::url_policy::only_reaches_private(&ip) {
             return Err(not_configured(format!(
                 "base_url {ip} is publicly routable but uses plain http; \
                  the API key would travel in cleartext — use https"
@@ -114,7 +114,7 @@ pub(crate) async fn check_request_url(
     // Cleartext http may only target loopback/private space. The syntax
     // gate already restricts http to localhost/private literals, but a
     // poisoned resolver can point "localhost-like" names anywhere.
-    if url.scheme() == "http" && !addrs.iter().all(crate::url_policy::is_private_class) {
+    if url.scheme() == "http" && !addrs.iter().all(crate::url_policy::only_reaches_private) {
         return Err(MemoryError::Transport {
             provider,
             detail: format!(

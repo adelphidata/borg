@@ -804,6 +804,7 @@ pub async fn run_gate_command(
     config: &Config,
     policy: &ExecutionPolicy,
     command: &str,
+    extra_env: Option<(&str, &str)>,
     timeout: Duration,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> GateRun {
@@ -853,6 +854,7 @@ pub async fn run_gate_command(
     cmd.current_dir(&cwd_path);
     crate::security::env_allowlist::apply_filtered_env(&mut cmd, &Default::default());
     crate::security::env_allowlist::apply_session_id(&mut cmd, ctx.session_id());
+    cmd.envs(extra_env);
     crate::util::process_tree::spawn_in_own_group(&mut cmd);
 
     let mut child = match cmd.kill_on_drop(true).spawn() {

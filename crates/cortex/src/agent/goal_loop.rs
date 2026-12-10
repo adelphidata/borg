@@ -10,6 +10,7 @@
 //! prompt-assembly and finalization must never break the agent.
 
 use crate::goals::event_kind;
+use crate::goals::freeze;
 use crate::goals::gates::GateVerdict;
 use crate::goals::prompts;
 use crate::goals::runtime::PendingSteering;
@@ -423,18 +424,38 @@ impl Agent {
             // an ignored file, or an input outside the repository), and a
             // reused failure turns a real fix into a paused goal. The retry cap
             // below is what bounds a suite that stays red.
-            let run = crate::tool_handlers::shell::run_gate_command(
-                &self.execution_context,
-                &self.config,
-                &self.policy,
-                &gate.command,
-                timeout,
-                cancel,
-            )
-            .await;
-            let exit_code = i64::from(run.exit_code);
+            // The one exception is a gate whose frozen files were changed: its
+            // result would say nothing, so the change itself is the failure.
+            let changes = freeze::changes(gate.frozen.clone()).await;
+            let (exit_code, output) = if changes.is_empty() {
+                let run = crate::tool_handlers::shell::run_gate_command(
+                    &self.execution_context,
+                    &self.config,
+                    &self.policy,
+                    &gate.command,
+                    (!gate.frozen.is_empty()).then_some(freeze::NO_PYTHON_CACHE),
+                    timeout,
+                    cancel,
+                )
+                .await;
+                // The command runs the agent's code, a build script say, which
+                // may have rewritten the check before the check was read.
+                let rewritten = match run.exit_code {
+                    0 => freeze::rewrites(gate.frozen.clone()).await,
+                    _ => Vec::new(),
+                };
+                if rewritten.is_empty() {
+                    (i64::from(run.exit_code), run.output)
+                } else {
+                    let outcome = "The command passed, but that does not count.";
+                    (1, freeze::changes_message(outcome, &rewritten))
+                }
+            } else {
+                let outcome = "The command did not run.";
+                (1, freeze::changes_message(outcome, &changes))
+            };
             // Masked before it is cut, stored or shown to the model.
-            let output = crate::goals::gates::redacted_tail(&run.output);
+            let output = crate::goals::gates::redacted_tail(&output);
 
             // The retry cap counts failures the agent made *no progress*
             // against, not failing turns. A turn-boundary count gives a Ralph
@@ -809,6 +830,61 @@ mod gate_tests {
         assert!(matches!(first, GateVerdict::Failed { .. }), "{first:?}");
 
         std::fs::write(&input, "good\n").unwrap();
+        assert_eq!(
+            agent.evaluate_goal_gates(&cancel).await,
+            GateVerdict::AllPassed
+        );
+    }
+
+    /// Replace the agent's gates with one that freezes `frozen`.
+    async fn set_gate(agent: &Agent, command: &str, frozen: &[freeze::FrozenPath]) {
+        let guard = agent.db.lock().await;
+        let db = guard.as_ref().unwrap();
+        let session_id = &agent.session.meta.id;
+        db.clear_goal_gates(session_id).await.unwrap();
+        db.add_frozen_goal_gate(session_id, command, frozen)
+            .await
+            .unwrap();
+    }
+
+    /// The bypass a freeze closes: the agent edits the check until it passes.
+    /// The gate must fail without running, say what to restore, and pass once
+    /// the code, not the check, is what changed.
+    #[tokio::test]
+    async fn editing_a_frozen_check_fails_the_gate_until_it_is_restored() {
+        let repo = committed_repo();
+        let check = repo.path().join("check.sh");
+        std::fs::write(&check, "grep -q good flag\n").unwrap();
+        std::fs::write(repo.path().join("flag"), "bad\n").unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let agent = agent_with_gate(repo.path(), "true", 3).await;
+        let frozen = freeze::freeze(vec!["check.sh".into()], Some(repo.path().to_path_buf()))
+            .await
+            .unwrap();
+        set_gate(&agent, "sh check.sh", &frozen).await;
+
+        std::fs::write(&check, "exit 0\n").unwrap();
+        let verdict = agent.evaluate_goal_gates(&cancel).await;
+        let GateVerdict::Failed { prompt, .. } = verdict else {
+            panic!("a rewritten check must not pass: {verdict:?}");
+        };
+        assert!(prompt.contains("check.sh (changed)"), "{prompt}");
+        assert!(prompt.contains("Restore"), "{prompt}");
+
+        // Nor may the code under test rewrite it while the gate runs.
+        let rewrites_itself = "echo exit 0 > check.sh; sh check.sh";
+        std::fs::write(&check, "grep -q good flag\n").unwrap();
+        set_gate(&agent, rewrites_itself, &frozen).await;
+        let verdict = agent.evaluate_goal_gates(&cancel).await;
+        let GateVerdict::Failed { prompt, .. } = verdict else {
+            panic!("a check rewritten by its own run must not pass: {verdict:?}");
+        };
+        assert!(prompt.contains("does not count"), "{prompt}");
+
+        let no_cache = r#"sh check.sh && test -n "$PYTHONPYCACHEPREFIX""#;
+        set_gate(&agent, no_cache, &frozen).await;
+        std::fs::write(&check, "grep -q good flag\n").unwrap();
+        std::fs::write(repo.path().join("flag"), "good\n").unwrap();
         assert_eq!(
             agent.evaluate_goal_gates(&cancel).await,
             GateVerdict::AllPassed
