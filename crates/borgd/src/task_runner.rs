@@ -1001,19 +1001,7 @@ async fn execute_command_task(ctx: &TaskExecContext) {
                     }
                 }
                 if let (Some(ch), Some(tgt)) = (delivery_channel, delivery_target) {
-                    deliver_task_result(
-                        ch,
-                        tgt,
-                        task_name,
-                        &combined,
-                        config,
-                        None,
-                        RunRef {
-                            task_id,
-                            run_id: *run_id,
-                        },
-                    )
-                    .await;
+                    deliver_run_output(ctx, ch, tgt, &combined, None).await;
                 }
             } else {
                 let exit_code = output.status.code().unwrap_or(-1);
@@ -1139,19 +1127,7 @@ async fn execute_consolidation_task(ctx: &TaskExecContext) {
                 }
             }
             if let (Some(ch), Some(tgt)) = (delivery_channel, delivery_target) {
-                deliver_task_result(
-                    ch,
-                    tgt,
-                    task_name,
-                    &combined,
-                    config,
-                    None,
-                    RunRef {
-                        task_id,
-                        run_id: *run_id,
-                    },
-                )
-                .await;
+                deliver_run_output(ctx, ch, tgt, &combined, None).await;
             }
         }
         Ok(Err(e)) => {
@@ -1628,19 +1604,7 @@ async fn finish_prompt_task(
             "scheduled-task: [SILENT] sentinel — suppressing channel delivery"
         );
     } else if let (Some(ch), Some(tgt)) = (delivery_channel, delivery_target) {
-        deliver_task_result(
-            ch,
-            tgt,
-            task_name,
-            result_text,
-            config,
-            ctx.executor.as_ref(),
-            RunRef {
-                task_id,
-                run_id: *run_id,
-            },
-        )
-        .await;
+        deliver_run_output(ctx, ch, tgt, result_text, ctx.executor.as_ref()).await;
     }
 }
 
@@ -2162,17 +2126,12 @@ async fn execute_heartbeat_task(ctx: &TaskExecContext, task: &cortex::db::Schedu
         }
     } else if !delivery_channel.is_empty() {
         if let Some(tgt) = ctx.delivery_target.as_deref() {
-            deliver_task_result(
+            deliver_run_output(
+                ctx,
                 delivery_channel,
                 tgt,
-                task_name,
                 &result_text,
-                config,
                 ctx.executor.as_ref(),
-                RunRef {
-                    task_id,
-                    run_id: *run_id,
-                },
             )
             .await;
         }
@@ -2583,6 +2542,86 @@ pub(crate) struct RunRef<'a> {
     pub run_id: i64,
 }
 
+/// Deliver what a finished run produced. When that fails, say so at the
+/// task's failure route, if it is a different one: the run itself succeeded,
+/// so no `[FAILED]` notice goes out, and the user would only find the missing
+/// result by looking for it.
+///
+/// One notice per outage, which lasts until a result is delivered again. A
+/// notice that did not arrive itself does not count, so the next run retries.
+async fn deliver_run_output(
+    ctx: &TaskExecContext,
+    channel: &str,
+    target: &str,
+    text: &str,
+    executor: Option<&Arc<DaemonSessionExecutor>>,
+) {
+    let TaskExecContext {
+        task_name,
+        task_id,
+        config,
+        ..
+    } = ctx;
+    let run = RunRef {
+        task_id,
+        run_id: ctx.run_id,
+    };
+    let failure =
+        deliver_task_result(channel, target, task_name, text, config, executor, run).await;
+    let db = match cortex::db::Database::open().await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(task = %task_name, "could not read the delivery state: {e}");
+            return;
+        }
+    };
+    let reported_key = cortex::tasks::outage_reported_key(task_id);
+    let Some(reason) = failure else {
+        if let Err(e) = db.delete_meta(&reported_key).await {
+            tracing::warn!(task = %task_name, "could not end the delivery outage: {e}");
+        }
+        return;
+    };
+    let Some((notice_channel, notice_target)) = &ctx.failure_delivery else {
+        return;
+    };
+    if (notice_channel.as_str(), notice_target.as_str()) == (channel, target) {
+        return;
+    }
+    match db.get_meta(&reported_key).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        // Repeating one notice is a smaller harm than never sending it.
+        Err(e) => tracing::warn!(
+            task = %task_name,
+            "could not read the delivery state — sending the notice anyway: {e}"
+        ),
+    }
+    let notice = format!(
+        "The task ran, but its result did not arrive: {reason}.\n\
+         The result is saved: `borg tasks runs {task_id}`."
+    );
+    // A failure here is logged and added to the run's record like the first
+    // one; there is nowhere further to report it.
+    let notice_failure = deliver_task_result(
+        notice_channel,
+        notice_target,
+        &format!("{task_name} [NOT DELIVERED]"),
+        &notice,
+        config,
+        None,
+        run,
+    )
+    .await;
+    if notice_failure.is_none() {
+        if let Err(e) = db.set_meta(&reported_key, "1").await {
+            tracing::warn!(task = %task_name, "could not record the delivery notice: {e}");
+        }
+    }
+}
+
+/// Send one message about a run. A failure is logged and recorded on the run;
+/// the recorded note comes back, `None` when the message was delivered.
 async fn deliver_task_result(
     channel: &str,
     target: &str,
@@ -2591,25 +2630,27 @@ async fn deliver_task_result(
     config: &Config,
     executor: Option<&Arc<DaemonSessionExecutor>>,
     run: RunRef<'_>,
-) {
-    if channel == cortex::heartbeat_task::ORIGIN_DELIVERY {
+) -> Option<String> {
+    let failure = if channel == cortex::heartbeat_task::ORIGIN_DELIVERY {
         tracing::warn!("Task '{task_name}' has unresolved 'origin' delivery — dropping");
-        record_delivery_failure(run, "unresolved 'origin' delivery target — result dropped").await;
-        return;
-    }
-    let msg = format!("[Task: {task_name}]\n{text}");
-    match crate::channel_delivery::deliver_with_mirror(config, channel, target, &msg, executor)
-        .await
-    {
-        Ok(()) => {}
-        Err(e) => {
-            tracing::warn!("Failed to deliver task result via {channel}: {e}");
-            // The body succeeded and `complete_task_run` already marked the
-            // run OK. Without this the run reads as a clean success while the
-            // user received nothing.
-            record_delivery_failure(run, &format!("delivery to {channel} failed: {e}")).await;
+        "unresolved 'origin' delivery target — result dropped".to_string()
+    } else {
+        let msg = format!("[Task: {task_name}]\n{text}");
+        match crate::channel_delivery::deliver_with_mirror(config, channel, target, &msg, executor)
+            .await
+        {
+            Ok(()) => return None,
+            Err(e) => {
+                tracing::warn!("Failed to deliver task result via {channel}: {e}");
+                format!("delivery to {channel} failed: {e}")
+            }
         }
-    }
+    };
+    // The body succeeded and `complete_task_run` already marked the run OK.
+    // Without this the run reads as a clean success while the user received
+    // nothing.
+    record_delivery_failure(run, &failure).await;
+    Some(failure)
 }
 
 /// Persist a delivery failure against both the run and the schedule row.
@@ -4113,14 +4154,14 @@ mod unstarted_run_tests {
 
     /// `spawn_task_execution` opens the database by `BORG_HOME`, so the test
     /// points it at a fresh directory and holds the crate-wide env lock.
-    struct HomeGuard {
+    pub(super) struct HomeGuard {
         prev: Option<String>,
         _tmp: tempfile::TempDir,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl HomeGuard {
-        fn isolated() -> Self {
+        pub(super) fn isolated() -> Self {
             let lock = crate::test_env::env_lock();
             let tmp = tempfile::tempdir().expect("tempdir");
             let prev = std::env::var("BORG_HOME").ok();
@@ -4232,6 +4273,127 @@ mod unstarted_run_tests {
             Some(error.as_str()),
             "the task row must show the same failure"
         );
+    }
+}
+
+#[cfg(test)]
+mod undelivered_result_tests {
+    use super::unstarted_run_tests::HomeGuard;
+    use super::*;
+    use cortex::db::{Database, NewTask};
+
+    const TASK: &str = "t-undelivered";
+
+    /// A run of [`TASK`] whose channels Borg has no client for, so every send
+    /// fails at once and offline, and leaves its note on the run row.
+    fn ctx(run_id: i64, failure_delivery: Option<(&str, &str)>) -> TaskExecContext {
+        TaskExecContext {
+            task_name: "Digest".into(),
+            task_id: TASK.into(),
+            prompt_or_command: String::new(),
+            timeout: std::time::Duration::from_secs(1),
+            run_id,
+            started_at_ms: 0,
+            retry_count: 0,
+            max_retries: 0,
+            schedule_type: "interval".into(),
+            delivery_channel: Some("pigeon".into()),
+            delivery_target: Some("loft".into()),
+            failure_delivery: failure_delivery.map(|(c, t)| (c.into(), t.into())),
+            config: Config::default(),
+            cost_event_sink: None,
+            pre_run_command: None,
+            pre_run_cwd: None,
+            pre_run_timeout_ms: 0,
+            monitor_mode: false,
+            last_pre_run_hash: None,
+            continuity: false,
+            timezone: "UTC".into(),
+            executor: None,
+            model_pin: cortex::agent::ConfigPin::new(|config| config),
+        }
+    }
+
+    /// Finish one successful run, deliver its output, and return what the
+    /// history says about it. `at` orders the runs.
+    async fn run_once(db: &Database, at: i64, failure_delivery: Option<(&str, &str)>) -> String {
+        let run_id = db.start_task_run(TASK, at).await.expect("start run");
+        db.complete_task_run(run_id, 1, Some("result"), None)
+            .await
+            .expect("complete run");
+        deliver_run_output(
+            &ctx(run_id, failure_delivery),
+            "pigeon",
+            "loft",
+            "result",
+            None,
+        )
+        .await;
+        let row = db.task_run_history(TASK, 1).await.unwrap().remove(0);
+        assert_eq!(row.status, cortex::tasks::RUN_STATUS_DELIVERY_FAILED);
+        row.error.expect("the failed delivery is on the run")
+    }
+
+    /// Spec: a result that cannot be delivered is announced at the failure
+    /// route, once per outage, and never over the route that just failed.
+    #[tokio::test]
+    async fn an_undelivered_result_is_announced_at_a_different_failure_route_until_it_arrives() {
+        let _home = HomeGuard::isolated();
+        let db = Database::open().await.expect("open db under BORG_HOME");
+        db.create_task(&NewTask {
+            id: TASK,
+            name: "Digest",
+            prompt: "true",
+            schedule_type: "interval",
+            schedule_expr: "1m",
+            timezone: "UTC",
+            next_run: Some(0),
+            max_retries: Some(0),
+            timeout_ms: Some(60_000),
+            delivery_channel: Some("pigeon"),
+            delivery_target: Some("loft"),
+            allowed_tools: None,
+            task_type: "prompt",
+            pre_run_command: None,
+            pre_run_cwd: None,
+            pre_run_timeout_ms: None,
+            min_interval_secs: None,
+            continuity: false,
+        })
+        .await
+        .expect("create task");
+        let ops = Some(("fax", "ops"));
+
+        let same_route = run_once(&db, 1, Some(("pigeon", "loft"))).await;
+        assert_eq!(
+            same_route.matches("delivery to ").count(),
+            1,
+            "{same_route}"
+        );
+
+        let first = run_once(&db, 3, ops).await;
+        assert!(first.contains("delivery to pigeon failed"), "{first}");
+        assert!(first.contains("delivery to fax failed"), "{first}");
+
+        // That notice did not arrive either, so the user still knows nothing
+        // and the next run must try again.
+        let again = run_once(&db, 4, ops).await;
+        assert!(again.contains("delivery to fax failed"), "{again}");
+
+        // Once a notice has arrived the outage is known. A run that had nothing
+        // to deliver does not end it.
+        db.set_meta(&cortex::tasks::outage_reported_key(TASK), "1")
+            .await
+            .unwrap();
+        let silent = db.start_task_run(TASK, 5).await.unwrap();
+        db.complete_task_run(silent, 1, Some("[SILENT]"), None)
+            .await
+            .unwrap();
+        for at in [6, 7] {
+            let quiet = run_once(&db, at, ops).await;
+            assert!(quiet.contains("delivery to pigeon failed"), "{quiet}");
+            assert!(!quiet.contains("fax"), "one notice per outage: {quiet}");
+        }
     }
 }
 
