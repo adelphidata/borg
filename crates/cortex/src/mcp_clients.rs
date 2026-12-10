@@ -1355,6 +1355,49 @@ fn missing_required_args(schema: &Value, args: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Turn a number or boolean the model sent as a string (`"limit": "5"`) into
+/// the type the tool's schema declares; a strict server refuses the string.
+/// Only a top-level argument whose every declared type is known and none is
+/// `string` is touched, and only when the text spells that type exactly.
+fn coerce_declared_scalars(schema: &Value, args: &mut Value) {
+    /// The types `schema` allows, `None` when any part of it is not a plain
+    /// type (`$ref`, `enum` without a type, a nested combinator).
+    fn declared(schema: &Value) -> Option<Vec<&str>> {
+        match schema.get("type") {
+            Some(Value::String(one)) => Some(vec![one]),
+            Some(Value::Array(many)) => many.iter().map(Value::as_str).collect(),
+            _ => ["anyOf", "oneOf"]
+                .iter()
+                .find_map(|key| schema.get(key)?.as_array())?
+                .iter()
+                .map(|branch| branch.get("type")?.as_str())
+                .collect(),
+        }
+    }
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    for (key, value) in args.iter_mut() {
+        let types = schema
+            .pointer("/properties")
+            .and_then(|props| declared(props.get(key)?));
+        let (Some(types), Some(text)) = (types, value.as_str()) else {
+            continue;
+        };
+        let Some(scalar) = crate::tool::coerce::scalar_from_str(text) else {
+            continue;
+        };
+        let wanted = match &scalar {
+            Value::Bool(_) => types.contains(&"boolean"),
+            Value::Number(n) if n.is_f64() => types.contains(&"number"),
+            _ => types.contains(&"integer") || types.contains(&"number"),
+        };
+        if wanted && !types.contains(&"string") {
+            *value = scalar;
+        }
+    }
+}
+
 /// Argument keys a closed schema (`additionalProperties: false`) does not
 /// declare. Servers built on schema validators that strip unknown keys answer
 /// such a call with a normal default result, so the model never learns its
@@ -1593,6 +1636,7 @@ pub async fn try_execute_tool(name: &str, args: &Value) -> Result<Option<ToolOut
     // at registration (provider-illegal chars) — the server must see the
     // names it declared, not the sanitized forms the model was shown.
     let mut wire_args = args.clone();
+    coerce_declared_scalars(&tool.input_schema, &mut wire_args);
     mcp::registry::unrename_tool_args(&mut wire_args, &tool.arg_renames);
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -4920,6 +4964,33 @@ mod tests {
         for (name, schema, args, expected) in cases {
             assert_eq!(undeclared_args(&schema, &args), expected, "case: {name}");
         }
+    }
+
+    /// Spec: a scalar string becomes the declared type, and an argument that
+    /// may be a string, or whose type is not plain, reaches the server as sent.
+    #[test]
+    fn scalar_strings_take_the_type_the_mcp_schema_declares() {
+        let schema = serde_json::json!({"properties": {
+            "limit": {"type": "integer"},
+            "ratio": {"type": ["number", "null"]},
+            "notify": {"anyOf": [{"type": "boolean"}, {"type": "array"}]},
+            "id": {"type": "string"},
+            "either": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "opaque": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/x"}]},
+            "whole": {"type": "integer"},
+        }});
+        let mut args = serde_json::json!({
+            "limit": "5", "ratio": "0.5", "notify": "true", "id": "42",
+            "either": "7", "opaque": "7", "whole": "1.5", "extra": "9",
+        });
+        coerce_declared_scalars(&schema, &mut args);
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "limit": 5, "ratio": 0.5, "notify": true, "id": "42",
+                "either": "7", "opaque": "7", "whole": "1.5", "extra": "9",
+            })
+        );
     }
 
     #[test]
