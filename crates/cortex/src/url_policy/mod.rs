@@ -284,22 +284,33 @@ pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
             // IPv4-compatible block `::0.0.0.0/96`, so unwrapping first would
             // turn `::1` into `0.0.0.1` — not private — and let the loopback
             // slip the gate.
-            if v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                // unique-local (fc00::/7)
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // link-local (fe80::/10)
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-            {
-                return true;
-            }
-            if let Some(v4) = ssrf::ipv6_to_v4_for_private_check(*v6) {
-                return is_private_v4(v4);
-            }
-            false
+            is_native_private_v6(v6) || ssrf::embedded_v4s(*v6).any(is_private_v4)
         }
     }
+}
+
+/// The strict reading of [`is_private_class`], for a caller that *trusts* a
+/// private address instead of refusing it: every host `ip` can lead to is
+/// private, and none is a metadata endpoint.
+pub(crate) fn only_reaches_private(ip: &IpAddr) -> bool {
+    !ssrf::is_always_blocked_ip(ip)
+        && match ip {
+            IpAddr::V4(v4) => is_private_v4(*v4),
+            IpAddr::V6(v6) => {
+                is_native_private_v6(v6)
+                    || (is_private_class(ip) && ssrf::embedded_v4s(*v6).all(is_private_v4))
+            }
+        }
+}
+
+fn is_native_private_v6(v6: &std::net::Ipv6Addr) -> bool {
+    v6.is_loopback()
+        || v6.is_multicast()
+        || v6.is_unspecified()
+        // unique-local (fc00::/7)
+        || (v6.segments()[0] & 0xfe00) == 0xfc00
+        // link-local (fe80::/10)
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
 fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {

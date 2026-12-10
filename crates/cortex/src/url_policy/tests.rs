@@ -174,6 +174,45 @@ async fn private_ipv4_mapped_ipv6_blocked_by_default() {
     }
 }
 
+/// An IPv6 address that carries an IPv4 one reaches that v4 host through a
+/// translating gateway or tunnel, so it takes the v4 verdict.
+#[tokio::test]
+async fn ipv4_embedded_in_ipv6_takes_the_v4_verdict() {
+    let mut private_ok = cfg_default();
+    private_ok.allow_private_urls = true;
+    for ip in [
+        "64:ff9b::a9fe:a9fe",             // NAT64 well-known prefix
+        "64:ff9b:1::a9fe:a9fe",           // NAT64 local-use prefix
+        "64:ff9b:1:a9fe:a9:fe00::",       // the same in the /48 layout
+        "64:ff9b:1:a9fe:a9:fe00:808:808", // with a suffix the gateway ignores
+        "2001:0:a9fe:a9fe::",             // Teredo server
+        "2001:0:808:808:0:0:5601:5601",   // Teredo client, bit-inverted
+    ] {
+        match classify(&format!("http://[{ip}]/"), &private_ok).await {
+            ClassifyOutcome::Block { rule, .. } => assert_eq!(rule, "ssrf_blocked_ip", "{ip}"),
+            other => panic!("expected Block for {ip}, got {other:?}"),
+        }
+    }
+    for ip in ["64:ff9b::a00:1", "64:ff9b::7f00:1", "::127.0.0.1"] {
+        match classify(&format!("http://[{ip}]/"), &cfg_default()).await {
+            ClassifyOutcome::Block { rule, .. } => assert_eq!(rule, "private_ip", "{ip}"),
+            other => panic!("expected Block for {ip}, got {other:?}"),
+        }
+    }
+    // On an IPv6-only network every v4-only public host resolves like this.
+    for ip in [
+        "64:ff9b::808:808",
+        "64:ff9b:1:808:8:800::",
+        "64:ff9b:1:1::808:808",
+    ] {
+        let out = classify(&format!("http://[{ip}]/"), &cfg_default()).await;
+        assert!(
+            matches!(out, ClassifyOutcome::Allow { .. }),
+            "{ip}: {out:?}"
+        );
+    }
+}
+
 // Private-IP toggle behavior
 
 #[tokio::test]

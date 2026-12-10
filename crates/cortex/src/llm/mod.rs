@@ -1244,17 +1244,14 @@ async fn custom_endpoint_is_private(base_url: Option<&str>) -> bool {
     all_addrs_private(&addrs)
 }
 
-/// True when any resolved address is link-local: v4 `169.254/16` (covers
-/// IMDS 169.254.169.254 and ECS 169.254.170.2), v6 `fe80::/10`, the AWS
-/// IMDS v6 literal, or a v4-mapped equivalent.
+/// True when any resolved address is a cloud metadata endpoint or link-local
+/// (v4 `169.254/16`, v6 `fe80::/10`), also when an IPv6 address only leads to
+/// one through a translating gateway.
 fn any_addr_link_local(addrs: &[std::net::SocketAddr]) -> bool {
-    addrs.iter().any(|a| match a.ip() {
-        std::net::IpAddr::V4(v4) => v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
-        }
+    addrs.iter().any(|a| {
+        let ip = a.ip();
+        crate::url_policy::ssrf::is_always_blocked_ip(&ip)
+            || matches!(ip, std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
     })
 }
 
@@ -1265,7 +1262,7 @@ fn all_addrs_private(addrs: &[std::net::SocketAddr]) -> bool {
     !addrs.is_empty()
         && addrs
             .iter()
-            .all(|a| crate::url_policy::is_private_class(&a.ip()))
+            .all(|a| crate::url_policy::only_reaches_private(&a.ip()))
 }
 
 /// `(scheme, lowercased host, effective port)` of `url`, with the scheme's
@@ -4129,6 +4126,15 @@ mod bedrock_air_gap_tests {
             addr("52.94.1.1:443")
         ]));
         assert!(!all_addrs_private(&[addr("52.94.1.1:443")]));
+        assert!(all_addrs_private(&[
+            addr("[::1]:80"),
+            addr("[64:ff9b::a00:1]:80")
+        ]));
+        // Teredo with a private server and a public client: both can be
+        // reached, so it earns no trust.
+        assert!(!all_addrs_private(&[addr(
+            "[2001:0:a00:1:0:0:f7f7:f7f7]:80"
+        )]));
         // Empty resolution is not "all private" — it must fail closed.
         assert!(!all_addrs_private(&[]));
     }
@@ -4142,6 +4148,8 @@ mod bedrock_air_gap_tests {
         assert!(any_addr_link_local(&[addr("169.254.170.2:80")]));
         assert!(any_addr_link_local(&[addr("[fe80::1]:80")]));
         assert!(any_addr_link_local(&[addr("[fd00:ec2::254]:80")]));
+        // The same endpoint behind NAT64, as a DNS64 resolver returns it.
+        assert!(any_addr_link_local(&[addr("[64:ff9b::a9fe:a9fe]:80")]));
         // One link-local among private addrs still rejects.
         assert!(any_addr_link_local(&[
             addr("10.0.0.1:80"),

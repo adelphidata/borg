@@ -39,18 +39,13 @@ pub fn is_always_blocked_host(host: &str) -> bool {
 /// IPv4 link-local range (`169.254.0.0/16`). The link-local range as a
 /// whole is included because no legitimate fetch target lives there.
 ///
-/// IPv4-mapped IPv6 (`::ffff:x.x.x.x`) and IPv4-compatible IPv6
-/// (`::x.x.x.x`) are unwrapped and re-checked against the v4 list so a
-/// resolver returning `::ffff:169.254.169.254` cannot bypass us.
+/// IPv6 forms that carry an IPv4 address (see [`embedded_v4s`]) are
+/// unwrapped and re-checked against the v4 list so a resolver returning
+/// `::ffff:169.254.169.254` or `64:ff9b::a9fe:a9fe` cannot bypass us.
 pub fn is_always_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_always_blocked_v4(*v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = ipv6_to_v4_equivalent(*v6) {
-                return is_always_blocked_v4(v4);
-            }
-            is_always_blocked_v6(*v6)
-        }
+        IpAddr::V6(v6) => embedded_v4s(*v6).any(is_always_blocked_v4) || is_always_blocked_v6(*v6),
     }
 }
 
@@ -78,40 +73,41 @@ fn is_always_blocked_v6(v6: Ipv6Addr) -> bool {
     v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
 }
 
-/// Public version of [`ipv6_to_v4_equivalent`] used by the private-IP
-/// gate in [`super::is_private_class`].
-pub(crate) fn ipv6_to_v4_for_private_check(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    ipv6_to_v4_equivalent(v6)
-}
-
-/// Extract an equivalent IPv4 address from an IPv6 mapped/compat form so
-/// the v4 checks apply. Covers:
+/// The IPv4 addresses a packet to `v6` can end up at, so the v4 checks apply.
+/// Covers:
 ///   - `::ffff:a.b.c.d` (IPv4-mapped)
 ///   - `::a.b.c.d`      (IPv4-compatible, deprecated but accepted)
 ///   - `2002:abcd:ef01::*` (6to4 — `a.b.c.d` encoded in segments 1-2)
-fn ipv6_to_v4_equivalent(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return Some(v4);
-    }
-    // `to_ipv4()` returns Some for both mapped and compatible forms, but
-    // also for some well-known v6 addresses like `::1`; we already
-    // handled mapped above, so only treat the remaining case as compat
-    // when the high 96 bits are zero.
-    let segs = v6.segments();
-    if segs[0..6].iter().all(|&s| s == 0) {
-        if let Some(v4) = v6.to_ipv4() {
-            // Skip ::1 (loopback) and :: (unspecified) — handled elsewhere.
-            if !v4.is_loopback() && !v4.is_unspecified() {
-                return Some(v4);
-            }
+///   - `64:ff9b::a.b.c.d` and `64:ff9b:1::/48` (NAT64 — a translating gateway
+///     forwards to the low 32 bits; on an IPv6-only network with DNS64 this
+///     is how every v4-only host resolves, so the class of the embedded
+///     address decides, not the prefix)
+///   - `2001:0::/32` (Teredo — the server in segments 2-3, the client
+///     bit-inverted in segments 6-7; both are checked)
+pub(crate) fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
+    let pair = |hi: u16, lo: u16| Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
+    let found = match v6.segments() {
+        [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
+        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None],
+        // The local-use prefix is a /48, whose layout puts the address around
+        // the reserved octet in the middle and ignores the rest (RFC 6052,
+        // 2.2). A network may also carve a /96 out of it, with the address at
+        // the end as usual. Nothing in the address says which, so both count.
+        [0x64, 0xff9b, 1, hi, mid, low, end_hi, end_lo] => {
+            let middle = (mid, low) != (0, 0);
+            [
+                middle.then(|| pair(hi, (mid & 0xff) << 8 | low >> 8)),
+                (!middle || (end_hi, end_lo) != (0, 0)).then(|| pair(end_hi, end_lo)),
+            ]
         }
-    }
-    // 6to4: 2002::/16 with the next 32 bits being the embedded v4.
-    if segs[0] == 0x2002 {
-        let b = u32::from(segs[1]) << 16 | u32::from(segs[2]);
-        return Some(Ipv4Addr::from(b));
-    }
-    None
+        [0x2001, 0, server_hi, server_lo, _, _, client_hi, client_lo] => [
+            Some(pair(server_hi, server_lo)),
+            Some(pair(!client_hi, !client_lo)),
+        ],
+        _ => [None, None],
+    };
+    found.into_iter().flatten()
 }
 
 /// `100.64.0.0/10` — CGNAT / shared address space (RFC 6598). Not covered by
