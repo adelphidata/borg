@@ -2030,6 +2030,7 @@ const GOAL_USAGE: &str = "Usage:\n  /goal                       Show current goa
      /goal edit <text>           Replace the objective\n  \
      /goal pause|resume|clear    Manage goal status\n  \
      /goal gate add <cmd>        Require <cmd> to exit 0 before completing\n  \
+     /goal gate add --freeze <path> <cmd>\n                              Also fail if <path> is changed\n  \
      /goal gate [list]           Show gates and their last result\n  \
      /goal gate remove <N>       Drop gate N\n  \
      /goal gate clear            Drop all gates";

@@ -780,3 +780,50 @@ async fn clear_goal_removes_row_and_is_noop_when_absent() {
         "ClearGoal must remove the row, got: {after:?}"
     );
 }
+
+/// `--freeze` is read by the daemon, so this is the whole path from the text
+/// the user typed to the stored digest: a relative path is looked up in the
+/// session's folder, the list shows what was typed, and a spec that cannot be
+/// frozen says why and stores no gate at all.
+#[tokio::test]
+async fn adding_a_gate_freezes_paths_in_the_session_folder() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = start_harness().await;
+    seed_session("s").await;
+    let folder = tempfile::tempdir().expect("session folder");
+    std::fs::write(folder.path().join("check.sh"), "exit 0").unwrap();
+    let db = Database::open().await.expect("db");
+    db.set_session_workspace("s", &folder.path().to_string_lossy(), None)
+        .await
+        .unwrap();
+
+    let mut admin = AdminClient::new(channel(&h.socket).await);
+    for (spec, report, stored) in [
+        ("--freeze gone.sh sh gone.sh", "cannot freeze gone.sh", 0),
+        ("--freeze check.sh", "gate command must not be empty", 0),
+        (
+            "--freeze check.sh sh check.sh",
+            "gate 1 added: --freeze check.sh sh check.sh",
+            1,
+        ),
+    ] {
+        let list = admin
+            .mutate_goal_gates(protocols::admin::GoalGateMutation {
+                session_id: "s".into(),
+                op: protocols::admin::goal_gate_mutation::Op::Add as i32,
+                command: spec.into(),
+                ..Default::default()
+            })
+            .await
+            .expect("a bad spec is a report, not a failed call")
+            .into_inner();
+        assert!(list.report.contains(report), "{spec}: {}", list.report);
+        assert_eq!(list.gates.len(), stored, "{spec}");
+    }
+
+    let gates = db.list_goal_gates("s").await.unwrap();
+    assert_eq!(gates[0].command, "sh check.sh");
+    assert_eq!(gates[0].frozen[0].path, folder.path().join("check.sh"));
+}
