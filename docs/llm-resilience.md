@@ -76,7 +76,7 @@ otherwise costs one wasted 429 round-trip per key.
 
 Headers parsed (see `crates/cortex/src/llm/rate_limit_headers.rs`):
 
-- **OpenAI-compatible** (OpenAI, OpenRouter, Azure, Groq, xAI, DeepSeek,
+- **OpenAI-compatible** (OpenAI, OpenRouter, Azure, Groq, xAI,
   OpenAI/Copilot OAuth, Custom endpoints): `x-ratelimit-{limit,remaining,reset}-{requests,tokens}`.
   Reset accepts duration suffix strings (`6m0s`, `1h30m`, `250ms`) or
   epoch s/ms integers. Gemini is intentionally NOT in this list since
@@ -177,7 +177,6 @@ provider matches. Each source is read at pool-load time and on every
 | ------------- | -------------------- | --------------------------------- | --------- |
 | `claude_code` | `ClaudeCodeOAuth`    | `~/.claude/.credentials.json`     | yes       |
 | `codex`       | `CodexOAuth`         | `~/.codex/auth.json`              | yes       |
-| `qwen_cli`    | `Custom` (Qwen)      | `~/.qwen/oauth_creds.json`        | no, via `borg auth pair qwen` |
 
 Expired access tokens are refreshed transparently before each request via
 the per-provider OAuth endpoint (60-second skew window). Refresh failures
