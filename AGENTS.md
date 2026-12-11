@@ -84,7 +84,7 @@ just pbt-desktop     # the same for the Electron app, through its remote debugge
 
 **Provider and model lists come from the daemon.** `Admin.GetSetupStatus` serves `cortex::llm::provider_catalog::ONBOARDABLE` + the model catalog + what `credential_detect` found on the machine. The TUI wizard, `packages/app` onboarding, settings pickers, and the composer's model pill all read that one list — never add a provider or model constant in TypeScript. Keys saved by the GUI (`SetApiKey` literal → `credentials.{provider}` row) reach the LLM because `Config::load_from_db` folds that row into `llm.api_key`; `borgd` also loads `~/.borg/.env` at startup.
 
-LLM credentials: one of OpenRouter, OpenAI, Anthropic, Bedrock, Azure OpenAI, Vertex AI, Gemini, DeepSeek, Groq, xAI, Ollama, or Claude Code CLI.
+LLM credentials: one of Anthropic, OpenAI, Gemini, Bedrock, xAI, Azure OpenAI, or Ollama.
 
 ## Critical Invariants
 

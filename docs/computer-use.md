@@ -109,8 +109,8 @@ daemon restart.
 
 A text-only main model gets a text summary and a note that pixels were
 dropped (`downgrade_for_non_vision_model`). `Provider::supports_vision`
-knows the OpenRouter ids by vendor prefix, so a `deepseek/*` model is treated
-as text-only up front instead of after a rejected request.
+knows the OpenRouter ids by vendor prefix, so a model from a text-only vendor is
+treated as text-only up front instead of after a rejected request.
 
 ## Denylist
 
