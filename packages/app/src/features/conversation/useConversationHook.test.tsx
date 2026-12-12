@@ -475,6 +475,65 @@ describe("useConversation side channels", () => {
     );
   });
 
+  const askP1 = (daemon: ReturnType<typeof fakeDaemon>) =>
+    emit(daemon, {
+      approvalRequest: { promptId: "p1", title: "Run", detail: "rm -rf build" } as never,
+    });
+
+  it("gives the buttons back when the answer never reached the daemon", async () => {
+    const daemon = fakeDaemon({
+      ...OPEN,
+      RespondToPrompt: new BorgError(GrpcStatus.Unavailable, "daemon went away"),
+    });
+    const conv = mount(daemon);
+    await ready(conv);
+    askP1(daemon);
+
+    act(() => conv.current.respond("p1", "true"));
+    await waitFor(() => expect(conv.current.cells.at(-1)).toMatchObject({ answered: false }));
+    expect(conv.current.cells.at(-1)).not.toHaveProperty("answer");
+    expect(conv.current.awaitingInput).toBe(true);
+    expect(conv.current.sendError?.message).toBe("daemon went away");
+  });
+
+  it("does not claim an answer for a question settled before the reply arrived", async () => {
+    const daemon = fakeDaemon({
+      ...OPEN,
+      RespondToPrompt: new BorgError(GrpcStatus.FailedPrecondition, "no such prompt"),
+    });
+    const conv = mount(daemon);
+    await ready(conv);
+    askP1(daemon);
+
+    act(() => conv.current.respond("p1", "true"));
+    await waitFor(() => expect(conv.current.cells.at(-1)).not.toHaveProperty("unconfirmed"));
+    // Settled, with no answer of this window's: the card reads "Not answered".
+    expect(conv.current.cells.at(-1)).toMatchObject({ answered: true });
+    expect(conv.current.cells.at(-1)).not.toHaveProperty("answer");
+    // Losing to another window is not an error to report.
+    expect(conv.current.sendError).toBeUndefined();
+  });
+
+  it("keeps what another window answered when this window's late reply is refused", async () => {
+    const daemon = fakeDaemon({
+      ...OPEN,
+      RespondToPrompt: new BorgError(GrpcStatus.FailedPrecondition, "no such prompt"),
+    });
+    const conv = mount(daemon);
+    await ready(conv);
+    askP1(daemon);
+
+    act(() => conv.current.respond("p1", "true"));
+    emit(daemon, { promptResolved: { promptId: "p1", value: "false" } as never });
+    await waitFor(() =>
+      expect(daemon.calls.some((c) => c.method === "RespondToPrompt")).toBe(true),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(conv.current.cells.at(-1)).toMatchObject({ answered: true, answer: "false" });
+  });
+
   it("retires prompts when the turn ends, so the composer stops queueing", async () => {
     const daemon = fakeDaemon(OPEN);
     const conv = mount(daemon);

@@ -149,6 +149,11 @@ type CellBody =
       answered: boolean;
       /** The reply given, from any window; absent when the prompt was retired unanswered. */
       answer?: string;
+      /**
+       * `answer` is this window's reply and the daemon has not said yet that
+       * it was the one applied. Another window's can get there first.
+       */
+      unconfirmed?: boolean;
     }
   | {
       kind: "input-request";
@@ -298,15 +303,18 @@ export function reduceEvent(
   now = Date.now(),
 ): Cell[] {
   // An answer says nothing about the reply in progress, so it touches only
-  // the card it settles. This window's own reply marked the card already;
-  // another window's lands here.
+  // the card it settles. The daemon's word is the answer that was applied:
+  // it replaces what this window marked the card with when it replied, since
+  // another window's reply can arrive a moment before this one's.
   if (event.promptResolved) {
     const { promptId, value } = event.promptResolved;
+    const answer = value || undefined;
     return transcript.map((c) => {
-      if (!isPrompt(c) || c.promptId !== promptId || c.answered) return c;
-      return c.kind === "approval"
-        ? { ...c, answered: true, answer: value || undefined }
-        : { ...c, answered: true };
+      if (!isPrompt(c) || c.promptId !== promptId) return c;
+      if (c.kind !== "approval") return c.answered ? c : { ...c, answered: true };
+      if (c.answered && !c.unconfirmed && c.answer === answer) return c;
+      const { unconfirmed: _, ...card } = c;
+      return { ...card, answered: true, answer };
     });
   }
   // A retry notice describes a wait, so it lasts only as long as the wait does.
@@ -1290,9 +1298,18 @@ export function useConversation(target: string | undefined): Conversation {
   const cancelMutation = useMutation((borg) =>
     sessionId ? borg.session.cancel({ sessionId }) : Promise.resolve(undefined),
   );
-  const respondMutation = useMutation((borg, vars: { promptId: string; value: string }) =>
-    sessionId ? borg.session.respondToPrompt({ sessionId, ...vars }) : Promise.resolve(undefined),
-  );
+  const respondMutation = useMutation(async (borg, vars: { promptId: string; value: string }) => {
+    if (!sessionId) return "sent" as const;
+    try {
+      await borg.session.respondToPrompt({ sessionId, ...vars });
+      return "sent" as const;
+    } catch (e) {
+      // The question was settled before this reply arrived: answered in
+      // another window, or its turn ended. Not a failure of this window's.
+      if (asBorgError(e).code === GrpcStatus.FailedPrecondition) return "gone" as const;
+      throw e;
+    }
+  });
 
   const steer = useCallback(
     async (text: string) => {
@@ -1409,13 +1426,26 @@ export function useConversation(target: string | undefined): Conversation {
       setCells((prev) =>
         prev.map((c) => {
           if (c.kind === "approval" && c.promptId === promptId)
-            return { ...c, answered: true, answer: value };
+            return { ...c, answered: true, answer: value, unconfirmed: true };
           if (c.kind === "input-request" && c.promptId === promptId)
             return { ...c, answered: true };
           return c;
         }),
       );
-      void respondMutation.run({ promptId, value });
+      void respondMutation.run({ promptId, value }).then((outcome) => {
+        if (outcome === "sent") return;
+        // The reply was not applied, so the card must not go on saying it
+        // was. One the daemon has since settled already shows what happened.
+        setCells((prev) =>
+          prev.map((c) => {
+            if (c.kind !== "approval" || c.promptId !== promptId || !c.unconfirmed) return c;
+            const { unconfirmed: _, answer: __, ...card } = c;
+            // Settled without this reply: nothing left to answer. Never
+            // delivered: the question is still open, so the buttons return.
+            return { ...card, answered: outcome === "gone" };
+          }),
+        );
+      });
     },
     [respondMutation.run],
   );

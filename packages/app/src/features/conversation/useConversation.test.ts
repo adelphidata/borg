@@ -379,6 +379,28 @@ describe("reduceEvent — questions", () => {
     expect(cells).toEqual(mine);
   });
 
+  it("shows the answer that was applied when another window's got there first", () => {
+    const [card] = fold([asked]);
+    // This window clicked Allow; the daemon had already taken a Deny.
+    const mine = [{ ...card, answered: true, answer: "true", unconfirmed: true }] as Cell[];
+    const cells = reduceEvent(mine, event({ promptResolved: { promptId: "p1", value: "false" } }));
+    expect(cells).toEqual([{ ...card, answered: true, answer: "false" }]);
+  });
+
+  it("takes the daemon's echo as confirmation of this window's reply", () => {
+    const [card] = fold([asked]);
+    const mine = [{ ...card, answered: true, answer: "true", unconfirmed: true }] as Cell[];
+    const cells = reduceEvent(mine, event({ promptResolved: { promptId: "p1", value: "true" } }));
+    expect(cells).toEqual([{ ...card, answered: true, answer: "true" }]);
+  });
+
+  it("shows no answer when the question was retired before this window's reply", () => {
+    const [card] = fold([asked]);
+    const mine = [{ ...card, answered: true, answer: "true", unconfirmed: true }] as Cell[];
+    const cells = reduceEvent(mine, event({ promptResolved: { promptId: "p1", value: "" } }));
+    expect(cells).toEqual([{ ...card, answered: true, answer: undefined }]);
+  });
+
   it("settles a typed question from another window without inventing an answer", () => {
     const question = { userInputRequest: { promptId: "q1", questions: [] } };
     const cells = fold([question, question, { promptResolved: { promptId: "q1", value: "" } }]);
