@@ -101,7 +101,15 @@ impl Respond for Model {
 
 async fn send(agent: &mut Agent, prompt: &str) {
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(256);
-    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    // The person allows each change the agent asks about. An undo point is
+    // for a change that happens, so the question has to be answered yes.
+    let drain = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let AgentEvent::ApprovalRequest { respond, .. } = event {
+                let _ = respond.send(cortex::approval::ApprovalDecision::Allow);
+            }
+        }
+    });
     agent
         .send_message_with_cancel(prompt, tx, CancellationToken::new())
         .await
