@@ -6071,3 +6071,21 @@ async fn failover_skips_a_slot_whose_every_credential_is_benched() {
     assert!(client.try_failover_provider());
     assert_eq!(client.provider, Provider::Anthropic);
 }
+
+/// QA: a mistyped key used to end every later turn with "anthropic credential
+/// pool exhausted (all keys removed)" — no next step, and the desktop card
+/// filed it as an unknown, retryable error, offering a Retry certain to fail.
+#[test]
+fn a_pool_with_every_key_removed_names_the_fix() {
+    let msg = pool_exhausted_message(Provider::Anthropic, false);
+    let lower = msg.to_lowercase();
+    assert!(
+        lower.contains("api key"),
+        "the failure card sorts on this: {msg}"
+    );
+    assert!(msg.contains("Settings"), "{msg}");
+    assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+    // Keys that are only cooling are a wait, not a dead key.
+    let cooling = pool_exhausted_message(Provider::Anthropic, true);
+    assert!(!cooling.to_lowercase().contains("api key"), "{cooling}");
+}

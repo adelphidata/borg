@@ -732,6 +732,24 @@ fn unaffordable_as_billing(err: LlmError) -> LlmError {
 }
 
 /// A wait in hours and minutes, rounded up to the minute: "2 hours 5 minutes".
+/// The error a turn ends with when the credential pool has no key to lend.
+///
+/// With every key removed, the provider refused each one as invalid or
+/// revoked (a 401/403 removes a key for good), and retrying cannot help: the
+/// message names the fix. It also has to read as a key failure to the
+/// desktop and web failure card, which sorts on the words "api key".
+fn pool_exhausted_message(provider: Provider, keys_left: bool) -> String {
+    if keys_left {
+        format!("{provider} credential pool exhausted (all keys cooling)")
+    } else {
+        format!(
+            "{provider} rejected every API key Borg has, so it stopped using them. \
+             Set a working key in Settings (or fix {} and restart Borg), then try again.",
+            provider.default_env_var()
+        )
+    }
+}
+
 fn plain_wait(wait: Duration) -> String {
     let unit = |n: u64, name: &str| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
     let total_minutes = wait.as_secs().div_ceil(60).max(1);
@@ -2735,17 +2753,7 @@ impl LlmClient {
                         // the pool is fully removed, or every surviving entry
                         // is cooling and fallback/retry policy must decide what
                         // to do next.
-                        let msg = if pool.has_credentials() {
-                            format!(
-                                "{} credential pool exhausted (all keys cooling)",
-                                self.provider
-                            )
-                        } else {
-                            format!(
-                                "{} credential pool exhausted (all keys removed)",
-                                self.provider
-                            )
-                        };
+                        let msg = pool_exhausted_message(self.provider, pool.has_credentials());
                         warn!(target: "cortex::llm", "{msg}");
                         let reason = if pool.has_credentials() {
                             FailoverReason::RateLimit
@@ -3758,17 +3766,7 @@ impl LlmClient {
                             Some(id)
                         }
                         None => {
-                            let msg = if pool.has_credentials() {
-                                format!(
-                                    "{} credential pool exhausted (all keys cooling)",
-                                    self.provider
-                                )
-                            } else {
-                                format!(
-                                    "{} credential pool exhausted (all keys removed)",
-                                    self.provider
-                                )
-                            };
+                            let msg = pool_exhausted_message(self.provider, pool.has_credentials());
                             warn!(target: "cortex::llm", "{msg}");
                             let reason = if pool.has_credentials() {
                                 FailoverReason::RateLimit
