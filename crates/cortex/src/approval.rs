@@ -1141,6 +1141,15 @@ mod tests {
     }
 
     #[test]
+    fn the_refusals_open_the_way_the_app_reads_them() {
+        // `toolOutcome.ts` in packages/app tells a call that never ran from
+        // one that did by these openings. Reword them there too.
+        assert!(DENIED_BY_USER.starts_with("The user declined this action"));
+        assert!(APPROVAL_UNAVAILABLE
+            .starts_with("This action needs the user's approval and nobody can give it here"));
+    }
+
+    #[test]
     fn a_comment_is_not_a_command() {
         for command in [
             "# Disk encryption (FileVault)\nfdesetup status 2>/dev/null",

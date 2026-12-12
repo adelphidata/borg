@@ -494,4 +494,17 @@ describe("TranscriptCell — tool rows", () => {
     expect(dot(container).className).not.toContain("bg-alert");
     expect(dot(container).className).not.toContain("bg-neon");
   });
+
+  it("shows a reloaded call that was not approved as not run, without the model's instructions", () => {
+    const { container } = renderCell(
+      tool(
+        "This action needs the user's approval and nobody can give it here, so it did not run. Do not retry it or work around it.",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(screen.getByText("Needed approval")).toBeTruthy();
+    expect(screen.queryByText(/Do not retry/)).toBeNull();
+    expect(dot(container).className).not.toContain("bg-alert");
+    expect(dot(container).className).not.toContain("bg-neon");
+  });
 });
