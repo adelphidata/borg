@@ -8,9 +8,12 @@
 //! `Session.RespondToPrompt`. The render layer never knows it's talking to a
 //! daemon — it consumes the same enum it always has.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cortex::agent::AgentEvent as CoreEvent;
+use cortex::approval::ApprovalDecision;
 use cortex::tool_handlers::user_input::{Answer, Question, QuestionOption};
 use cortex::types::{PlanStep, PlanStepStatus};
 use protocols::session::agent_event::Kind;
@@ -19,6 +22,116 @@ use tokio::sync::{mpsc, oneshot};
 use tonic::Streaming;
 
 use super::DaemonClient;
+
+/// Category of the notice that says another window answered a question this
+/// client is showing. Its text is the answer on the wire (`"true"`,
+/// `"always"`, `"false"`, `"unavailable"`). It is for the renderer to settle
+/// its card with, not a message to print.
+pub const PROMPT_ANSWERED_ELSEWHERE: &str = "prompt_resolved";
+
+/// The questions a client has put in front of the person, by the daemon's
+/// id for them. Shared by every clone of the [`DaemonClient`], because one
+/// question can arrive on two streams (the turn's own and `Session.Stream`)
+/// and its answer on either.
+#[derive(Clone, Debug, Default)]
+pub struct OpenPrompts(Arc<Mutex<PromptBook>>);
+
+#[derive(Debug, Default)]
+struct PromptBook {
+    /// Every question handed to the renderer, so one the daemon sends again
+    /// is shown once.
+    shown: HashSet<String>,
+    /// Approval questions the person has not answered yet.
+    waiting: HashMap<String, Arc<WaitingApproval>>,
+}
+
+#[derive(Debug)]
+struct WaitingApproval {
+    /// The renderer's end of the question. Taking it out closes the
+    /// renderer's sender on the spot, which is how the renderer tells which
+    /// of its cards was answered somewhere else.
+    answer: Mutex<Option<oneshot::Receiver<ApprovalDecision>>>,
+    answered_elsewhere: tokio::sync::Notify,
+}
+
+impl WaitingApproval {
+    /// The person's answer, or `None` once another window has answered.
+    /// A renderer that went away without answering counts as nobody there.
+    async fn decision(&self) -> Option<ApprovalDecision> {
+        std::future::poll_fn(|cx| {
+            let mut slot = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+            match slot.as_mut() {
+                None => std::task::Poll::Ready(None),
+                Some(rx) => std::pin::Pin::new(rx)
+                    .poll(cx)
+                    .map(|sent| Some(sent.unwrap_or(ApprovalDecision::Unavailable))),
+            }
+        })
+        .await
+    }
+}
+
+impl OpenPrompts {
+    fn book(&self) -> std::sync::MutexGuard<'_, PromptBook> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that the question is being shown. False when it already was.
+    fn first_showing(&self, prompt_id: &str) -> bool {
+        self.book().shown.insert(prompt_id.to_string())
+    }
+
+    fn was_shown(&self, prompt_id: &str) -> bool {
+        self.book().shown.contains(prompt_id)
+    }
+
+    fn wait_for(
+        &self,
+        prompt_id: &str,
+        answer: oneshot::Receiver<ApprovalDecision>,
+    ) -> Arc<WaitingApproval> {
+        let waiting = Arc::new(WaitingApproval {
+            answer: Mutex::new(Some(answer)),
+            answered_elsewhere: tokio::sync::Notify::new(),
+        });
+        self.book()
+            .waiting
+            .insert(prompt_id.to_string(), waiting.clone());
+        waiting
+    }
+
+    /// Stop waiting on a question this client is about to answer itself, so
+    /// the daemon's echo of that answer is not taken for someone else's.
+    fn answering(&self, prompt_id: &str) {
+        self.book().waiting.remove(prompt_id);
+    }
+
+    /// Another window answered. True when this client was still showing the
+    /// question; its renderer's sender is closed before this returns.
+    fn answered_elsewhere(&self, prompt_id: &str) -> bool {
+        let Some(waiting) = self.book().waiting.remove(prompt_id) else {
+            return false;
+        };
+        drop(
+            waiting
+                .answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        waiting.answered_elsewhere.notify_one();
+        true
+    }
+}
+
+/// The id of the question an event asks, if it asks one.
+fn asked_prompt_id(pb: &PbEvent) -> Option<&str> {
+    match pb.kind.as_ref()? {
+        Kind::ApprovalRequest(a) => Some(&a.prompt_id),
+        Kind::UserInputRequest(u) => Some(&u.prompt_id),
+        _ => None,
+    }
+}
 
 /// Spawn a translator task that drains `stream` (gRPC events for a single
 /// turn or long-lived subscription) and emits `CoreEvent`s on the returned
@@ -106,6 +219,16 @@ impl TurnWatch {
         }
         self.seen.fetch_max(seq, SeqCst) < seq
     }
+
+    /// Whether an event the cursor is already past is a question still
+    /// waiting that this client never showed. The daemon sends those again
+    /// to a client that opens a conversation parked on one; going by the
+    /// sequence number alone would leave the turn waiting on a question no
+    /// one here can see.
+    fn is_question_not_shown(&self, pb: &PbEvent, prompts: &OpenPrompts) -> bool {
+        !self.own_turn.load(std::sync::atomic::Ordering::SeqCst)
+            && asked_prompt_id(pb).is_some_and(|id| !prompts.was_shown(id))
+    }
 }
 
 /// Forward the turns this client did not start, for as long as `tx` is
@@ -123,9 +246,9 @@ pub async fn watch_external_turns(
             Ok(mut stream) => loop {
                 match stream.message().await {
                     Ok(Some(pb)) => {
-                        if watch.take_external(pb.event_seq)
-                            && !forward_one(pb, &client, &session_id, &tx).await
-                        {
+                        let show = watch.take_external(pb.event_seq)
+                            || watch.is_question_not_shown(&pb, &client.prompts);
+                        if show && !forward_one(pb, &client, &session_id, &tx).await {
                             return;
                         }
                     }
@@ -233,13 +356,12 @@ pub(crate) fn convert_pb_event(
                 .collect(),
         },
         Kind::ApprovalRequest(a) => {
+            if !client.prompts.first_showing(&a.prompt_id) {
+                return None;
+            }
             let (respond_tx, respond_rx) = oneshot::channel();
-            spawn_approval_responder(
-                client.clone(),
-                session_id.to_string(),
-                a.prompt_id,
-                respond_rx,
-            );
+            let waiting = client.prompts.wait_for(&a.prompt_id, respond_rx);
+            spawn_approval_responder(client.clone(), session_id.to_string(), a.prompt_id, waiting);
             CoreEvent::ApprovalRequest {
                 request: cortex::approval::ApprovalRequest {
                     tool: a.tool,
@@ -286,6 +408,9 @@ pub(crate) fn convert_pb_event(
                 .collect(),
         },
         Kind::UserInputRequest(u) => {
+            if !client.prompts.first_showing(&u.prompt_id) {
+                return None;
+            }
             let (respond_tx, respond_rx) = oneshot::channel::<HashMap<String, Answer>>();
             spawn_input_responder(
                 client.clone(),
@@ -329,8 +454,17 @@ pub(crate) fn convert_pb_event(
             category: n.category,
             text: n.text,
         },
-        // This client answers its own questions; the echo says nothing new.
-        Kind::PromptResolved(_) => return None,
+        // The echo of this client's own answer says nothing new. Someone
+        // else's answer does: the question here is no longer open.
+        Kind::PromptResolved(r) => {
+            if !client.prompts.answered_elsewhere(&r.prompt_id) {
+                return None;
+            }
+            CoreEvent::SystemNotice {
+                category: PROMPT_ANSWERED_ELSEWHERE.to_string(),
+                text: r.value,
+            }
+        }
     })
 }
 
@@ -346,14 +480,19 @@ fn spawn_approval_responder(
     mut client: DaemonClient,
     session_id: String,
     prompt_id: String,
-    rx: oneshot::Receiver<cortex::approval::ApprovalDecision>,
+    waiting: Arc<WaitingApproval>,
 ) {
     tokio::spawn(async move {
         // A renderer that dropped without answering leaves the daemon with a
         // pending prompt; say nobody is there so the agent doesn't hang.
-        let decision = rx
-            .await
-            .unwrap_or(cortex::approval::ApprovalDecision::Unavailable);
+        let decision = tokio::select! {
+            biased;
+            () = waiting.answered_elsewhere.notified() => None,
+            decision = waiting.decision() => decision,
+        };
+        // Answered in another window: the daemon already has its answer.
+        let Some(decision) = decision else { return };
+        client.prompts.answering(&prompt_id);
         if let Err(e) = client
             .respond_to_prompt(&session_id, &prompt_id, decision.as_wire())
             .await
@@ -505,6 +644,105 @@ mod tests {
         w.end_own_turn();
         assert!(!w.take_external(13), "own event arriving late on Stream");
         assert!(w.take_external(14), "the next daemon-started turn");
+    }
+
+    fn asks(prompt_id: &str, seq: u64) -> PbEvent {
+        PbEvent {
+            kind: Some(PbKind::ApprovalRequest(
+                protocols::session::ApprovalRequest {
+                    prompt_id: prompt_id.into(),
+                    tool: "run_shell".into(),
+                    title: "Run a command".into(),
+                    detail: "rm -rf build".into(),
+                    session_scope: String::new(),
+                    destructive: true,
+                },
+            )),
+            event_seq: seq,
+        }
+    }
+
+    fn resolved(prompt_id: &str, value: &str) -> PbEvent {
+        pb(PbKind::PromptResolved(protocols::session::PromptResolved {
+            prompt_id: prompt_id.into(),
+            value: value.into(),
+        }))
+    }
+
+    fn shown_question(client: &DaemonClient, event: PbEvent) -> oneshot::Sender<ApprovalDecision> {
+        match convert_pb_event(event, client, "sess-1") {
+            Some(CoreEvent::ApprovalRequest { respond, .. }) => respond,
+            _ => panic!("the question reaches the renderer"),
+        }
+    }
+
+    /// The renderer finds the card another window answered by its closed
+    /// sender, so the sender must be closed by the time the notice exists.
+    #[tokio::test]
+    async fn an_answer_from_another_window_closes_the_question_and_says_what_it_was() {
+        let client = dummy_client();
+        let respond = shown_question(&client, asks("p-1", 3));
+        assert!(!respond.is_closed());
+
+        match convert_pb_event(resolved("p-1", "false"), &client, "sess-1") {
+            Some(CoreEvent::SystemNotice { category, text }) => {
+                assert_eq!(category, PROMPT_ANSWERED_ELSEWHERE);
+                assert_eq!(text, "false");
+            }
+            _ => panic!("the renderer is told"),
+        }
+        assert!(respond.is_closed(), "the card here can no longer answer");
+        assert!(
+            convert_pb_event(resolved("p-1", "false"), &client, "sess-1").is_none(),
+            "told once"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_echo_of_this_clients_own_answer_is_not_someone_elses() {
+        let client = dummy_client();
+        let respond = shown_question(&client, asks("p-1", 3));
+        respond.send(ApprovalDecision::Allow).expect("still asked");
+        // The responder gives the question up before it calls the daemon.
+        for _ in 0..200 {
+            if !client.prompts.book().waiting.contains_key("p-1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(convert_pb_event(resolved("p-1", "true"), &client, "sess-1").is_none());
+    }
+
+    /// A question open when the client attaches comes with a sequence number
+    /// the cursor is already past; a question of the client's own turn comes
+    /// on two streams. Either way it is one card.
+    #[tokio::test]
+    async fn a_question_already_waiting_is_shown_once() {
+        let client = dummy_client();
+        let w = TurnWatch::starting_at(10);
+        let waiting = asks("p-old", 7);
+        assert!(!w.take_external(waiting.event_seq), "behind the cursor");
+        assert!(w.is_question_not_shown(&waiting, &client.prompts));
+        let _respond = shown_question(&client, waiting);
+
+        let again = asks("p-old", 7);
+        assert!(!w.is_question_not_shown(&again, &client.prompts));
+        assert!(
+            convert_pb_event(again, &client, "sess-1").is_none(),
+            "a second copy is not a second card"
+        );
+
+        // Text behind the cursor stays behind it.
+        let text = PbEvent {
+            kind: Some(PbKind::TextDelta(TextDelta { text: "old".into() })),
+            event_seq: 8,
+        };
+        assert!(!w.is_question_not_shown(&text, &client.prompts));
+
+        // While a turn of this client's own runs, its questions come on that
+        // turn's stream.
+        w.begin_own_turn();
+        assert!(!w.is_question_not_shown(&asks("p-own", 12), &client.prompts));
     }
 
     #[tokio::test]

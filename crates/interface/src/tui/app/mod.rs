@@ -112,9 +112,7 @@ pub struct QueuedApproval {
     pub offers_session: bool,
 }
 
-/// What another window answered a question with, as the daemon's
-/// `prompt_resolved` event carries it to this one.
-pub(crate) const PROMPT_ANSWERED_ELSEWHERE: &str = "prompt_resolved";
+pub(crate) use crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE;
 
 pub enum AppState {
     Idle,
