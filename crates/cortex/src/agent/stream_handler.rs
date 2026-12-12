@@ -160,8 +160,8 @@ pub(super) const EMPTY_REPLY_HINT: &str =
 /// `reason` is the provider's stop label (`content_filter`, `refusal`, ...).
 pub(super) fn content_filtered_notice(reason: &str) -> String {
     format!(
-        "\n\n[The provider stopped this answer before it was complete ({reason}). \
-         Try again with different wording.]"
+        "\n\n{}{reason}). Try again with different wording.]",
+        super::silence::CONTENT_FILTERED_NOTICE_HEAD
     )
 }
 

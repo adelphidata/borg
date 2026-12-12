@@ -619,13 +619,7 @@ pub async fn execute_heartbeat_turn(
 
     let trimmed = response.trim().to_string();
 
-    // Silence-marker check first: the heartbeat protocol tells the model to
-    // ack with `HEARTBEAT_OK`/`<SILENT>` when there's nothing to report, and
-    // the zero-info phrase list below doesn't know those tokens.
-    if trimmed.is_empty()
-        || cortex::agent::silence::is_silent_autonomous(&trimmed)
-        || is_zero_info_heartbeat(&trimmed)
-    {
+    if nothing_to_deliver(&trimmed) {
         return HeartbeatResult::Skipped {
             reason: SkipReason::EmptyResponse,
         };
@@ -671,6 +665,23 @@ pub async fn execute_heartbeat_turn(
         message: trimmed,
         duration_ms,
     }
+}
+
+/// A proactive reply with nothing for anyone to read.
+///
+/// The silence markers come first: the heartbeat protocol tells the model to
+/// ack with `HEARTBEAT_OK`/`<SILENT>` when there's nothing to report, and the
+/// zero-info phrase list doesn't know those tokens. A reply the provider
+/// stopped (a refusal) counts too: all it carries is a notice telling the
+/// reader to reword, and nobody here wrote anything.
+fn nothing_to_deliver(reply: &str) -> bool {
+    if cortex::agent::silence::was_stopped_by_provider(reply) {
+        tracing::info!("Heartbeat skipped: the provider stopped the answer");
+        return true;
+    }
+    reply.is_empty()
+        || cortex::agent::silence::is_silent_autonomous(reply)
+        || is_zero_info_heartbeat(reply)
 }
 
 /// Daemon variant of `is_zero_info_heartbeat` (kept in sync with cli's copy).
@@ -1366,6 +1377,22 @@ mod tests {
         ] {
             assert!(!is_zero_info_heartbeat(msg), "expected '{msg}' real");
         }
+    }
+
+    /// A greeting or tick the provider refused is not delivered: its only
+    /// content is a notice asking the reader to reword a message they never
+    /// wrote. A real answer that quotes the phrase mid-text still goes out.
+    #[test]
+    fn a_refused_proactive_turn_has_nothing_to_deliver() {
+        let head = cortex::agent::silence::CONTENT_FILTERED_NOTICE_HEAD;
+        let notice = format!("{head}refusal). Try again with different wording.]");
+        for reply in [notice.clone(), format!("Good morn\n\n{notice}")] {
+            assert!(nothing_to_deliver(reply.trim()), "{reply}");
+        }
+        let quoted = format!("You saw {notice}\nThat happens when a provider refuses.");
+        assert!(!nothing_to_deliver(&quoted));
+        assert!(!nothing_to_deliver("Your 3pm meeting moved to 4pm."));
+        assert!(nothing_to_deliver(""));
     }
 
     #[test]
