@@ -616,6 +616,13 @@ fn split_command(command: &str) -> Option<Vec<Simple>> {
                 }
                 pending = Pending::ReadSource;
             }
+            // `#` where a word would start comments out the rest of the line,
+            // as it does for the shell. Inside a word (`$#`, `a#b`) it is text.
+            '#' if !in_word => {
+                while chars.peek().is_some_and(|next| *next != '\n') {
+                    chars.next();
+                }
+            }
             c if c.is_whitespace() => {
                 end_word!();
             }
@@ -811,13 +818,67 @@ fn is_read_only(verb: &str, args: &[String]) -> bool {
                     .iter()
                     .any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
         }
-        // awk can run commands and write files from inside its program.
-        "awk" => !args
-            .iter()
-            .any(|a| a.contains("system") || a.contains('>') || a.contains('|') || a == "-i"),
+        // awk can run commands and write files from inside its program. `||`
+        // is its "or"; a lone `|` pipes into a command.
+        "awk" => !args.iter().any(|a| {
+            a.contains("system")
+                || a.contains('>')
+                || a.replace("||", "").contains('|')
+                || a == "-i"
+        }),
         "git" => git_is_read_only(args),
         // `command -v git` asks where a program is; `command git …` runs it.
         "command" => matches!(args.first().map(String::as_str), Some("-v" | "-V")),
+        _ => reports_system_state(verb, args),
+    }
+}
+
+/// The firewall tool has no home in a standard directory.
+const MACOS_FIREWALL_TOOL: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+
+/// What a look at the machine reads: open sockets, disk encryption, pending
+/// updates, services. Most of these programs can change that state too, so
+/// only the forms that report it pass.
+fn reports_system_state(verb: &str, args: &[String]) -> bool {
+    let first = args.first().map(String::as_str);
+    match verb {
+        "lsof" | "netstat" | "system_profiler" | "who" | "w" | "last" | "groups" => true,
+        "defaults" => matches!(first, Some("read" | "read-type" | "domains" | "find")),
+        "pmset" => first == Some("-g"),
+        "sysctl" => !args.iter().any(|a| a == "-w" || a.contains('=')),
+        "scutil" => matches!(first, Some("--get" | "--dns" | "--proxy")),
+        "fdesetup" => matches!(first, Some("status" | "isactive")),
+        "csrutil" => first == Some("status"),
+        "spctl" => first == Some("--status"),
+        "softwareupdate" => {
+            first.is_some()
+                && args
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "-l" | "--list" | "--history" | "--no-scan"))
+        }
+        "diskutil" => {
+            matches!(first, Some("list" | "info"))
+                || (first == Some("apfs") && args.get(1).map(String::as_str) == Some("list"))
+        }
+        "launchctl" => matches!(first, Some("list" | "print" | "print-disabled" | "blame")),
+        "systemctl" => matches!(
+            args.iter()
+                .map(String::as_str)
+                .find(|a| !a.starts_with('-')),
+            Some(
+                "status"
+                    | "show"
+                    | "cat"
+                    | "is-active"
+                    | "is-enabled"
+                    | "is-failed"
+                    | "list-units"
+                    | "list-unit-files"
+                    | "list-timers"
+                    | "list-sockets"
+            )
+        ),
+        MACOS_FIREWALL_TOOL => first.is_some() && args.iter().all(|a| a.starts_with("--get")),
         _ => false,
     }
 }
@@ -1048,6 +1109,89 @@ mod tests {
             "echo hello \\\n  world",
         ] {
             assert!(shell(command).is_none(), "should not ask: {command}");
+        }
+    }
+
+    #[test]
+    fn looking_at_the_machine_runs_without_asking() {
+        for command in [
+            "lsof -iTCP -sTCP:LISTEN -n -P | head -40",
+            "netstat -an | grep LISTEN",
+            "fdesetup status",
+            "csrutil status",
+            "spctl --status",
+            "softwareupdate -l 2>&1 | head -40",
+            "diskutil list",
+            "diskutil apfs list | grep -E 'FileVault|Encrypted'",
+            "launchctl list | grep -i ssh",
+            "systemctl --no-pager list-units --type=service",
+            "systemctl is-enabled sshd",
+            "/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate",
+            "cat /etc/ssh/sshd_config 2>/dev/null; echo done",
+            "system_profiler SPSoftwareDataType | grep 'System Version'",
+            "defaults read /Library/Preferences/com.apple.SoftwareUpdate | grep Automatic || true",
+            "pmset -g",
+            "sysctl kern.maxfiles",
+            "scutil --get ComputerName",
+            "who; last | head -5",
+            "launchctl list | awk 'NR==1 || $3 !~ /^com\\.apple/' | head -60",
+        ] {
+            assert!(shell(command).is_none(), "should not ask: {command}");
+        }
+    }
+
+    #[test]
+    fn a_comment_is_not_a_command() {
+        for command in [
+            "# Disk encryption (FileVault)\nfdesetup status 2>/dev/null",
+            "ls -la # what is here; rm -rf /",
+            "#!/bin/sh\n# two comments\nls",
+            "echo a#b && echo $#",
+            "echo 'not # a comment' | wc -c",
+        ] {
+            assert!(shell(command).is_none(), "should not ask: {command}");
+        }
+        // A comment ends at its line. What follows it is judged.
+        for command in [
+            "# tidy up\nrm -rf build",
+            "ls # list \\\nrm x",
+            "echo \\# > out.txt",
+        ] {
+            assert!(shell(command).is_some(), "should ask: {command}");
+        }
+        let hidden = shell("# just looking\nrm -rf build").expect("asks");
+        assert!(hidden.request.destructive);
+    }
+
+    #[test]
+    fn changing_the_machine_with_the_same_programs_asks() {
+        for command in [
+            "defaults write com.apple.finder AppleShowAllFiles -bool true",
+            "defaults delete com.apple.finder",
+            "pmset sleep 0",
+            "sysctl -w kern.maxfiles=20480",
+            "sysctl kern.maxfiles=20480",
+            "scutil --set HostName box",
+            "scutil",
+            "ps aux | awk '{ print $1 | \"sh\" }'",
+            "ls | awk '$1 || 1 { print | \"sh\" }'",
+            "fdesetup enable",
+            "csrutil disable",
+            "spctl --master-disable",
+            "softwareupdate -i -a",
+            "softwareupdate",
+            "diskutil eraseDisk APFS x disk2",
+            "diskutil apfs deleteContainer disk2",
+            "launchctl unload /Library/LaunchDaemons/x.plist",
+            "launchctl",
+            "systemctl stop sshd",
+            "systemctl --now disable sshd",
+            "/usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off",
+            "/usr/libexec/ApplicationFirewall/socketfilterfw",
+            "/tmp/socketfilterfw --getglobalstate",
+            "sudo lsof -i",
+        ] {
+            assert!(shell(command).is_some(), "should ask: {command}");
         }
     }
 
