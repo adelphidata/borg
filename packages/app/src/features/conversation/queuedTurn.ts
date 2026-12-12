@@ -9,9 +9,7 @@ import type { Cell } from "./useConversation";
  * the turn ends.
  */
 export function awaitingInput(cells: readonly Cell[]): boolean {
-  return cells.some(
-    (c) => (c.kind === "shell-confirm" || c.kind === "input-request") && !c.answered,
-  );
+  return cells.some((c) => (c.kind === "approval" || c.kind === "input-request") && !c.answered);
 }
 
 /**
@@ -28,7 +26,7 @@ export function awaitingInput(cells: readonly Cell[]): boolean {
 export function retirePrompts(cells: readonly Cell[]): Cell[] {
   if (!awaitingInput(cells)) return cells as Cell[];
   return cells.map((c) =>
-    (c.kind === "shell-confirm" || c.kind === "input-request") && !c.answered
+    (c.kind === "approval" || c.kind === "input-request") && !c.answered
       ? { ...c, answered: true }
       : c,
   );

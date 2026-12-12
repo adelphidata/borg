@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { TranscriptCell } from "./index";
+import { ARM_DELAY_MS } from "./ApprovalCell";
 import { registerComposer } from "../composerFocus";
 import type { Cell } from "../useConversation";
 import { formatClock } from "../../../lib/format";
@@ -196,29 +197,75 @@ describe("TranscriptCell — other kinds", () => {
     expect(screen.getByText("done").tagName).toBe("STRONG");
   });
 
-  it("asks before running a command, and answers either way", () => {
-    const { respond } = renderCell({
-      kind: "shell-confirm",
-      promptId: "p1",
-      command: "rm -rf build",
-      answered: false,
-    });
-    expect(screen.getByText("rm -rf build")).toBeTruthy();
+  /** Renders a question and waits out the pause before its buttons answer. */
+  const renderArmed = (cell: Cell) => {
+    vi.useFakeTimers();
+    try {
+      const view = renderCell(cell);
+      act(() => void vi.advanceTimersByTime(ARM_DELAY_MS));
+      return view;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  const approval = (over: Partial<Cell & { kind: "approval" }> = {}): Cell => ({
+    kind: "approval",
+    promptId: "p1",
+    title: "Borg wants to run a command",
+    detail: "cargo test -p cortex",
+    sessionScope: "cargo test commands",
+    destructive: false,
+    answered: false,
+    ...over,
+  });
+
+  it("ignores a click that lands before the question could be read", () => {
+    // The next card appears where the last one was answered.
+    vi.useFakeTimers();
+    try {
+      const { respond } = renderCell(approval({ detail: "rm -rf build", destructive: true }));
+      fireEvent.click(screen.getByText("Allow"));
+      fireEvent.click(screen.getByText("Deny"));
+      expect(respond).not.toHaveBeenCalled();
+
+      act(() => void vi.advanceTimersByTime(ARM_DELAY_MS));
+      fireEvent.click(screen.getByText("Allow"));
+      expect(respond).toHaveBeenCalledWith("p1", "true");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks before a change, naming the action, and sends each answer", () => {
+    const { respond } = renderArmed(approval());
+    expect(screen.getByText("Borg wants to run a command")).toBeTruthy();
+    expect(screen.getByText("cargo test -p cortex")).toBeTruthy();
 
     fireEvent.click(screen.getByText("Allow"));
     expect(respond).toHaveBeenCalledWith("p1", "true");
+
+    fireEvent.click(screen.getByText("Allow cargo test commands in this chat"));
+    expect(respond).toHaveBeenCalledWith("p1", "always");
 
     fireEvent.click(screen.getByText("Deny"));
     expect(respond).toHaveBeenCalledWith("p1", "false");
   });
 
-  it("hands focus back to the composer once a command is allowed or denied", () => {
+  it("offers no standing answer for an action that is asked about every time", () => {
+    renderCell(approval({ detail: "rm -rf build", sessionScope: undefined, destructive: true }));
+    expect(screen.queryByText(/in this chat/)).toBeNull();
+    // The warning is what separates this card from an ordinary question.
+    expect(screen.getByText(/hard to undo/)).toBeTruthy();
+  });
+
+  it("hands focus back to the composer after either answer", () => {
     for (const choice of ["Allow", "Deny"]) {
       const composer = document.createElement("textarea");
       document.body.appendChild(composer);
       const unregister = registerComposer(() => composer);
       try {
-        renderCell({ kind: "shell-confirm", promptId: "p1", command: "ls", answered: false });
+        renderArmed(approval());
         fireEvent.click(screen.getByText(choice));
         expect(document.activeElement).toBe(composer);
       } finally {
@@ -229,14 +276,22 @@ describe("TranscriptCell — other kinds", () => {
     }
   });
 
-  it("drops the answer controls once the prompt is answered", () => {
-    renderCell({
-      kind: "shell-confirm",
-      promptId: "p1",
-      command: "ls",
-      answered: true,
-    });
+  it.each([
+    { answer: "true", want: "Allowed" },
+    { answer: "always", want: "Allowed, and cargo test commands for this chat" },
+    { answer: "false", want: "Denied" },
+  ])("replaces the buttons with the answer given: $want", ({ answer, want }) => {
+    renderCell(approval({ answered: true, answer }));
     expect(screen.queryByText("Allow")).toBeNull();
+    expect(screen.queryByText("Deny")).toBeNull();
+    expect(screen.getByText(want)).toBeTruthy();
+  });
+
+  it("says a question retired with its turn was never answered", () => {
+    renderCell(approval({ answered: true }));
+    expect(screen.queryByText("Allow")).toBeNull();
+    expect(screen.queryByText(/Allowed|Denied/)).toBeNull();
+    expect(screen.getByText("Not answered")).toBeTruthy();
   });
 
   it("keeps a usage cell out of the transcript when its numbers sit on a reply", () => {
@@ -436,6 +491,19 @@ describe("TranscriptCell — tool rows", () => {
     fireEvent.click(screen.getByRole("button"));
     expect(screen.getByText("Stopped")).toBeTruthy();
     expect(screen.queryByText("[tool call cancelled by user]")).toBeNull();
+    expect(dot(container).className).not.toContain("bg-alert");
+    expect(dot(container).className).not.toContain("bg-neon");
+  });
+
+  it("shows a reloaded call that was not approved as not run, without the model's instructions", () => {
+    const { container } = renderCell(
+      tool(
+        "This action needs the user's approval and nobody can give it here, so it did not run. Do not retry it or work around it.",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(screen.getByText("Needed approval")).toBeTruthy();
+    expect(screen.queryByText(/Do not retry/)).toBeNull();
     expect(dot(container).className).not.toContain("bg-alert");
     expect(dot(container).className).not.toContain("bg-neon");
   });

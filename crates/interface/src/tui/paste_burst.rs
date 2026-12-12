@@ -120,6 +120,11 @@ impl PasteBurst {
         Some(std::mem::take(&mut self.buffer))
     }
 
+    /// Whether text is held back that has not reached the composer yet.
+    pub fn has_pending(&self) -> bool {
+        self.active && !self.buffer.is_empty()
+    }
+
     /// Whether we are actively buffering a paste burst.
     #[cfg(test)]
     pub fn is_active(&self) -> bool {

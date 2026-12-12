@@ -27,6 +27,11 @@ impl Agent {
     /// Restore a session's history into this agent.
     pub fn load_session(&mut self, id: &str) -> Result<()> {
         let session = Session::load(id)?;
+        // "Allow in this chat" was said about the conversation it was said
+        // in. Loading a different one starts from nothing.
+        if session.meta.id != self.session.meta.id {
+            self.approval_grants = crate::approval::SessionGrants::default();
+        }
         self.history = session.messages.clone();
         self.session = session;
         // Goal tracking belongs to the session it was armed in; carrying it
@@ -52,6 +57,8 @@ impl Agent {
 
         self.history.clear();
         self.session = Session::new();
+        // What was allowed for the last chat is not allowed for this one.
+        self.approval_grants = crate::approval::SessionGrants::default();
         self.short_term_memory = crate::memory::short_term_memory::ShortTermMemory::new(
             self.session.meta.id.clone(),
             2000,

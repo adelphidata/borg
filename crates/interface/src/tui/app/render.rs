@@ -219,7 +219,22 @@ impl<'a> App<'a> {
         // frame, never rendered in the viewport itself.
         self.flush_branded_header_once();
 
-        let width = area.width;
+        let cells = self.pending_cells_paragraph(area.width);
+        // A question taller than the terminal is scrolled by its reader;
+        // anything else shows from its top.
+        let asking = matches!(self.state, AppState::AwaitingApproval { .. });
+        let rows = u16::try_from(cells.line_count(area.width)).unwrap_or(u16::MAX);
+        self.approval_overflow = if asking {
+            rows.saturating_sub(area.height)
+        } else {
+            0
+        };
+        self.approval_scroll = self.approval_scroll.min(self.approval_overflow);
+        frame.render_widget(cells.scroll((self.approval_scroll, 0)), area);
+    }
+
+    /// The un-flushed cells as the viewport draws them.
+    fn pending_cells_paragraph(&self, width: u16) -> Paragraph<'static> {
         let throbber_state = match &self.state {
             AppState::Streaming { .. } => Some(&self.throbber_state),
             _ => None,
@@ -240,8 +255,7 @@ impl<'a> App<'a> {
             lines.extend(cell.render(width, throbber_state));
         }
 
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, area);
+        Paragraph::new(lines).wrap(Wrap { trim: false })
     }
 
     /// Render the live streaming row (throbber + phase header + elapsed +
@@ -303,10 +317,33 @@ impl<'a> App<'a> {
         }
         let line = match &self.state {
             AppState::Streaming { .. } => unreachable!("handled above"),
-            AppState::AwaitingApproval { .. } => Line::from(vec![Span::styled(
-                format!(" {} Approval needed — press y or n", theme::BULLET),
-                theme::error_style(),
-            )]),
+            AppState::AwaitingApproval { offers_session, .. } => {
+                let keys = if *offers_session {
+                    "y, a or n"
+                } else {
+                    "y or n"
+                };
+                // Say why the keys are not answering, or that there is more
+                // of the action to read.
+                let how = if self.composer.has_draft() {
+                    format!("send or clear your message, then press {keys}")
+                } else if self.approval_overflow > self.approval_scroll {
+                    format!("↓ to read the rest, then press {keys}")
+                } else {
+                    format!("press {keys}")
+                };
+                let more = match self.queued_approvals.len() {
+                    0 => String::new(),
+                    n => format!(" ({n} more waiting)"),
+                };
+                Line::from(vec![Span::styled(
+                    format!(
+                        " {} Borg is waiting for your answer — {how}{more}",
+                        theme::BULLET
+                    ),
+                    theme::tool_style(),
+                )])
+            }
             AppState::PlanReview => Line::from(vec![Span::styled(
                 format!(" {} Plan ready — choose an action", theme::BULLET),
                 theme::tool_style(),
@@ -458,16 +495,23 @@ impl<'a> App<'a> {
                     ]
                 }
             }
-            AppState::AwaitingApproval { .. } => vec![
-                FooterHint {
-                    text: "y to approve".into(),
+            AppState::AwaitingApproval { offers_session, .. } => {
+                let mut hints = vec![FooterHint {
+                    text: "y to allow".into(),
                     priority: 100,
-                },
-                FooterHint {
+                }];
+                if *offers_session {
+                    hints.push(FooterHint {
+                        text: "a to allow for this chat".into(),
+                        priority: 90,
+                    });
+                }
+                hints.push(FooterHint {
                     text: "n to deny".into(),
                     priority: 100,
-                },
-            ],
+                });
+                hints
+            }
             AppState::PlanReview => vec![
                 FooterHint {
                     text: "shift+tab: cycle".into(),
@@ -670,7 +714,18 @@ impl<'a> App<'a> {
         let status = self.desired_status_height();
         let queue = self.compute_queue_preview_height(terminal_size.width);
         let footer: u16 = 1;
-        let pending = self.cells.len().saturating_sub(self.cells_emitted) as u16;
+        // A streaming reply gets a short preview and scrolls up as it settles.
+        // A question is answered from what is on screen, so its card gets the
+        // rows it takes, up to everything the chrome leaves free.
+        let asking = matches!(self.state, AppState::AwaitingApproval { .. });
+        let pending = if asking {
+            let rows = self
+                .pending_cells_paragraph(terminal_size.width)
+                .line_count(terminal_size.width);
+            u16::try_from(rows).unwrap_or(u16::MAX)
+        } else {
+            self.cells.len().saturating_sub(self.cells_emitted) as u16
+        };
         // Reserve viewport rows for the slash-command popup so it can render
         // its full slate above the composer. Without this, `popup_rect_above`
         // sees only ~1 row of slack and clips the popup to a single entry.
@@ -687,7 +742,11 @@ impl<'a> App<'a> {
             .saturating_add(if terminal_size.width < 56 { 0 } else { footer })
             .saturating_add(popup_rows);
         let available_tail = terminal_size.height.saturating_sub(chrome).max(1);
-        let max_tail = (terminal_size.height / 2).max(1).min(available_tail);
+        let max_tail = if asking {
+            available_tail
+        } else {
+            (terminal_size.height / 2).max(1).min(available_tail)
+        };
         let min_tail = if available_tail >= 3 { 3 } else { 1 };
         let tail = pending.min(max_tail).max(min_tail);
         let total = chrome.saturating_add(tail);
@@ -794,17 +853,21 @@ impl<'a> App<'a> {
     fn is_cell_stable(&self, idx: usize) -> bool {
         use super::super::history::{ApprovalStatus, HistoryCell};
         match &self.cells[idx] {
-            // A pending ShellApproval is resolved in place (via `last_mut`)
+            // A pending Approval is resolved in place (via `last_mut`)
             // by the approval key handler; flushing it early would freeze
             // "[y/N]" in scrollback with the resolution never shown.
-            HistoryCell::ShellApproval { status, .. } => !matches!(status, ApprovalStatus::Pending),
+            HistoryCell::Approval { status, .. } => !matches!(status, ApprovalStatus::Pending),
             // Thinking cells accept further deltas until the response they
             // belong to asks for a tool: after that, deltas go to the next
             // response's own cells (`handle_event_thinking_delta` only looks
-            // at the last two cells), so the cell is history.
-            HistoryCell::Thinking { .. } => self.cells[idx + 1..]
-                .iter()
-                .any(|c| matches!(c, HistoryCell::ToolStart { .. })),
+            // at the last two cells), so the cell is history. A question about
+            // the tool is the same signal, and it arrives first.
+            HistoryCell::Thinking { .. } => self.cells[idx + 1..].iter().any(|c| {
+                matches!(
+                    c,
+                    HistoryCell::ToolStart { .. } | HistoryCell::Approval { .. }
+                )
+            }),
             // An open ToolStart can still be mutated by a later ToolResult.
             HistoryCell::ToolStart { completed, .. } => *completed,
             // ToolStreaming is bound to its preceding open ToolStart and is
@@ -1184,13 +1247,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_shell_approval_blocks_flush() {
+    fn pending_approval_blocks_flush() {
         // A pending approval cell is resolved in place via `last_mut`;
         // flushing it (or letting later cells leapfrog it) would freeze
         // "[y/N]" in scrollback with the resolution never rendered.
         let mut app = make_app();
-        app.cells.push(HistoryCell::ShellApproval {
-            command: "ls".into(),
+        app.cells.push(HistoryCell::Approval {
+            request: cortex::approval::ApprovalRequest {
+                tool: "run_shell".into(),
+                title: "Borg wants to run a command".into(),
+                detail: "touch x".into(),
+                session_scope: None,
+                destructive: false,
+            },
             status: super::super::super::history::ApprovalStatus::Pending,
         });
         app.cells.push(HistoryCell::Heartbeat { text: "hb".into() });

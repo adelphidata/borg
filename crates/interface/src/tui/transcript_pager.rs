@@ -106,8 +106,9 @@ fn cell_fingerprint(cell: &HistoryCell) -> u64 {
             args_json.hash(&mut h);
             collapsed.hash(&mut h);
         }
-        HistoryCell::ShellApproval { command, status } => {
-            command.hash(&mut h);
+        HistoryCell::Approval { request, status } => {
+            request.title.hash(&mut h);
+            request.detail.hash(&mut h);
             std::mem::discriminant(status).hash(&mut h);
         }
         HistoryCell::Card { lines } => {

@@ -174,6 +174,52 @@ async fn private_ipv4_mapped_ipv6_blocked_by_default() {
     }
 }
 
+/// Spec: a NAT64 address reaches the v4 address inside it, so it gets that
+/// address's verdict. A public one stays open: on an IPv6-only network DNS64
+/// gives every v4-only site an address of this form.
+#[tokio::test]
+async fn nat64_addresses_get_the_verdict_of_the_v4_address_they_reach() {
+    for (url, want) in [
+        ("http://[64:ff9b::a9fe:a9fe]/", Some("ssrf_blocked_ip")), // 169.254.169.254
+        ("http://[64:ff9b::10.0.0.1]/", Some("private_ip")),
+        ("http://[64:ff9b::127.0.0.1]/", Some("private_ip")),
+        ("http://[64:ff9b:1::10.0.0.1]/", Some("private_ip")), // local-use prefix
+        ("http://[64:ff9b::93.184.216.34]/", None),
+    ] {
+        let rule = match classify(url, &cfg_default()).await {
+            ClassifyOutcome::Block { rule, .. } => Some(rule),
+            ClassifyOutcome::Allow { .. } => None,
+            other => panic!("{url}: unexpected {other:?}"),
+        };
+        assert_eq!(rule.as_deref(), want, "{url}");
+    }
+}
+
+/// Spec: `allow_private_urls` never opens cloud metadata, wherever the local
+/// NAT64 prefix length puts the v4 address (RFC 6052, section 2.2).
+#[test]
+fn local_nat64_never_reaches_metadata() {
+    for ip in [
+        "64:ff9b:1:a9fe:a9:fe00::",   // /48
+        "64:ff9b:1:a9:fe:a9fe::",     // /56
+        "64:ff9b:1:0:a9:fea9:fe00:0", // /64
+        "64:ff9b:1::169.254.169.254", // /96
+    ] {
+        let ip: std::net::IpAddr = ip.parse().expect("ip");
+        assert!(ssrf::is_always_blocked_ip(&ip), "{ip}");
+    }
+    let lan: std::net::IpAddr = "64:ff9b:1::10.0.0.1".parse().expect("ip");
+    assert!(!ssrf::is_always_blocked_ip(&lan));
+}
+
+#[test]
+fn ipv4_compatible_loopback_is_private() {
+    for (ip, want) in [("::127.0.0.1", true), ("::1", true), ("::8.8.8.8", false)] {
+        let ip: std::net::IpAddr = ip.parse().expect("ip");
+        assert_eq!(is_private_class(&ip), want, "{ip}");
+    }
+}
+
 // Private-IP toggle behavior
 
 #[tokio::test]

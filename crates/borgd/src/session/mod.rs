@@ -250,12 +250,41 @@ impl SessionHost {
         self.inner.buffer.push(evt)
     }
 
-    /// Route a `RespondToPrompt` reply through the prompt registry.
+    /// Route a `RespondToPrompt` reply through the prompt registry, and tell
+    /// every subscriber the question is settled: the window that answered is
+    /// not the only one showing it.
     pub fn respond_to_prompt(&self, prompt_id: &str, value: &str) -> Result<()> {
-        self.inner
+        use protocols::session::{agent_event::Kind, AgentEvent, PromptResolved};
+        let answer = self
+            .inner
             .prompts
             .respond(prompt_id, value)
-            .map_err(|e| anyhow!(e))
+            .map_err(|e| anyhow!(e))?;
+        self.inner.buffer.push(AgentEvent {
+            event_seq: 0,
+            kind: Some(Kind::PromptResolved(PromptResolved {
+                prompt_id: prompt_id.to_string(),
+                value: answer.to_string(),
+            })),
+        });
+        Ok(())
+    }
+
+    /// True while the turn is parked on a question to the person: it will
+    /// not move until someone answers or stops it.
+    pub fn awaiting_answer(&self) -> bool {
+        self.inner.prompts.any_open()
+    }
+
+    /// The questions still waiting for an answer that a subscriber resuming
+    /// from `since` would not get from [`replay_since`](Self::replay_since).
+    /// A client that opens the conversation while the turn is parked on a
+    /// question starts its cursor past it, and without this the turn waits on
+    /// buttons nobody can see.
+    pub fn open_prompts_through(&self, since: u64) -> Vec<protocols::session::AgentEvent> {
+        self.inner.buffer.find_through(since, |event| {
+            convert::prompt_id(event).is_some_and(|id| self.inner.prompts.is_open(id))
+        })
     }
 
     /// Cancel the in-flight turn (if any). No-op when between turns.
@@ -511,6 +540,11 @@ impl SessionHost {
                     inner_fwd.buffer.push(proto);
                 }
             }
+            // A question still open now came from a helper agent that asked
+            // through this turn and is still waiting. Every window retires
+            // the turn's cards when it ends, so nobody could answer it:
+            // dropping it tells the helper that, instead of leaving it parked.
+            inner_fwd.prompts.clear();
             // Turn fully streamed → session is idle again. This MUST remain the
             // FINAL statement of the forwarder: the next turn's `start_turn`
             // awaits this task (`prior.await`) before it sets `busy = true`, so
@@ -923,7 +957,12 @@ impl SessionRegistry {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.values().filter(|e| e.host.is_busy()).count()
+                // A turn parked on a question will not settle by waiting, and
+                // nobody answers a daemon that is stopping.
+                guard
+                    .values()
+                    .filter(|e| e.host.is_busy() && !e.host.awaiting_answer())
+                    .count()
             };
             if busy == 0 {
                 break;
@@ -1019,12 +1058,25 @@ mod tests {
 
     /// Stub backend: emits N TextDelta events then TurnComplete, sleeping
     /// `step_delay` between each so cancellation tests can interrupt.
+    /// A delta of this text asks for approval instead, and waits for the
+    /// answer or for the turn to be stopped.
+    const ASKS: &str = "\u{0}ask";
+    /// A delta of this text asks the way a helper agent does: through the
+    /// turn, without the turn waiting for the answer.
+    const HELPER_ASKS: &str = "\u{0}helper-ask";
+
     struct StubBackend {
         id: String,
         deltas: Vec<String>,
         step_delay: Duration,
         close_calls: Arc<AtomicUsize>,
         append_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The helper's end of a question asked with [`HELPER_ASKS`].
+        helper_answer: Arc<
+            std::sync::Mutex<
+                Option<tokio::sync::oneshot::Receiver<cortex::approval::ApprovalDecision>>,
+            >,
+        >,
     }
 
     #[async_trait]
@@ -1038,6 +1090,42 @@ mod tests {
             _text_file_bridge: Option<Arc<dyn cortex::execution_context::TextFileBridge>>,
         ) {
             for d in &self.deltas {
+                if d == HELPER_ASKS {
+                    let (respond, answer) = tokio::sync::oneshot::channel();
+                    let request = cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "touch x".into(),
+                        session_scope: None,
+                        destructive: false,
+                    };
+                    let _ = event_tx
+                        .send(AgentEvent::ApprovalRequest { request, respond })
+                        .await;
+                    *self.helper_answer.lock().unwrap() = Some(answer);
+                    continue;
+                }
+                if d == ASKS {
+                    let (respond, answer) = tokio::sync::oneshot::channel();
+                    let request = cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "mkdir notes".into(),
+                        session_scope: None,
+                        destructive: false,
+                    };
+                    let _ = event_tx
+                        .send(AgentEvent::ApprovalRequest { request, respond })
+                        .await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            let _ = event_tx.send(AgentEvent::Error("cancelled".into())).await;
+                            return;
+                        }
+                        _ = answer => {}
+                    }
+                    continue;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         let _ = event_tx.send(AgentEvent::Error("cancelled".into())).await;
@@ -1078,6 +1166,7 @@ mod tests {
             step_delay: Duration::from_millis(delay_ms),
             close_calls: Arc::new(AtomicUsize::new(0)),
             append_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            helper_answer: Arc::default(),
         })
     }
 
@@ -1892,6 +1981,134 @@ mod tests {
             "over-ceiling turn must be cancelled (tail-persisting path), got {:?}",
             last.kind
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_sit_out_the_drain_for_a_turn_parked_on_a_question() {
+        // A turn waiting for a person's answer never settles on its own.
+        // Counted as work in flight, it made every stop with a question on
+        // screen take the whole drain ceiling.
+        let registry = SessionRegistry::new();
+        let backend = stub("s-shutdown-parked", &[ASKS, "after"], 1);
+        let close_calls = backend.close_calls.clone();
+        let host = SessionHost::new(backend);
+        let mut rx = host.subscribe();
+        registry.insert(host.clone());
+        host.start_turn("go".into(), Vec::new(), None, None).await;
+        loop {
+            let evt = rx.recv().await.expect("the question arrives");
+            if matches!(evt.kind, Some(Kind::ApprovalRequest(_))) {
+                break;
+            }
+        }
+        assert!(host.is_busy() && host.awaiting_answer());
+
+        let started = std::time::Instant::now();
+        let closed = registry
+            .shutdown_close_all(Duration::from_secs(30), Duration::from_millis(10))
+            .await;
+
+        assert_eq!(closed, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a parked turn held shutdown for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1, "backend finalized");
+        let evts = drain_until_terminal(&mut rx).await;
+        assert!(
+            matches!(&evts.last().expect("an event").kind, Some(Kind::Error(e)) if e.message == "cancelled"),
+            "the parked turn is stopped, not answered for the person"
+        );
+    }
+
+    /// Runs a turn that asks for approval through the bridge a channel or a
+    /// scheduled run gets, and returns what that surface was sent.
+    async fn bridged_turn_that_asks(host: &SessionHost) -> Vec<cortex::agent::AgentEvent> {
+        let sub = host.subscribe();
+        let (_cancel, baseline) = host.start_turn("go".into(), Vec::new(), None, None).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(executor::bridge_turn(host.clone(), sub, baseline, tx));
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            seen.push(event);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn an_approval_no_window_can_show_is_answered_nobody_here() {
+        // A channel message or a scheduled run: the turn used to sit on the
+        // question until a timeout ended it with no reply.
+        let host = SessionHost::new(stub("s-unwatched", &[ASKS, "after"], 1));
+
+        let seen = bridged_turn_that_asks(&host).await;
+
+        assert!(
+            matches!(seen.last(), Some(cortex::agent::AgentEvent::TurnComplete)),
+            "the turn went on to its end ({} events)",
+            seen.len()
+        );
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                cortex::agent::AgentEvent::SystemNotice { category, text }
+                    if category == convert::PROMPT_REQUEST_APPROVAL && text == "mkdir notes"
+            )),
+            "the surface still hears what was asked"
+        );
+        let answers: Vec<String> = host
+            .replay_since(0)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                Some(Kind::PromptResolved(resolved)) => Some(resolved.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, ["unavailable"], "not allowed, not denied");
+    }
+
+    #[tokio::test]
+    async fn a_helpers_question_does_not_outlive_the_turn_that_carried_it() {
+        // The helper asked a moment before the turn finished. Windows retire
+        // the card with the turn, so an open prompt would park the helper for
+        // as long as the conversation stays loaded.
+        let backend = stub("s-helper-asks", &[HELPER_ASKS, "done"], 1);
+        let helper_answer = backend.helper_answer.clone();
+        let host = SessionHost::new(backend);
+        let mut window = host.subscribe();
+        host.start_turn("go".into(), Vec::new(), None, None).await;
+        let events = drain_until_terminal(&mut window).await;
+        assert!(matches!(
+            &events.last().expect("an event").kind,
+            Some(Kind::TurnComplete(_))
+        ));
+
+        let answer = helper_answer.lock().unwrap().take().expect("it asked");
+        let told = tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("the helper is not left waiting");
+        assert!(told.is_err(), "nobody answered for the person");
+        assert!(!host.awaiting_answer());
+    }
+
+    #[tokio::test]
+    async fn an_approval_a_window_can_show_is_left_for_the_person() {
+        let host = SessionHost::new(stub("s-watched", &[ASKS, "after"], 1));
+        let _window = host.subscribe();
+
+        let seen = bridged_turn_that_asks(&host).await;
+
+        assert!(host.awaiting_answer(), "the question is still open");
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, cortex::agent::AgentEvent::TurnComplete)),
+            "the turn ended without an answer"
+        );
+        host.cancel_turn().await;
     }
 
     #[tokio::test]

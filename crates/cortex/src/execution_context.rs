@@ -153,6 +153,25 @@ impl ExecutionContext {
         }
     }
 
+    /// This context with its working directory moved to `dir`, an existing
+    /// directory. Everything that bounds it stays as it is, so a
+    /// workspace-confined context refuses a `dir` outside its root.
+    pub fn in_dir(&self, dir: &Path) -> Result<Self> {
+        let dir = dir
+            .canonicalize()
+            .with_context(|| format!("{} cannot be opened", dir.display()))?;
+        if self.enforce_workspace_root && !path_within_root(&dir, &self.workspace_root) {
+            bail!(
+                "{} is outside the workspace {}",
+                dir.display(),
+                self.workspace_root.display()
+            );
+        }
+        let mut moved = self.clone();
+        moved.workspace_cwd = dir;
+        Ok(moved)
+    }
+
     /// Attach an optional IDE-backed text-file bridge.
     pub fn with_text_file_bridge(mut self, bridge: Option<Arc<dyn TextFileBridge>>) -> Self {
         self.text_file_bridge = bridge;

@@ -287,6 +287,13 @@ pub struct SecurityConfig {
     /// always allowed; the user can edit the files themselves.
     #[serde(default)]
     pub allow_instruction_writes: bool,
+    /// Stop and ask the person before a tool call that writes, deletes or
+    /// updates: a shell command that is not read-only, a file change, a click
+    /// in the browser. Reading never asks. On by default. Off restores the
+    /// earlier behaviour, where every allowed action runs at once and the
+    /// sandbox and deny list are the only gate. See `crate::approval`.
+    #[serde(default = "default_ask_before_changes")]
+    pub ask_before_changes: bool,
     /// Base64-encoded Ed25519 public keys trusted to sign WASM plugin
     /// manifests. `borg plugin install` rejects any package whose publisher
     /// key is not in this list. Empty by default — operators must opt in.
@@ -319,6 +326,10 @@ fn default_gateway_action_limits() -> crate::rate_guard::ActionLimits {
 }
 
 fn default_output_redaction() -> bool {
+    true
+}
+
+fn default_ask_before_changes() -> bool {
     true
 }
 
@@ -380,6 +391,7 @@ impl Default for SecurityConfig {
             scheduled_command_sandbox: false,
             emergency_paused: false,
             allow_instruction_writes: false,
+            ask_before_changes: true,
             trusted_publisher_keys: Vec::new(),
             deprecated_publisher_keys: Vec::new(),
         }
@@ -405,6 +417,24 @@ mod tests {
             assert_eq!(VerifierKind::from_str(mixed).unwrap(), kind);
         }
         assert!(VerifierKind::from_str("nope").is_err());
+    }
+
+    #[test]
+    fn asking_before_changes_is_on_unless_someone_turns_it_off() {
+        // An install that predates the setting has no value stored for it,
+        // and must come up asking rather than acting on its own.
+        assert!(SecurityConfig::default().ask_before_changes);
+        let stored_before_the_setting: SecurityConfig = serde_json::from_str("{}").unwrap();
+        assert!(stored_before_the_setting.ask_before_changes);
+
+        let mut config = crate::config::Config::default();
+        config
+            .apply_setting("security.ask_before_changes", "false")
+            .unwrap();
+        assert!(!config.security.ask_before_changes);
+        assert!(config
+            .apply_setting("security.ask_before_changes", "sometimes")
+            .is_err());
     }
 
     #[test]

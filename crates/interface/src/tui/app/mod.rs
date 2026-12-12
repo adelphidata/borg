@@ -100,6 +100,35 @@ pub(super) trait PopupHandler {
     }
 }
 
+/// How long a new approval question ignores keys. The next question follows
+/// the last within a moment, and a second `y` meant for the first would
+/// otherwise allow a command nobody has read.
+pub(crate) const APPROVAL_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// How long an answer key waits before it counts. `y`, `a` and `n` are also
+/// the first letters of "you", "actually" and "no, wait": a second letter
+/// inside this window means the person is writing a message, and the first
+/// letter belongs to it. Without the wait, the `a` of a sentence allowed a
+/// whole kind of command for the rest of the chat.
+pub(crate) const APPROVAL_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// An answer key pressed a moment ago.
+pub struct ApprovalChoice {
+    /// The key as typed, so it can start a message if more letters follow.
+    pub key: char,
+    pub decision: cortex::approval::ApprovalDecision,
+    pub settles_at: Instant,
+}
+
+/// A question that arrived while another was on screen. Two helper agents
+/// can each want a change at the same moment; they are answered in turn.
+pub struct QueuedApproval {
+    pub respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
+    pub offers_session: bool,
+}
+
+pub(crate) use crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE;
+
 pub enum AppState {
     Idle,
     // Live header/details shown beside the elapsed clock live on `App` as
@@ -110,7 +139,14 @@ pub enum AppState {
         start: Instant,
     },
     AwaitingApproval {
-        respond: Option<oneshot::Sender<bool>>,
+        respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
+        /// The request offers "allow for this chat", so `a` is a valid key.
+        offers_session: bool,
+        /// Keys before this moment are ignored (see [`APPROVAL_ARM_DELAY`]).
+        answerable_at: Instant,
+        /// An answer key that was pressed and is not acted on yet (see
+        /// [`APPROVAL_SETTLE_DELAY`]).
+        choice: Option<ApprovalChoice>,
     },
     PlanReview,
     /// Full-screen transcript pager open (Ctrl+T). All keys route to the pager.
@@ -565,6 +601,13 @@ pub struct App<'a> {
     pub last_prompt_tokens: u64,
     /// Messages queued by Enter during streaming, auto-submitted FIFO on turn complete
     pub queued_messages: VecDeque<QueuedMessage>,
+    /// Questions waiting behind the one on screen, oldest first.
+    pub queued_approvals: VecDeque<QueuedApproval>,
+    /// Rows the open approval card is scrolled by, when it is taller than
+    /// the terminal.
+    pub approval_scroll: u16,
+    /// Rows of the open approval card that do not fit, as of the last draw.
+    pub approval_overflow: u16,
     /// Whether the last agent turn ended with an error (pauses queue drain)
     pub last_turn_errored: bool,
     /// Whether the "[queue paused]" message has already been shown (prevents duplicates)
@@ -719,6 +762,9 @@ impl<'a> App<'a> {
             session_completion_tokens: 0,
             last_prompt_tokens: 0,
             queued_messages: VecDeque::new(),
+            queued_approvals: VecDeque::new(),
+            approval_scroll: 0,
+            approval_overflow: 0,
             last_turn_errored: false,
             queue_pause_notified: false,
             pending_notification: None,

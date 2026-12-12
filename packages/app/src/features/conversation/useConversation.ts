@@ -135,10 +135,25 @@ type CellBody =
     }
   | { kind: "error"; text: string }
   | {
-      kind: "shell-confirm";
+      /** The agent stopped before an action that changes something. */
+      kind: "approval";
       promptId: string;
-      command: string;
+      /** One sentence naming the action: "Borg wants to run a command". */
+      title: string;
+      /** The action itself: the command, or one line per file changed. */
+      detail: string;
+      /** What "allow in this chat" would cover; absent when it is not offered. */
+      sessionScope?: string;
+      /** The action can delete data or is otherwise hard to take back. */
+      destructive: boolean;
       answered: boolean;
+      /** The reply given, from any window; absent when the prompt was retired unanswered. */
+      answer?: string;
+      /**
+       * `answer` is this window's reply and the daemon has not said yet that
+       * it was the one applied. Another window's can get there first.
+       */
+      unconfirmed?: boolean;
     }
   | {
       kind: "input-request";
@@ -263,6 +278,20 @@ function endsReconnecting(event: sessionPb.AgentEvent): boolean {
   );
 }
 
+type PromptCell = Cell & { kind: "approval" | "input-request" };
+
+function isPrompt(cell: Cell): cell is PromptCell {
+  return cell.kind === "approval" || cell.kind === "input-request";
+}
+
+/**
+ * The daemon sends a question that still waits again to a client that
+ * attaches, so the one already on screen arrives a second time on a redial.
+ */
+function hasPrompt(cells: readonly Cell[], promptId: string): boolean {
+  return cells.some((c) => isPrompt(c) && c.promptId === promptId);
+}
+
 /**
  * Folds one streamed AgentEvent into the transcript. Exported for tests.
  *
@@ -273,6 +302,21 @@ export function reduceEvent(
   event: sessionPb.AgentEvent,
   now = Date.now(),
 ): Cell[] {
+  // An answer says nothing about the reply in progress, so it touches only
+  // the card it settles. The daemon's word is the answer that was applied:
+  // it replaces what this window marked the card with when it replied, since
+  // another window's reply can arrive a moment before this one's.
+  if (event.promptResolved) {
+    const { promptId, value } = event.promptResolved;
+    const answer = value || undefined;
+    return transcript.map((c) => {
+      if (!isPrompt(c) || c.promptId !== promptId) return c;
+      if (c.kind !== "approval") return c.answered ? c : { ...c, answered: true };
+      if (c.answered && !c.unconfirmed && c.answer === answer) return c;
+      const { unconfirmed: _, ...card } = c;
+      return { ...card, answered: true, answer };
+    });
+  }
   // A retry notice describes a wait, so it lasts only as long as the wait does.
   const cells = endsReconnecting(event) ? dropReconnecting(transcript) : transcript;
   if (event.thinkingDelta) return appendThinking(cells, event.thinkingDelta.text, now);
@@ -363,18 +407,25 @@ export function reduceEvent(
     }
     return [...base, { kind: "sub-agent", agentId, nickname, status }];
   }
-  if (event.shellConfirmation) {
+  if (event.approvalRequest) {
+    const { promptId, title, detail, sessionScope, destructive } = event.approvalRequest;
+    if (hasPrompt(base, promptId)) return base;
     return [
       ...base,
       {
-        kind: "shell-confirm",
-        promptId: event.shellConfirmation.promptId,
-        command: event.shellConfirmation.command,
+        kind: "approval",
+        promptId,
+        // A daemon older than the title field still names the action.
+        title: title || "Borg wants to make a change",
+        detail,
+        sessionScope: sessionScope || undefined,
+        destructive,
         answered: false,
       },
     ];
   }
   if (event.userInputRequest) {
+    if (hasPrompt(base, event.userInputRequest.promptId)) return base;
     return [
       ...base,
       {
@@ -1247,9 +1298,18 @@ export function useConversation(target: string | undefined): Conversation {
   const cancelMutation = useMutation((borg) =>
     sessionId ? borg.session.cancel({ sessionId }) : Promise.resolve(undefined),
   );
-  const respondMutation = useMutation((borg, vars: { promptId: string; value: string }) =>
-    sessionId ? borg.session.respondToPrompt({ sessionId, ...vars }) : Promise.resolve(undefined),
-  );
+  const respondMutation = useMutation(async (borg, vars: { promptId: string; value: string }) => {
+    if (!sessionId) return "sent" as const;
+    try {
+      await borg.session.respondToPrompt({ sessionId, ...vars });
+      return "sent" as const;
+    } catch (e) {
+      // The question was settled before this reply arrived: answered in
+      // another window, or its turn ended. Not a failure of this window's.
+      if (asBorgError(e).code === GrpcStatus.FailedPrecondition) return "gone" as const;
+      throw e;
+    }
+  });
 
   const steer = useCallback(
     async (text: string) => {
@@ -1364,13 +1424,28 @@ export function useConversation(target: string | undefined): Conversation {
   const respond = useCallback(
     (promptId: string, value: string) => {
       setCells((prev) =>
-        prev.map((c) =>
-          (c.kind === "shell-confirm" || c.kind === "input-request") && c.promptId === promptId
-            ? { ...c, answered: true }
-            : c,
-        ),
+        prev.map((c) => {
+          if (c.kind === "approval" && c.promptId === promptId)
+            return { ...c, answered: true, answer: value, unconfirmed: true };
+          if (c.kind === "input-request" && c.promptId === promptId)
+            return { ...c, answered: true };
+          return c;
+        }),
       );
-      void respondMutation.run({ promptId, value });
+      void respondMutation.run({ promptId, value }).then((outcome) => {
+        if (outcome === "sent") return;
+        // The reply was not applied, so the card must not go on saying it
+        // was. One the daemon has since settled already shows what happened.
+        setCells((prev) =>
+          prev.map((c) => {
+            if (c.kind !== "approval" || c.promptId !== promptId || !c.unconfirmed) return c;
+            const { unconfirmed: _, answer: __, ...card } = c;
+            // Settled without this reply: nothing left to answer. Never
+            // delivered: the question is still open, so the buttons return.
+            return { ...card, answered: outcome === "gone" };
+          }),
+        );
+      });
     },
     [respondMutation.run],
   );

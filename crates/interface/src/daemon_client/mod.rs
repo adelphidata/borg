@@ -18,6 +18,7 @@ mod event_stream;
 pub use connect::{connect, connect_default, default_socket_path, keychain, SOCKET_POLL_INTERVAL};
 pub use event_stream::{
     forward_event_stream, spawn_event_adapter, watch_external_turns, TurnWatch,
+    PROMPT_ANSWERED_ELSEWHERE,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -110,6 +111,8 @@ pub struct DaemonClient {
     admin: AdminClient<Channel>,
     status: StatusClient<Channel>,
     pki: PkiClient<Channel>,
+    /// Questions this connection is showing, shared by its clones.
+    pub(crate) prompts: event_stream::OpenPrompts,
 }
 
 #[async_trait]
@@ -240,6 +243,7 @@ impl DaemonClient {
             admin: AdminClient::new(channel.clone()).max_decoding_message_size(MAX_REPLY_BYTES),
             status: StatusClient::new(channel.clone()).max_decoding_message_size(MAX_REPLY_BYTES),
             pki: PkiClient::new(channel).max_decoding_message_size(MAX_REPLY_BYTES),
+            prompts: event_stream::OpenPrompts::default(),
         }
     }
 
@@ -682,8 +686,8 @@ rpc_wrappers! {
             session_id: session_id.to_string(),
         });
 
-    /// Reply to a `ShellConfirmation` or `UserInputRequest`. The `value` is
-    /// `"true"`/`"false"` (or `"yes"`/`"no"`) for confirmations, free-form
+    /// Reply to an `ApprovalRequest` or `UserInputRequest`. The `value` is
+    /// `"true"`, `"always"` or `"false"` for approvals, free-form
     /// text for user-input requests.
     session fn respond_to_prompt(session_id: &str, prompt_id: &str, value: &str) =
         respond_to_prompt("Session.RespondToPrompt", PromptResponse {

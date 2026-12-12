@@ -40,11 +40,15 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::process_registry::ProcessGuard;
 #[cfg(unix)]
-use crate::util::process_tree::signal_group;
+use crate::util::process_tree::{group_exists, pid_is_running, signal_group};
 
 /// Grace period between SIGTERM and SIGKILL when terminating a session, giving
 /// the process tree a chance to run its own cleanup before the hard kill.
 const KILL_GRACE: Duration = Duration::from_millis(300);
+
+/// How often to look, within [`KILL_GRACE`], whether the group is gone.
+#[cfg(unix)]
+const KILL_POLL: Duration = Duration::from_millis(10);
 
 /// Most sessions one daemon keeps alive at once. Each is a live shell plus a
 /// drain task and an output buffer; a model that starts sessions and never
@@ -504,8 +508,9 @@ fn exit_note(id: &str, status: std::process::ExitStatus) -> String {
 ///
 /// On Unix the child leads its own process group (it is made a session
 /// leader at spawn), so we signal the entire group: SIGTERM, a short grace period for
-/// the tree to clean up, then SIGKILL if anything is still alive. Without the
-/// group signal, a bare child kill would orphan whatever the shell spawned.
+/// the tree to clean up, then SIGKILL if anything is still alive, the shell
+/// itself or a process it started. Without the group signal, a bare child kill
+/// would orphan whatever the shell spawned.
 /// This is best-effort against cooperative descendants: a child that calls
 /// `setsid()`/`setpgid()` to leave the group escapes the signal.
 async fn terminate_child(child: &mut Child, pid: Option<u32>) {
@@ -513,12 +518,31 @@ async fn terminate_child(child: &mut Child, pid: Option<u32>) {
     let _ = pid;
     #[cfg(unix)]
     if let Some(pid) = pid {
+        // An earlier poll may have reaped the shell. Its pid is then free for
+        // the kernel to hand out, but only once no process is left in the
+        // group: a live process with that pid means the group is someone
+        // else's, and nothing of this session remains.
+        if child.id().is_none() && pid_is_running(pid) {
+            tracing::debug!(pid, "shell_session: pid reused after exit; not signalling");
+            return;
+        }
         let pgid = pid as i32;
+        let deadline = tokio::time::Instant::now() + KILL_GRACE;
         signal_group(pgid, libc::SIGTERM);
-        if tokio::time::timeout(KILL_GRACE, child.wait())
+        if tokio::time::timeout_at(deadline, child.wait())
             .await
-            .is_err()
+            .is_ok()
         {
+            // The shell is gone, but what it started may have ignored the
+            // SIGTERM. Give that the rest of the grace period, then kill it.
+            while group_exists(pgid) {
+                if tokio::time::Instant::now() >= deadline {
+                    signal_group(pgid, libc::SIGKILL);
+                    break;
+                }
+                tokio::time::sleep(KILL_POLL).await;
+            }
+        } else {
             // Still running after the grace period — hard-kill the group, and
             // also SIGKILL the direct child by PID. The direct kill is the
             // backstop if the child wasn't a group leader (then the group
@@ -1290,6 +1314,59 @@ mod tests {
             crate::util::process_tree::wait_for_pid_exit(gpid).await,
             "descendant pid {gpid} survived session kill — process group leaked"
         );
+    }
+
+    /// The shell exits on SIGTERM but the process it started ignores it. The
+    /// kill must still end that process, not stop at the shell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_ends_a_descendant_that_ignores_sigterm() {
+        let reg = ShellSessionRegistry::new();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            // Prints its pid only once the trap is set; `exec` keeps both.
+            .arg("(trap '' TERM; exec sh -c 'echo $$; exec sleep 300') & wait")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::util::process_tree::spawn_in_own_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn sh");
+        let id = reg.register(child, None, TEST_CAP, None).expect("register");
+
+        let out = poll_until(&reg, &id, "\n").await;
+        let pid: i32 = out
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("expected a descendant pid, got {out:?}"));
+
+        reg.kill(&id, None).await.expect("kill");
+
+        assert!(
+            crate::util::process_tree::wait_for_pid_exit(pid).await,
+            "descendant pid {pid} ignored SIGTERM and survived the session kill"
+        );
+    }
+
+    /// A shell reaped by an earlier poll has given its pid back. When another
+    /// process has it by the time of the kill, that process must live.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kill_spares_a_process_that_took_over_the_pid() {
+        let mut exited = Command::new("true").spawn().expect("spawn true");
+        exited.wait().await.expect("reap");
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("300").kill_on_drop(true);
+        crate::util::process_tree::spawn_in_own_group(&mut cmd);
+        let mut stranger = cmd.spawn().expect("spawn sleep");
+
+        terminate_child(&mut exited, stranger.id()).await;
+
+        // A signal sent by the call above would show within this time.
+        let ended = tokio::time::timeout(KILL_GRACE, stranger.wait()).await;
+        assert!(ended.is_err(), "an unrelated process was ended: {ended:?}");
+        stranger.kill().await.expect("clean up");
     }
 
     #[cfg(unix)]

@@ -35,7 +35,7 @@ pub mod parser;
 mod seek_sequence;
 pub mod streaming_parser;
 
-pub use invocation::maybe_extract_apply_patch_from_shell;
+pub use invocation::{maybe_extract_apply_patch_from_shell, PatchDir, ShellPatch};
 
 use anyhow::Result;
 use std::path::Path;

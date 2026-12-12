@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { toolFailed, toolOutcome, toolStopped } from "./toolOutcome";
+import { notRunLabel, toolFailed, toolOutcome, toolStopped } from "./toolOutcome";
 
 const cell = (output: string, over: { done?: boolean; stderr?: boolean } = {}) => ({
   output,
@@ -44,6 +44,21 @@ describe("toolOutcome", () => {
       "stopped",
     ],
     [
+      "a call the person declined",
+      cell(
+        "The user declined this action, so it did not run. Do not retry it and do not look for another way to get the same result. Carry on with any part of the request that does not depend on it, then tell the user it was not done.",
+      ),
+      "stopped",
+    ],
+    [
+      "a call nobody was there to approve",
+      cell(
+        "This action needs the user's approval and nobody can give it here, so it did not run. Do not retry it or work around it. Finish what you can without it, and say in your reply which action needed approval.",
+      ),
+      "stopped",
+    ],
+    ["a result that quotes a refusal", cell("log: The user declined this action"), "ok"],
+    [
       "a call still running, whatever it has printed",
       cell("Exit code: 1", { done: false, stderr: true }),
       "running",
@@ -52,5 +67,23 @@ describe("toolOutcome", () => {
     expect(toolOutcome(input)).toBe(outcome);
     expect(toolFailed(input)).toBe(outcome === "failed");
     expect(toolStopped(input)).toBe(outcome === "stopped");
+  });
+});
+
+describe("notRunLabel", () => {
+  it.each([
+    ["[tool call cancelled by user]", "Stopped"],
+    ["The user declined this action, so it did not run.", "Denied"],
+    [
+      "This action needs the user's approval and nobody can give it here, so it did not run.",
+      "Needed approval",
+    ],
+  ])("names why %s never ran", (output, label) => {
+    expect(notRunLabel(cell(output))).toBe(label);
+  });
+
+  it("has nothing to say about a call that ran or is still running", () => {
+    expect(notRunLabel(cell("Exit code: 0"))).toBeUndefined();
+    expect(notRunLabel(cell("[tool call cancelled by user]", { done: false }))).toBeUndefined();
   });
 });

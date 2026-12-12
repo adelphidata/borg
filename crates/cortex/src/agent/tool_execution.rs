@@ -259,6 +259,52 @@ impl Agent {
         }
     }
 
+    /// Ask the person before a call that changes something, when
+    /// `security.ask_before_changes` is on. `None` lets the call run; `Some`
+    /// is the tool result the model gets in its place.
+    ///
+    /// The wait has no deadline: the turn is parked, costs nothing, and the
+    /// surfaces raise a notification. Cancelling the turn ends the wait.
+    async fn approval_gate(
+        &mut self,
+        name: &str,
+        args: &str,
+        event_tx: &mpsc::Sender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<&'static str> {
+        use crate::approval::ApprovalDecision;
+        if !self.config.security.ask_before_changes {
+            return None;
+        }
+        let pending = crate::approval::required(name, args, &self.approval_grants)?;
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        let request = pending.request.clone();
+        tracing::info!(tool.name = %name, "approval requested");
+        if event_tx
+            .send(AgentEvent::ApprovalRequest { request, respond })
+            .await
+            .is_err()
+        {
+            warn!(tool.name = %name, "approval unavailable: nobody is listening to this turn");
+            return Some(crate::approval::APPROVAL_UNAVAILABLE);
+        }
+        let decision = tokio::select! {
+            // A dropped sender is a surface that went away without answering.
+            answer = answer => answer.unwrap_or(ApprovalDecision::Unavailable),
+            () = cancel.cancelled() => return Some(crate::constants::TOOL_CANCELLED_BY_USER),
+        };
+        tracing::info!(tool.name = %name, ?decision, "approval answered");
+        match decision {
+            ApprovalDecision::Allow => None,
+            ApprovalDecision::AllowForSession => {
+                self.approval_grants.allow(&pending);
+                None
+            }
+            ApprovalDecision::Deny => Some(crate::approval::DENIED_BY_USER),
+            ApprovalDecision::Unavailable => Some(crate::approval::APPROVAL_UNAVAILABLE),
+        }
+    }
+
     #[instrument(skip_all)]
     async fn run_tool_calls(
         &mut self,
@@ -389,6 +435,14 @@ impl Agent {
                     warn!("{reason}");
                 }
                 RateDecision::Allow => {}
+            }
+
+            // Last gate: a person's yes for an action that changes something.
+            // After every automatic gate, so nobody is asked about a call
+            // that was never going to run.
+            if let Some(refusal) = self.approval_gate(name, args, event_tx, cancel).await {
+                self.skip_tool_call(&tool_call.id, refusal).await;
+                continue;
             }
 
             let _ = event_tx
@@ -613,6 +667,15 @@ impl Agent {
                 }
                 RateDecision::Warn(reason) => warn!("{reason}"),
                 RateDecision::Allow => {}
+            }
+
+            // Same approval gate as the sequential path. This pass is serial,
+            // so a batch asks one question at a time, in the model's order.
+            if let Some(refusal) = self.approval_gate(&name, &args, event_tx, cancel).await {
+                slots.push(Slot::Skipped {
+                    reason: refusal.into(),
+                });
+                continue;
             }
 
             slots.push(Slot::Approved { name, args });
@@ -1542,18 +1605,29 @@ mod session_availability_tests {
         let (tx, mut rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         let refs: Vec<&ToolCall> = calls.iter().collect();
+        // Drained while the loop runs: a call that changes something waits
+        // for an answer, and the person here says yes, so each test sees what
+        // the call itself does.
+        let drain = tokio::spawn(async move {
+            let mut executing = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AgentEvent::ToolExecuting { .. } => executing = true,
+                    AgentEvent::ApprovalRequest { respond, .. } => {
+                        let _ = respond.send(crate::approval::ApprovalDecision::Allow);
+                    }
+                    _ => {}
+                }
+            }
+            executing
+        });
         if parallel {
             agent.run_tool_group_parallel(&refs, 4, &tx, &cancel).await;
         } else {
             agent.run_tool_calls(&refs, &tx, &cancel).await;
         }
         drop(tx);
-        let mut executing = false;
-        while let Some(ev) = rx.recv().await {
-            if matches!(ev, AgentEvent::ToolExecuting { .. }) {
-                executing = true;
-            }
-        }
+        let executing = drain.await.expect("event drain");
         let results: Vec<String> = calls
             .iter()
             .map(|c| {
@@ -1751,6 +1825,266 @@ mod session_availability_tests {
             );
             assert!(executing, "parallel={parallel}: dispatch must be announced");
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_gate_tests {
+    //! `security.ask_before_changes` through the real pre-dispatch loops. The
+    //! command creates a file, so "it ran" and "it did not run" are both
+    //! observable on disk rather than inferred from the tool result.
+
+    use super::super::tests::minimal_test_agent;
+    use super::*;
+    use crate::approval::{ApprovalDecision, ApprovalRequest};
+    use crate::types::Role;
+
+    fn shell_call(id: &str, command: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: crate::tool::names::RUN_SHELL.to_string(),
+                arguments: serde_json::json!({ "command": command }).to_string(),
+            },
+        }
+    }
+
+    fn result_of(agent: &Agent, id: &str) -> String {
+        agent
+            .history
+            .iter()
+            .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(id))
+            .and_then(|m| m.text_content())
+            .unwrap_or_else(|| panic!("no tool_result for call {id}"))
+            .to_string()
+    }
+
+    /// Run `calls`, answering each approval request with the next entry of
+    /// `answers` (a request past the end is left unanswered and its sender
+    /// dropped). Returns every request the person was shown.
+    async fn run(
+        agent: &mut Agent,
+        calls: &[ToolCall],
+        parallel: bool,
+        answers: Vec<ApprovalDecision>,
+    ) -> Vec<ApprovalRequest> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let refs: Vec<&ToolCall> = calls.iter().collect();
+        let person = tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            let mut shown = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                if let AgentEvent::ApprovalRequest { request, respond } = ev {
+                    shown.push(request);
+                    if let Some(answer) = answers.next() {
+                        let _ = respond.send(answer);
+                    }
+                }
+            }
+            shown
+        });
+        if parallel {
+            agent.run_tool_group_parallel(&refs, 4, &tx, &cancel).await;
+        } else {
+            agent.run_tool_calls(&refs, &tx, &cancel).await;
+        }
+        drop(tx);
+        person.await.expect("person task")
+    }
+
+    #[tokio::test]
+    async fn a_denied_command_does_not_run_and_the_model_is_told_why() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let command = format!("touch {}", target.display());
+        for parallel in [false, true] {
+            let mut agent = minimal_test_agent(Config::default());
+            let calls = [shell_call("c1", &command)];
+            let shown = run(&mut agent, &calls, parallel, vec![ApprovalDecision::Deny]).await;
+            assert_eq!(shown.len(), 1, "parallel={parallel}");
+            assert_eq!(shown[0].title, "Borg wants to run a command");
+            assert_eq!(shown[0].detail, command);
+            assert_eq!(result_of(&agent, "c1"), crate::approval::DENIED_BY_USER);
+            assert!(
+                !target.exists(),
+                "parallel={parallel}: a denied command ran"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_command_runs_once_and_is_asked_about_again_next_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let command = format!("touch {}", target.display());
+        let mut agent = minimal_test_agent(Config::default());
+        let calls = [
+            shell_call("c1", &command),
+            shell_call("c2", "touch /dev/null"),
+        ];
+        let shown = run(
+            &mut agent,
+            &calls,
+            false,
+            vec![ApprovalDecision::Allow, ApprovalDecision::Deny],
+        )
+        .await;
+        assert!(target.exists(), "an allowed command must run");
+        assert_eq!(shown.len(), 2, "plain Allow covers one call only");
+        assert_eq!(result_of(&agent, "c2"), crate::approval::DENIED_BY_USER);
+    }
+
+    #[tokio::test]
+    async fn allowing_for_the_chat_stops_the_question_for_that_kind_of_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("one.txt");
+        let second = dir.path().join("two.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let calls = [
+            shell_call("c1", &format!("touch {}", first.display())),
+            shell_call("c2", &format!("touch {}", second.display())),
+            shell_call("c3", &format!("rm {}", second.display())),
+        ];
+        let shown = run(
+            &mut agent,
+            &calls,
+            false,
+            vec![ApprovalDecision::AllowForSession, ApprovalDecision::Deny],
+        )
+        .await;
+        assert!(first.exists() && second.exists());
+        assert_eq!(
+            shown.len(),
+            2,
+            "touch asked once; rm is a different command"
+        );
+        assert_eq!(shown[0].session_scope.as_deref(), Some("touch commands"));
+        assert!(shown[1].destructive);
+        assert!(second.exists(), "the denied rm must not have run");
+    }
+
+    #[tokio::test]
+    async fn what_was_allowed_for_one_chat_is_asked_again_in_the_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("one.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let touch = [shell_call("c1", &format!("touch {}", file.display()))];
+        let shown = run(
+            &mut agent,
+            &touch,
+            false,
+            vec![ApprovalDecision::AllowForSession],
+        )
+        .await;
+        assert_eq!(shown.len(), 1);
+
+        agent.new_session().await;
+
+        let again = [shell_call("c2", &format!("touch {}", file.display()))];
+        let shown = run(&mut agent, &again, false, vec![ApprovalDecision::Deny]).await;
+        assert_eq!(shown.len(), 1, "the new chat starts with nothing allowed");
+    }
+
+    #[tokio::test]
+    async fn reading_runs_without_a_question() {
+        let mut agent = minimal_test_agent(Config::default());
+        let calls = [shell_call("c1", "echo approval-gate-read")];
+        let shown = run(&mut agent, &calls, false, Vec::new()).await;
+        assert!(shown.is_empty());
+        assert!(result_of(&agent, "c1").contains("approval-gate-read"));
+    }
+
+    #[tokio::test]
+    async fn with_asking_off_a_change_runs_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let mut config = Config::default();
+        config.security.ask_before_changes = false;
+        let mut agent = minimal_test_agent(config);
+        let calls = [shell_call("c1", &format!("touch {}", target.display()))];
+        let shown = run(&mut agent, &calls, false, Vec::new()).await;
+        assert!(shown.is_empty());
+        assert!(target.exists());
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_answers_is_reported_as_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let calls = [shell_call("c1", &format!("touch {}", target.display()))];
+        // No answers: the surface drops the request without replying.
+        let shown = run(&mut agent, &calls, false, Vec::new()).await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            result_of(&agent, "c1"),
+            crate::approval::APPROVAL_UNAVAILABLE
+        );
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn a_turn_nobody_is_listening_to_cannot_approve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let call = shell_call("c1", &format!("touch {}", target.display()));
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        agent
+            .run_tool_calls(&[&call], &tx, &CancellationToken::new())
+            .await;
+        assert_eq!(
+            result_of(&agent, "c1"),
+            crate::approval::APPROVAL_UNAVAILABLE
+        );
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_turn_ends_the_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("made.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let call = shell_call("c1", &format!("touch {}", target.display()));
+        let (tx, mut rx) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        // Hold the request open, as a card on screen does, then stop the turn.
+        let person = tokio::spawn(async move {
+            let held = rx.recv().await;
+            stop.cancel();
+            held
+        });
+        agent.run_tool_calls(&[&call], &tx, &cancel).await;
+        assert!(matches!(
+            person.await.expect("person task"),
+            Some(AgentEvent::ApprovalRequest { .. })
+        ));
+        assert_eq!(
+            result_of(&agent, "c1"),
+            crate::constants::TOOL_CANCELLED_BY_USER
+        );
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn plan_mode_refuses_before_anyone_is_asked() {
+        let mut config = Config::default();
+        config.conversation.collaboration_mode = crate::config::CollaborationMode::Plan;
+        let mut agent = minimal_test_agent(config);
+        let calls = [shell_call("c1", "touch /tmp/never")];
+        let shown = run(&mut agent, &calls, false, Vec::new()).await;
+        assert!(
+            shown.is_empty(),
+            "a call Plan mode blocks is not worth a question"
+        );
+        assert_eq!(
+            result_of(&agent, "c1"),
+            crate::constants::PLAN_MODE_MUTATION_DENIED
+        );
     }
 }
 

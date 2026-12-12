@@ -786,6 +786,36 @@ mod tests {
         );
     }
 
+    /// A replacement ref planted in the store cannot change what a restore
+    /// writes: the checkpoint's own blob comes back, not the stand-in.
+    #[tokio::test]
+    async fn a_planted_replacement_ref_does_not_change_what_a_restore_writes() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "as recorded\n");
+        let checkpoint = fx.take().await;
+        fx.write("a.txt", "edited\n");
+
+        let planted = fx.ws.parent().expect("parent").join("planted.txt");
+        std::fs::write(&planted, "planted\n").expect("write planted");
+        let stand_in = fx.store_git(&["hash-object", "-w", planted.to_str().expect("utf-8")]);
+        let original = fx.store_git(&["rev-parse", &format!("{}:a.txt", checkpoint.commit_id)]);
+        let (stand_in, original) = (
+            String::from_utf8_lossy(&stand_in.stdout).trim().to_string(),
+            String::from_utf8_lossy(&original.stdout).trim().to_string(),
+        );
+        assert!(fx
+            .store_git(&["replace", &original, &stand_in])
+            .status
+            .success());
+
+        fx.restore(&checkpoint).await;
+
+        assert_eq!(
+            std::fs::read_to_string(fx.ws.join("a.txt")).expect("read"),
+            "as recorded\n"
+        );
+    }
+
     /// A restore that finds nothing different changes nothing and says so.
     #[tokio::test]
     async fn restoring_the_current_state_is_a_no_op() {
@@ -1350,6 +1380,38 @@ mod tests {
             .await
             .expect("compare");
         assert_eq!(refused, None);
+    }
+
+    /// An edit that keeps the file's size and lands in the same second as the
+    /// checkpoint leaves nothing but the content to tell it by. Looking a
+    /// second later must still find it.
+    #[tokio::test]
+    async fn an_edit_in_the_second_of_the_checkpoint_is_found_later() {
+        async fn next_second() {
+            let into = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos();
+            tokio::time::sleep(Duration::from_nanos(1_010_000_000 - u64::from(into))).await;
+        }
+        let fx = Fixture::new();
+        // Sets the store up, so the steps below fit in one second.
+        fx.write("a.txt", "0\n");
+        fx.take().await;
+
+        next_second().await;
+        fx.write("a.txt", "1\n");
+        let checkpoint = fx.take().await;
+        fx.write("a.txt", "2\n");
+        next_second().await;
+
+        let differing = fx
+            .store
+            .compare_with_now(&fx.ws, &[&checkpoint.commit_id])
+            .await
+            .expect("compare")
+            .expect("a project");
+        assert_eq!(differing, [Some(1)]);
     }
 
     /// A directory the store will not snapshot is refused before anything
