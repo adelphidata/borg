@@ -27,7 +27,8 @@ use std::borrow::Cow;
 /// If `command` is recognizably an `apply_patch <<HEREDOC ... HEREDOC` shell
 /// invocation (optionally wrapped in `bash -lc` / `bash -c` / `sh -c`, and
 /// optionally prefixed with `cd <dir> &&`), return the heredoc body — i.e. the
-/// patch text — so the caller can dispatch through the verified patch path.
+/// patch text — and the `cd` target, so the caller can dispatch through the
+/// verified patch path in the directory the shell would have used.
 ///
 /// Returns `None` for any input that isn't unambiguously an `apply_patch`
 /// heredoc, including:
@@ -35,10 +36,35 @@ use std::borrow::Cow;
 /// * `apply_patch` with arguments instead of a heredoc,
 /// * heredocs whose closing tag doesn't appear on its own line,
 /// * unbalanced quoting that the scanner can't resolve safely.
-pub fn maybe_extract_apply_patch_from_shell(command: &str) -> Option<String> {
+pub fn maybe_extract_apply_patch_from_shell(command: &str) -> Option<ShellPatch> {
     let unwrapped = unwrap_shell_wrapper(command.trim());
-    let stripped = strip_leading_cd(unwrapped.trim());
-    extract_heredoc_body(stripped)
+    let (dir, rest) = split_leading_cd(unwrapped.trim());
+    let patch = extract_heredoc_body(rest)?;
+    Some(ShellPatch { patch, dir })
+}
+
+/// An `apply_patch` heredoc found in a shell command, with the directory the
+/// shell would have run it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellPatch {
+    /// The heredoc body: the patch text.
+    pub patch: String,
+    /// The directory the patch's relative paths are under.
+    pub dir: PatchDir,
+}
+
+/// Where the shell would have applied a patch, relative to its own start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchDir {
+    /// No leading `cd`: the command's own working directory.
+    Start,
+    /// `cd <dir> &&` with a literal directory, quotes removed. May be
+    /// relative to the start, or begin with `~`.
+    Cd(String),
+    /// A `cd` whose argument the shell would expand (variables, globs,
+    /// command substitution) or treat as an option, as written. Its target
+    /// cannot be known without running the shell.
+    Unsupported(String),
 }
 
 /// Peel off `bash -lc <arg>`, `bash -c <arg>`, or `sh -c <arg>`, returning the
@@ -100,17 +126,48 @@ fn strip_one_layer_of_quotes(s: &str) -> Option<String> {
     }
 }
 
-/// `cd /some/where && <rest>` is a common idiom; we don't honor the `cd` (the
-/// caller's cwd is authoritative for the patch), but we do strip it so the
-/// remainder can be matched as `apply_patch <<...`.
-fn strip_leading_cd(s: &str) -> &str {
-    let lowered = s.trim_start();
-    if let Some(rest) = lowered.strip_prefix("cd ") {
+/// Split a leading `cd <dir> &&` off `s`. The `cd` is honoured, not dropped:
+/// a patch's relative paths name files under the directory the shell would
+/// have changed into, and applying them anywhere else edits the wrong files.
+fn split_leading_cd(s: &str) -> (PatchDir, &str) {
+    let trimmed = s.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("cd ") {
         if let Some(idx) = rest.find("&&") {
-            return rest[idx + 2..].trim_start();
+            let arg = rest[..idx].trim();
+            return (literal_cd_target(arg), rest[idx + 2..].trim_start());
         }
     }
-    s
+    (PatchDir::Start, s)
+}
+
+/// The directory `cd <arg>` changes into, when the shell would take `arg`
+/// literally: one word, quoted or plain, that names a path.
+fn literal_cd_target(arg: &str) -> PatchDir {
+    let unsupported = || PatchDir::Unsupported(arg.to_string());
+    let (path, quoted) = match arg.as_bytes().first() {
+        Some(b'\'') => match strip_one_layer_of_quotes(arg) {
+            Some(inner) if !inner.contains('\'') => (inner, true),
+            _ => return unsupported(),
+        },
+        // Double quotes still expand `$` and backquotes.
+        Some(b'"') => match strip_one_layer_of_quotes(arg) {
+            Some(inner) if !inner.contains(['"', '$', '`', '\\']) => (inner, true),
+            _ => return unsupported(),
+        },
+        _ => (arg.to_string(), false),
+    };
+    const EXPANDS: &[char] = &[
+        '$', '`', '\\', '\'', '"', '*', '?', '[', ']', '{', '}', '(', ')', '<', '>', '|', ';', '&',
+        '!', '#',
+    ];
+    let plain_word = quoted || !(path.contains(char::is_whitespace) || path.contains(EXPANDS));
+    // Only a bare `~` or `~/...` means home: a quoted one is a directory
+    // named `~`, and `~user` is someone else's home.
+    let odd_tilde = path.starts_with('~') && (quoted || !(path == "~" || path.starts_with("~/")));
+    if path.is_empty() || path.starts_with('-') || !plain_word || odd_tilde {
+        return unsupported();
+    }
+    PatchDir::Cd(path)
 }
 
 /// Match `apply_patch <<[-]TAG\n<body>\nTAG` (with TAG optionally quoted).
@@ -184,43 +241,86 @@ mod tests {
     #[test]
     fn extracts_bare_apply_patch_heredoc() {
         let cmd = format!("apply_patch <<'EOF'\n{PATCH_BODY}\nEOF");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
     fn extracts_bash_lc_double_quoted() {
         let cmd = format!("bash -lc \"apply_patch <<'EOF'\n{PATCH_BODY}\nEOF\"");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
     fn extracts_bash_c_single_quoted() {
         let cmd = format!("bash -c 'apply_patch <<EOF\n{PATCH_BODY}\nEOF'");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
     fn extracts_sh_c_with_double_quoted_tag() {
         let cmd = format!("sh -c 'apply_patch <<\"EOF\"\n{PATCH_BODY}\nEOF'");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
     fn extracts_with_leading_cd() {
         let cmd = format!("cd /tmp && apply_patch <<'PATCH'\n{PATCH_BODY}\nPATCH");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
+        assert_eq!(found.dir, PatchDir::Cd("/tmp".into()));
+    }
+
+    #[test]
+    fn no_cd_means_the_starting_directory() {
+        let cmd = format!("apply_patch <<EOF\n{PATCH_BODY}\nEOF");
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.dir, PatchDir::Start);
+    }
+
+    /// The `cd` target is what the shell would change into: quotes removed,
+    /// and only when the shell would take the word literally.
+    #[test]
+    fn cd_targets_are_taken_only_when_literal() {
+        let dir_of = |arg: &str| {
+            let cmd = format!("cd {arg} && apply_patch <<EOF\n{PATCH_BODY}\nEOF");
+            maybe_extract_apply_patch_from_shell(&cmd)
+                .expect("should extract")
+                .dir
+        };
+        let cd = |p: &str| PatchDir::Cd(p.into());
+        let unsupported = |p: &str| PatchDir::Unsupported(p.into());
+
+        assert_eq!(dir_of("sub/dir"), cd("sub/dir"));
+        assert_eq!(dir_of("'my dir'"), cd("my dir"));
+        assert_eq!(dir_of("\"my dir\""), cd("my dir"));
+        assert_eq!(dir_of("~/proj"), cd("~/proj"));
+        assert_eq!(dir_of("~"), cd("~"));
+        for arg in [
+            "$HOME/x",
+            "\"$HOME\"",
+            "`pwd`",
+            "$(pwd)",
+            "sub*",
+            "-",
+            "-P /tmp",
+            "a b",
+            "'a' 'b'",
+            "~other/x",
+            "'~/x'",
+        ] {
+            assert_eq!(dir_of(arg), unsupported(arg), "{arg}");
+        }
     }
 
     #[test]
     fn handles_dash_heredoc_form() {
         let cmd = format!("apply_patch <<-EOF\n{PATCH_BODY}\nEOF");
-        let body = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
-        assert_eq!(body, PATCH_BODY);
+        let found = maybe_extract_apply_patch_from_shell(&cmd).expect("should extract");
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
@@ -259,9 +359,9 @@ mod tests {
         // command lines, must still terminate the heredoc — non-newline
         // whitespace after the tag is a valid terminator.
         let cmd = format!("apply_patch <<EOF\n{PATCH_BODY}\nEOF \necho done");
-        let body = maybe_extract_apply_patch_from_shell(&cmd)
+        let found = maybe_extract_apply_patch_from_shell(&cmd)
             .expect("a trailing space after the closing tag must still terminate");
-        assert_eq!(body, PATCH_BODY);
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]
@@ -269,9 +369,9 @@ mod tests {
         // A space after the opening tag must not become part of the tag —
         // the closing line is bare `EOF` and must still match.
         let cmd = format!("apply_patch <<EOF \n{PATCH_BODY}\nEOF");
-        let body =
+        let found =
             maybe_extract_apply_patch_from_shell(&cmd).expect("whitespace ends a bare heredoc tag");
-        assert_eq!(body, PATCH_BODY);
+        assert_eq!(found.patch, PATCH_BODY);
     }
 
     #[test]

@@ -807,6 +807,12 @@ impl<'a> Composer<'a> {
         self.is_single_line() && self.textarea.lines().first().is_none_or(String::is_empty)
     }
 
+    /// Whether the person has a message under way, counting fast-typed
+    /// text that is still held back as a possible paste.
+    pub fn has_draft(&self) -> bool {
+        !self.is_empty() || self.paste_burst.has_pending()
+    }
+
     /// Whether the composer is currently showing a recalled history entry
     /// Returns `true` if the composer is in history-browse mode
     /// (i.e. the user pressed Up/Ctrl+P to browse previously submitted

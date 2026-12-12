@@ -272,7 +272,7 @@ pub fn classify_offline(url: &str, cfg: &UrlPolicyConfig) -> ClassifyOutcome {
 /// `Ipv4Addr::is_private` is *not* sufficient — it omits the CGNAT range
 /// (`100.64.0.0/10`) which Tailscale and carrier-grade NAT use heavily.
 ///
-/// IPv6 addresses that encode a v4 equivalent (mapped, compat, 6to4) are
+/// IPv6 addresses that encode a v4 equivalent (mapped, compat, 6to4, NAT64) are
 /// unwrapped and re-checked as v4. Otherwise the bypass `::ffff:10.0.0.1`
 /// would slip past the v6-only check below.
 pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
@@ -284,21 +284,29 @@ pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
             // IPv4-compatible block `::0.0.0.0/96`, so unwrapping first would
             // turn `::1` into `0.0.0.1` — not private — and let the loopback
             // slip the gate.
-            is_native_private_v6(v6) || ssrf::embedded_v4s(*v6).any(is_private_v4)
+            is_native_private_v6(v6)
+                // Where a local-use NAT64 address leads depends on that
+                // network's gateway, so a refusal counts it as private.
+                || ssrf::is_local_nat64(v6)
+                || ssrf::embedded_v4s(*v6).any(is_private_v4)
         }
     }
 }
 
 /// The strict reading of [`is_private_class`], for a caller that *trusts* a
-/// private address instead of refusing it: every host `ip` can lead to is
-/// private, and none is a metadata endpoint.
+/// private address instead of refusing it (air-gap mode, plain http with a
+/// credential): every host `ip` can lead to is private, and none is a metadata
+/// endpoint. A local-use NAT64 address never qualifies: its gateway can
+/// forward it to a public v4 host.
 pub(crate) fn only_reaches_private(ip: &IpAddr) -> bool {
     !ssrf::is_always_blocked_ip(ip)
         && match ip {
             IpAddr::V4(v4) => is_private_v4(*v4),
             IpAddr::V6(v6) => {
                 is_native_private_v6(v6)
-                    || (is_private_class(ip) && ssrf::embedded_v4s(*v6).all(is_private_v4))
+                    || (!ssrf::is_local_nat64(v6)
+                        && is_private_class(ip)
+                        && ssrf::embedded_v4s(*v6).all(is_private_v4))
             }
         }
 }

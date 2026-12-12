@@ -301,6 +301,8 @@ describe("ConversationPage", () => {
     await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
     const scroller = scrollerOf(screen.getByText("Nothing here yet. Ask Borg anything."));
     measure(scroller, 3000, 500);
+    scroller.scrollTop = 2500;
+    fireEvent.scroll(scroller);
     // Reading further up: nothing has arrived, so no way back is offered.
     scroller.scrollTop = 100;
     fireEvent.scroll(scroller);

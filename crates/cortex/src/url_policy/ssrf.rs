@@ -78,10 +78,12 @@ fn is_always_blocked_v6(v6: Ipv6Addr) -> bool {
 ///   - `::ffff:a.b.c.d` (IPv4-mapped)
 ///   - `::a.b.c.d`      (IPv4-compatible, deprecated but accepted)
 ///   - `2002:abcd:ef01::*` (6to4 — `a.b.c.d` encoded in segments 1-2)
-///   - `64:ff9b::a.b.c.d` and `64:ff9b:1::/48` (NAT64 — a translating gateway
+///   - `64:ff9b::a.b.c.d` (NAT64 well-known prefix — a translating gateway
 ///     forwards to the low 32 bits; on an IPv6-only network with DNS64 this
 ///     is how every v4-only host resolves, so the class of the embedded
 ///     address decides, not the prefix)
+///   - `64:ff9b:1::/48` (NAT64 local-use prefix — every layout RFC 6052
+///     allows, see [`local_nat64_v4_candidates`])
 ///   - `2001:0::/32` (Teredo — the server in segments 2-3, the client
 ///     bit-inverted in segments 6-7; both are checked)
 pub(crate) fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
@@ -89,25 +91,41 @@ pub(crate) fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
     let found = match v6.segments() {
         [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
         | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
-        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None],
-        // The local-use prefix is a /48, whose layout puts the address around
-        // the reserved octet in the middle and ignores the rest (RFC 6052,
-        // 2.2). A network may also carve a /96 out of it, with the address at
-        // the end as usual. Nothing in the address says which, so both count.
-        [0x64, 0xff9b, 1, hi, mid, low, end_hi, end_lo] => {
-            let middle = (mid, low) != (0, 0);
-            [
-                middle.then(|| pair(hi, (mid & 0xff) << 8 | low >> 8)),
-                (!middle || (end_hi, end_lo) != (0, 0)).then(|| pair(end_hi, end_lo)),
-            ]
+        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None, None, None],
+        [0x64, 0xff9b, 1, ..] => {
+            local_nat64_v4_candidates(&v6).map_or([None; 4], |v4s| v4s.map(Some))
         }
         [0x2001, 0, server_hi, server_lo, _, _, client_hi, client_lo] => [
             Some(pair(server_hi, server_lo)),
             Some(pair(!client_hi, !client_lo)),
+            None,
+            None,
         ],
-        _ => [None, None],
+        _ => [None; 4],
     };
     found.into_iter().flatten()
+}
+
+/// `64:ff9b:1::/48` — NAT64 prefix for use inside one network (RFC 8215).
+/// Where the v4 address sits in it depends on that network's setup, so the
+/// whole range counts as private.
+pub(crate) fn is_local_nat64(v6: &Ipv6Addr) -> bool {
+    v6.segments()[..3] == [0x64, 0xff9b, 1]
+}
+
+/// Every v4 address a [`is_local_nat64`] address can stand for, one for each
+/// prefix length RFC 6052 allows inside the range (/48, /56, /64, /96; octet 8
+/// is always skipped). `None` for any other address.
+fn local_nat64_v4_candidates(v6: &Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
+    let o = v6.octets();
+    is_local_nat64(v6).then(|| {
+        [
+            Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+            Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+            Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+            Ipv4Addr::new(o[12], o[13], o[14], o[15]),
+        ]
+    })
 }
 
 /// `100.64.0.0/10` — CGNAT / shared address space (RFC 6598). Not covered by

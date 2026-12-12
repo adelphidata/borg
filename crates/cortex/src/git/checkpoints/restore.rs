@@ -786,6 +786,36 @@ mod tests {
         );
     }
 
+    /// A replacement ref planted in the store cannot change what a restore
+    /// writes: the checkpoint's own blob comes back, not the stand-in.
+    #[tokio::test]
+    async fn a_planted_replacement_ref_does_not_change_what_a_restore_writes() {
+        let fx = Fixture::new();
+        fx.write("a.txt", "as recorded\n");
+        let checkpoint = fx.take().await;
+        fx.write("a.txt", "edited\n");
+
+        let planted = fx.ws.parent().expect("parent").join("planted.txt");
+        std::fs::write(&planted, "planted\n").expect("write planted");
+        let stand_in = fx.store_git(&["hash-object", "-w", planted.to_str().expect("utf-8")]);
+        let original = fx.store_git(&["rev-parse", &format!("{}:a.txt", checkpoint.commit_id)]);
+        let (stand_in, original) = (
+            String::from_utf8_lossy(&stand_in.stdout).trim().to_string(),
+            String::from_utf8_lossy(&original.stdout).trim().to_string(),
+        );
+        assert!(fx
+            .store_git(&["replace", &original, &stand_in])
+            .status
+            .success());
+
+        fx.restore(&checkpoint).await;
+
+        assert_eq!(
+            std::fs::read_to_string(fx.ws.join("a.txt")).expect("read"),
+            "as recorded\n"
+        );
+    }
+
     /// A restore that finds nothing different changes nothing and says so.
     #[tokio::test]
     async fn restoring_the_current_state_is_a_no_op() {

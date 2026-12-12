@@ -16,6 +16,7 @@ import { classifyStatus } from "../../agents/useAgentTree";
 import { focusComposer } from "../composerFocus";
 import { FailureCard } from "../FailureCard";
 import { useAutoGrow } from "../../../lib/useAutoGrow";
+import { ApprovalCell } from "./ApprovalCell";
 import { InputRequestCell } from "./InputRequestCell";
 import { ThinkingCell } from "./ThinkingCell";
 import { formatClock, formatTimestamp } from "../../../lib/format";
@@ -150,39 +151,6 @@ function SentAt({ at, usage }: { at?: number; usage?: string }) {
         >
           {formatClock(at)}
         </time>
-      )}
-    </div>
-  );
-}
-
-function ShellConfirmCell({
-  cell,
-  respond,
-}: {
-  cell: Cell & { kind: "shell-confirm" };
-  respond: (promptId: string, value: string) => void;
-}) {
-  // The pills unmount on answer, dropping focus on <body>; the composer is
-  // where the next keystrokes belong.
-  const answer = (value: string) => {
-    respond(cell.promptId, value);
-    focusComposer();
-  };
-  return (
-    <div className="rounded-xl border border-line2 px-[18px] py-4">
-      <div className={KICKER}>Borg wants to run a command</div>
-      <pre className="m-0 text-[12.5px] leading-[1.5] whitespace-pre-wrap text-ink select-text">
-        {cell.command}
-      </pre>
-      {!cell.answered && (
-        <div className="mt-3.5 flex flex-wrap gap-2">
-          <Pill variant="primary" square onClick={() => answer("true")}>
-            Allow
-          </Pill>
-          <Pill square onClick={() => answer("false")}>
-            Deny
-          </Pill>
-        </div>
       )}
     </div>
   );
@@ -551,8 +519,8 @@ function renderCell(
     // hands back the raw text; re-running it is the composer's job.
     case "error":
       return <FailureCard error={{ message: cell.text }} />;
-    case "shell-confirm":
-      return <ShellConfirmCell cell={cell} respond={respond} />;
+    case "approval":
+      return <ApprovalCell cell={cell} respond={respond} />;
     case "input-request":
       return <InputRequestCell cell={cell} respond={respond} />;
   }

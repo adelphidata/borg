@@ -26,7 +26,7 @@ service Session {
   // Close the session and flush state.
   rpc Close(CloseRequest) returns (CloseResponse);
 
-  // Reply to a ShellConfirmation or UserInputRequest, identified by prompt_id.
+  // Reply to an ApprovalRequest or UserInputRequest, identified by prompt_id.
   rpc RespondToPrompt(PromptResponse) returns (Empty);
 
   // Inspect agent/session state (title, model, message count, plan, etc.)
@@ -213,7 +213,10 @@ message AcpServerMessage {
 
 message StreamRequest {
   string session_id = 1;
-  // Resume cursor. Zero replays from start of in-memory ring buffer.
+  // Resume cursor. Zero replays from start of in-memory ring buffer. A
+  // request that still waits for its answer is sent again even when it is
+  // older than the cursor, so a client that attaches late can answer it;
+  // match on prompt_id to tell a repeat from a new one.
   uint64 since_event_seq = 2;
 }
 
@@ -226,7 +229,9 @@ message CloseResponse {}
 message PromptResponse {
   string session_id = 1;
   string prompt_id = 2;
-  // For ShellConfirmation: "true" or "false". For UserInputRequest: the chosen text.
+  // For ApprovalRequest: "true" (run it), "always" (run it and stop asking
+  // about this kind of action for the rest of the conversation) or "false".
+  // For UserInputRequest: the chosen text.
   string value = 3;
 }
 
@@ -239,7 +244,7 @@ message AgentEvent {
     ThinkingDelta thinking_delta = 11;
     ToolExecuting tool_executing = 12;
     ToolResult tool_result = 13;
-    ShellConfirmation shell_confirmation = 14;
+    ApprovalRequest approval_request = 14;
     ToolOutputDelta tool_output_delta = 15;
     Usage usage = 16;
     SubAgentUpdate sub_agent_update = 17;
@@ -252,6 +257,7 @@ message AgentEvent {
     ErrorEvent error = 24;
     SystemNotice system_notice = 25;
     TextRetracted text_retracted = 26;
+    PromptResolved prompt_resolved = 27;
   }
 }
 
@@ -281,10 +287,31 @@ message ToolResultImage {
   string mime_type = 1;
   string data_base64 = 2;
 }
-message ShellConfirmation {
-  string command = 1;
+// The agent wants to do something that changes the user's system and waits
+// for an answer. Sent when security.ask_before_changes is on.
+message ApprovalRequest {
+  // The action itself, ready to show: the shell command, or one line per
+  // file a patch touches.
+  string detail = 1;
   // Client must reply via RespondToPrompt with this id.
   string prompt_id = 2;
+  // Name of the tool the call is for.
+  string tool = 3;
+  // One sentence naming the action: "Borg wants to run a command".
+  string title = 4;
+  // What an "always" reply would cover, as a phrase that completes
+  // "Allow … in this chat". Empty when the action is asked about every time.
+  string session_scope = 5;
+  // The action can delete data or is otherwise hard to take back.
+  bool destructive = 6;
+}
+// A waiting ApprovalRequest or UserInputRequest got its answer. Every
+// subscriber hears it, so a second window stops offering the buttons.
+message PromptResolved {
+  string prompt_id = 1;
+  // For an ApprovalRequest: the answer given, "true", "always" or "false".
+  // Empty for a UserInputRequest, whose answers are in the transcript.
+  string value = 2;
 }
 message ToolOutputDelta {
   string tool_call_id = 1;

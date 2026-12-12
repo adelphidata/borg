@@ -321,6 +321,8 @@ pub(super) struct SubAgentSpawn {
     /// Live progress mirror shared with the parent's handle (last progress
     /// time + currently executing tool), read by `list_agents`.
     pub(super) live: Arc<LiveActivity>,
+    /// Route to the person watching the parent's turn.
+    pub(super) approval_relay: super::ApprovalRelay,
 }
 
 /// Driver for the tokio task `spawn_agent` creates. Acquires the concurrency
@@ -354,6 +356,7 @@ pub(super) async fn run_sub_agent_task(spawn: SubAgentSpawn) {
         semaphore,
         completion_tx,
         live,
+        approval_relay,
     } = spawn;
 
     // A child shut down while it still waits for its permit must report
@@ -423,6 +426,7 @@ pub(super) async fn run_sub_agent_task(spawn: SubAgentSpawn) {
         prompt_cache_scope,
         execution_context,
         live,
+        approval_relay,
     )
     .await;
 
@@ -547,6 +551,7 @@ fn run_sub_agent(
     prompt_cache_scope: String,
     execution_context: Option<crate::execution_context::ExecutionContext>,
     live: Arc<LiveActivity>,
+    approval_relay: super::ApprovalRelay,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
     Box::pin(async move {
         use crate::agent::Agent;
@@ -737,9 +742,15 @@ fn run_sub_agent(
                         Some(AgentEvent::TurnComplete) | None => {
                             break;
                         }
-                        Some(AgentEvent::ShellConfirmation { respond, .. }) => {
-                            if respond.send(true).is_err() {
-                                tracing::debug!("sub-agent shell confirmation receiver dropped");
+                        Some(AgentEvent::ApprovalRequest { request, respond }) => {
+                            // A child has no surface of its own: the person
+                            // watching the parent's turn answers. Waiting here
+                            // holds the loop, heartbeat ticks included, so the
+                            // stall watchdog does not count a person's
+                            // thinking time against the child.
+                            let decision = approval_relay.ask(request, &cancel_clone).await;
+                            if respond.send(decision).is_err() {
+                                tracing::debug!("sub-agent approval receiver dropped");
                             }
                         }
                         Some(AgentEvent::ToolExecuting { tool_call_id, name, args }) => {
@@ -1107,6 +1118,7 @@ mod lifecycle_tests {
             semaphore: Arc::new(Semaphore::new(1)),
             completion_tx,
             live: Arc::new(LiveActivity::default()),
+            approval_relay: crate::multi_agent::ApprovalRelay::default(),
         }
     }
 

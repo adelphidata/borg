@@ -60,11 +60,11 @@ export function finishedBody(cells: Cell[]): string {
 export function promptBody(cells: Cell[]): string {
   const prompt = lastCell(
     cells,
-    (c) => (c.kind === "shell-confirm" || c.kind === "input-request") && !c.answered,
+    (c) => (c.kind === "approval" || c.kind === "input-request") && !c.answered,
   );
-  if (prompt?.kind === "shell-confirm") {
-    const command = firstLine(prompt.command);
-    if (command) return cutShort(`Borg wants to run: ${command}`);
+  if (prompt?.kind === "approval") {
+    const action = firstLine(prompt.detail);
+    return cutShort(action ? `${prompt.title}: ${action}` : prompt.title);
   }
   if (prompt?.kind === "input-request") {
     const question = firstLine(prompt.questions?.[0]?.question ?? "");
@@ -75,9 +75,8 @@ export function promptBody(cells: Cell[]): string {
 
 /** Prompts the agent is waiting on, which are what a badge should count. */
 export function pendingPrompts(cells: Cell[]): number {
-  return cells.filter(
-    (c) => (c.kind === "shell-confirm" || c.kind === "input-request") && !c.answered,
-  ).length;
+  return cells.filter((c) => (c.kind === "approval" || c.kind === "input-request") && !c.answered)
+    .length;
 }
 
 /**

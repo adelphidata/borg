@@ -36,6 +36,8 @@ pub mod activity_log;
 pub mod agent;
 /// The agent's name: suggestion pool and memory-file rename.
 pub mod agent_name;
+/// Human approval for actions that change something.
+pub mod approval;
 /// Authentication primitives for non-mTLS ingress surfaces — bearer
 /// tokens for OpenAI-compat HTTP and MCP HTTP.
 pub mod auth;

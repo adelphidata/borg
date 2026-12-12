@@ -125,25 +125,25 @@ fn region_has_fips_endpoint(region: &str) -> bool {
 /// SigV4-signed with live AWS credentials (including the session token), so an
 /// endpoint override pointing at IMDS / ECS-credential / other-cloud metadata
 /// services would let a poisoned setting exfiltrate those credentials. This
-/// blocks the entire link-local range (covers 169.254.169.254 IMDS and
-/// 169.254.170.2 ECS credentials) plus the known metadata FQDNs, while leaving
-/// RFC1918 addresses alone so PrivateLink / VPC-endpoint hosts still work.
+/// blocks every [`is_metadata_ip`] address plus the known metadata FQDNs, while
+/// leaving RFC1918 addresses alone so PrivateLink / VPC-endpoint hosts still work.
 pub(crate) fn is_cloud_metadata_host(host: &str) -> bool {
     let h = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => {
-                let seg = v6.segments();
-                // fe80::/10 link-local, or the AWS IMDS IPv6 address.
-                (seg[0] & 0xffc0) == 0xfe80 || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-            }
-        };
+        return is_metadata_ip(ip);
     }
-    matches!(
-        h.to_ascii_lowercase().as_str(),
-        "metadata.google.internal" | "metadata.goog" | "metadata"
-    )
+    // A trailing dot names the same host.
+    let name = h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase();
+    crate::url_policy::ssrf::is_always_blocked_host(&name)
+}
+
+/// Whether `ip` is a cloud metadata address
+/// ([`crate::url_policy::ssrf::is_always_blocked_ip`], which also covers the
+/// whole v4 link-local range) or a link-local v6 one.
+pub(crate) fn is_metadata_ip(ip: std::net::IpAddr) -> bool {
+    let link_local_v6 =
+        matches!(ip, std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80);
+    link_local_v6 || crate::url_policy::ssrf::is_always_blocked_ip(&ip)
 }
 
 /// Validate and normalize an operator-supplied endpoint override into a base URL.
@@ -1310,14 +1310,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_endpoint_base_rejects_gcp_metadata_fqdn_override() {
+    fn resolve_endpoint_base_rejects_metadata_fqdn_override() {
         let _lock = super::env_test_lock();
         let _env = EnvGuard::remove("AWS_ENDPOINT_URL_BEDROCK");
-        assert!(
-            resolve_endpoint_base("us-east-1", Some("https://metadata.google.internal"), false)
-                .is_err(),
-            "GCP metadata FQDN must be rejected"
-        );
+        for url in [
+            "https://metadata.google.internal",
+            "https://metadata.google.internal.",
+            "https://metadata.tencentyun.com",
+        ] {
+            assert!(
+                resolve_endpoint_base("us-east-1", Some(url), false).is_err(),
+                "{url} must be rejected"
+            );
+        }
     }
 
     #[test]

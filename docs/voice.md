@@ -111,7 +111,6 @@ transcription.
 | `gemini`                        | Google Gemini         | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
 | `xai`                           | xAI Grok              | `XAI_API_KEY`                      |
 | `mistral`                       | Mistral Voxtral       | `MISTRAL_API_KEY`                  |
-| `minimax`                       | MiniMax               | `MINIMAX_API_KEY`                  |
 | `piper`                         | Piper (local)         | none                               |
 | `kittentts`, `neutts`, `custom` | Local command         | none; set `command`                |
 

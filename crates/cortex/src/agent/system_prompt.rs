@@ -270,7 +270,7 @@ impl Agent {
         // in the dynamic suffix — placing it in the stable prefix would
         // invalidate the entire cached prefix whenever the ranking reshuffles.
         if self.config.skills.enabled {
-            let user_request = self.latest_user_message_text().to_string();
+            let user_request = self.current_request_text();
             let skills = if let Some(cached) = self.caches.skills_for_request(&user_request) {
                 cached.to_string()
             } else {
@@ -946,9 +946,7 @@ impl Agent {
         }
         // The ranking query is the user's actual request, never a summary or
         // a sub-agent's report.
-        let query = crate::conversation::latest_user_text(&self.history)
-            .trim()
-            .to_string();
+        let query = self.current_request_text().trim().to_string();
         // Shared gate with `load_memory_with_ranking`: acks and greetings
         // ("ok", "hey how are you doing") produce noisy rankings and waste a
         // hybrid search on every pleasantry.

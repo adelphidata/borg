@@ -1,7 +1,8 @@
 # Undo points and `/rollback`
 
-Borg runs tools without asking first. The control that makes that safe for
-your files is the undo point: before a turn changes anything in the folder it
+Borg asks before it changes something ([approvals](approvals.md)), and you can
+tell it to stop asking. Either way, the control that lets you take a change
+back is the undo point: before a turn changes anything in the folder it
 works in, Borg records the folder as it is. `/rollback` puts it back.
 
 ## Using it

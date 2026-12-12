@@ -70,6 +70,23 @@ export const MODE_OPTIONS: SettingOption[] = [
   { value: "plan", desc: "Read-only. Borg proposes, you approve." },
 ];
 
+/** The setting that makes Borg stop and ask before it changes something. */
+export const APPROVAL_KEY = "security.ask_before_changes";
+
+/** Whether Borg asks before a change. Stored as a boolean. */
+export const APPROVAL_OPTIONS: SettingOption[] = [
+  {
+    value: "true",
+    label: "Ask first",
+    desc: "Borg asks before it runs a command or changes a file. Reading never asks.",
+  },
+  {
+    value: "false",
+    label: "Don't ask",
+    desc: "Risky. Borg acts at once, with the sandbox as the only gate.",
+  },
+];
+
 export const basicSettings: BasicSetting[] = [
   {
     id: "name",
@@ -100,6 +117,12 @@ export const basicSettings: BasicSetting[] = [
     key: MODE_KEY,
     name: "Mode",
     options: MODE_OPTIONS,
+  },
+  {
+    id: "approvals",
+    key: APPROVAL_KEY,
+    name: "Before making changes",
+    options: APPROVAL_OPTIONS,
   },
   {
     id: "appearance",

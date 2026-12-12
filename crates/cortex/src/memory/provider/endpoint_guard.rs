@@ -172,6 +172,8 @@ mod tests {
             ("http://10.2.3.4:9000", true),
             ("http://mem0.example.com/", true),
             ("http://8.8.8.8/", false),
+            // Local-use NAT64 can lead to a public host.
+            ("http://[64:ff9b:1::8.8.8.8]/", false),
             // https to a normal public host: allowed.
             ("https://api.mem0.ai", true),
             ("https://api.getzep.com/", true),

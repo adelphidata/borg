@@ -56,6 +56,7 @@ use system_prompt_cache::SystemPromptCache;
 
 pub use btw::{parse_btw_command, run_btw};
 pub use prompt_assembly::{ContextBreakdown, ContextComponent};
+pub(crate) use tool_classification::is_mutating_tool_call;
 pub use tool_classification::{conditionally_mutating_tool_names, mutating_tool_names};
 
 /// Spawn a background task that logs panics instead of silently swallowing them.
@@ -171,10 +172,12 @@ pub enum AgentEvent {
         /// are capped so the per-session event ring stays small.
         images: Vec<ToolResultImage>,
     },
-    /// Request confirmation from the user for a shell command. Send `true` to approve.
-    ShellConfirmation {
-        command: String,
-        respond: oneshot::Sender<bool>,
+    /// The agent wants to do something that changes the user's system and
+    /// waits for an answer. Dropping `respond` unanswered reads as
+    /// [`ApprovalDecision::Unavailable`](crate::approval::ApprovalDecision).
+    ApprovalRequest {
+        request: crate::approval::ApprovalRequest,
+        respond: oneshot::Sender<crate::approval::ApprovalDecision>,
     },
     /// Real-time output line from a running tool.
     ToolOutputDelta {
@@ -225,7 +228,7 @@ pub enum AgentEvent {
         /// Current status description.
         status: String,
     },
-    /// A user steer message was received and injected into history at a tool boundary.
+    /// A user steer message was received and injected into history.
     SteerReceived { text: String },
     /// The agent's plan has been updated (structured step tracking).
     PlanUpdated { steps: Vec<crate::types::PlanStep> },
@@ -418,7 +421,7 @@ pub struct Agent {
     pub(super) git_repo_root: Option<std::path::PathBuf>,
     /// Arc-wrapped config for cheap cloning into background tasks.
     pub(super) config_arc: Arc<Config>,
-    /// Channel for receiving user steer messages mid-turn (injected at tool boundaries).
+    /// Channel for receiving user steer messages mid-turn (see `drain_steers`).
     pub(super) steer_rx: Option<mpsc::UnboundedReceiver<String>>,
     /// Refuses steers once the turn has made its last check (see `steer`).
     pub(super) steer_gate: Option<Arc<steer::SteerGate>>,
@@ -436,6 +439,9 @@ pub struct Agent {
     /// spawns) whose distinct-argument volume the identical-call guard
     /// cannot bound. Reset at turn start.
     pub(super) expensive_tool_budget: ExpensiveToolBudget,
+    /// What the person has allowed for the rest of this conversation, so the
+    /// same kind of action is not asked about twice.
+    pub(super) approval_grants: crate::approval::SessionGrants,
     /// Per-turn count of attempts on each hallucinated tool name. The first
     /// `unknown_tool_max_per_name - 1` attempts surface the soft
     /// `"Unknown tool"` error so a typo can be corrected; the next strikes
@@ -623,8 +629,9 @@ impl Agent {
         self.db.lock().await
     }
 
-    pub(super) fn latest_user_message_text(&self) -> &str {
-        crate::conversation::latest_user_text(&self.history)
+    /// The text tools are picked, skills ranked and memory searched by.
+    pub(super) fn current_request_text(&self) -> String {
+        crate::conversation::current_request_text(&self.history, self.turn_opening.as_ref())
     }
 
     /// Assemble an `Agent` from pre-computed parts shared by all constructors.
@@ -683,6 +690,7 @@ impl Agent {
             ),
             tool_call_repeat,
             expensive_tool_budget,
+            approval_grants: crate::approval::SessionGrants::default(),
             unknown_tool_tracker,
             turn_reasoning: String::new(),
             turn_reasoning_blocks: Vec::new(),
@@ -1377,11 +1385,19 @@ impl Agent {
                 .clone()
                 .with_session_id(Some(self.session.meta.id.clone()));
         }
-        self.turn_opening = self
-            .history
-            .iter()
-            .rfind(|m| m.role == Role::User && !crate::conversation::is_agent_authored(m))
-            .cloned();
+        // Children spawned from here on ask for approval through this turn.
+        if let Some(control) = self.agent_control.as_ref() {
+            control.approval_relay().point_at(&event_tx);
+        }
+        // A resumed turn keeps the opening it had: a steer may have landed
+        // since. The agent may have been rebuilt in between and have none.
+        if !self.continues_partial_reply() || self.turn_opening.is_none() {
+            self.turn_opening = self
+                .history
+                .iter()
+                .rfind(|m| m.role == Role::User && !crate::conversation::is_agent_authored(m))
+                .cloned();
+        }
         let turn_baseline = self
             .execution_context
             .process_registry()
@@ -1541,6 +1557,23 @@ impl Agent {
             }
 
             self.compact_history_if_needed(&event_tx).await?;
+            // Compaction can be a whole model call long. A steer sent during
+            // it belongs in the request that follows, not the one after, and
+            // its size must be checked too. Each pass takes a new steer, so
+            // the loop ends when the user stops typing, or stops the turn.
+            while !cancel.is_cancelled()
+                && !self.continues_partial_reply()
+                && self.drain_steers(&event_tx).await > 0
+            {
+                self.compact_history_if_needed(&event_tx).await?;
+                // To fit a large steer, the pass can fold the prompt it adds
+                // to, which the model has not read yet.
+                if iteration == 1 {
+                    if let Some(opening) = &self.turn_opening {
+                        crate::conversation::restore_folded_row(&mut self.history, opening);
+                    }
+                }
+            }
             self.warm_skills_cache();
 
             let crate::agent::prompt_assembly::PreparedLlmRequest {
@@ -1864,10 +1897,10 @@ impl Agent {
         // even if the goal stays Active forever.
         match outcome {
             IterationOutcome::EndTurn => {
-                // A user steer that arrived after the last tool boundary is
-                // still buffered — `drain_steers` only runs at tool boundaries,
-                // so a text-only final response would otherwise strand it until
-                // an unrelated future turn. Absorb it and re-enter the loop so
+                // A user steer that arrived after the last request went out is
+                // still buffered — `drain_steers` runs before a request and at
+                // tool boundaries, so a text-only final response would otherwise
+                // strand it until an unrelated future turn. Absorb it and re-enter the loop so
                 // the model acts on the redirect now. This also resolves the
                 // case where a pending steer suppressed the goal continuation
                 // below (the user's input supersedes the synthetic nudge).
@@ -2253,17 +2286,21 @@ impl Agent {
         }
     }
 
+    /// Whether the next request continues the assistant's own partial reply, as
+    /// the first one of a resumed turn does. That reply must stay the last row:
+    /// with a user row after it, the model answers that instead.
+    fn continues_partial_reply(&self) -> bool {
+        self.history
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant)
+    }
+
     /// Hand the model the sub-agents that finished since the last iteration
     /// and that no `wait_for_agent` call collected, as one user-role notice
     /// ([`crate::multi_agent::completion_notice`] says why not a tool row).
     async fn drain_sub_agent_completions(&mut self) {
-        // A resumed turn continues the assistant's own partial reply, which
-        // must stay the last row. The reports wait for the next iteration.
-        if self
-            .history
-            .last()
-            .is_some_and(|m| m.role == Role::Assistant)
-        {
+        // The reports wait for the next iteration.
+        if self.continues_partial_reply() {
             return;
         }
         let Some(ctrl) = self.agent_control.as_mut() else {
@@ -2391,8 +2428,9 @@ impl Agent {
     }
 
     /// Drain pending steer messages from the user and inject them into history.
+    /// Returns how many there were.
     #[instrument(skip_all)]
-    async fn drain_steers(&mut self, event_tx: &mpsc::Sender<AgentEvent>) {
+    async fn drain_steers(&mut self, event_tx: &mpsc::Sender<AgentEvent>) -> usize {
         // Collect all steers first to avoid borrow conflict with self.persist_message
         let steers: Vec<String> = if let Some(ref mut steer_rx) = self.steer_rx {
             let mut collected = Vec::new();
@@ -2401,15 +2439,17 @@ impl Agent {
             }
             collected
         } else {
-            return;
+            return 0;
         };
 
+        let drained = steers.len();
         for steer_text in steers {
             self.persist_message(Message::user(&steer_text)).await;
             let _ = event_tx
                 .send(AgentEvent::SteerReceived { text: steer_text })
                 .await;
         }
+        drained
     }
 
     /// Close the headless browser session if one is open.

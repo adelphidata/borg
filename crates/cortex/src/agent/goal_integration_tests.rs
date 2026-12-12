@@ -35,6 +35,7 @@ async fn agent_with_db(db: Option<Database>) -> Agent {
         turn_count: 0,
         storage_fault: None,
         rate_guard: SessionRateGuard::new(config.security.action_limits.clone()),
+        approval_grants: crate::approval::SessionGrants::default(),
         agent_control: None,
         spawn_depth: 0,
         tools_filter: None,

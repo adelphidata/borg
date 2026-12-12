@@ -47,8 +47,17 @@ const NULL_DEVICE: &str = "/dev/null";
 
 /// Config for the store's own git calls, on top of the parent module's
 /// hardening prelude. Content must round-trip byte for byte, and a snapshot
-/// must never stop to repack.
-const STORE_CONFIG: &[&str] = &["-c", "core.autocrlf=false", "-c", "gc.auto=0"];
+/// must never stop to repack. Replacement refs are ignored: a `refs/replace/`
+/// entry planted in the store would otherwise swap what a checkpoint hands
+/// back for an object it never recorded.
+const STORE_CONFIG: &[&str] = &[
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "core.useReplaceRefs=false",
+];
 
 /// `info/attributes` outranks every `.gitattributes` in the work tree. A
 /// workspace must not be able to route its files through a filter, an

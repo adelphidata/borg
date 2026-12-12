@@ -98,6 +98,18 @@ pub(crate) fn signal_group(pgid: i32, sig: i32) {
     sandbox::process_group::signal_group_or_members(pgid, sig);
 }
 
+/// Whether process group `pgid` still has a member.
+///
+/// Only a definite "no such group" counts as gone. macOS answers `EPERM` for a
+/// group it will not signal as a whole, and that group has members.
+#[cfg(unix)]
+pub(crate) fn group_exists(pgid: i32) -> bool {
+    // SAFETY: FFI call to `killpg` with signal 0, a probe that delivers
+    // nothing. `pgid` is the positive id of a group the caller spawned.
+    let probe = unsafe { libc::killpg(pgid, 0) };
+    probe == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// SIGKILL the process group led by `pid`, for the abandon path where there is
 /// no one left to wait on the tree (a timed-out command whose future we drop).
 ///

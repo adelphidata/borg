@@ -195,8 +195,8 @@ impl<'a> App<'a> {
             AgentEvent::ToolResult { name, result, .. } => {
                 self.handle_event_tool_result(name, result)
             }
-            AgentEvent::ShellConfirmation { command, respond } => {
-                self.handle_event_shell_confirmation(command, respond)
+            AgentEvent::ApprovalRequest { request, respond } => {
+                self.handle_event_approval_request(request, respond)
             }
             AgentEvent::Usage(usage) => self.handle_event_usage(usage),
             // Liveness marker for the sub-agent stall watchdog — nothing to
@@ -245,6 +245,11 @@ impl<'a> App<'a> {
                 self.push_system_message(format!(
                     "Compacted {dropped} messages ({mode} summary, saved ~{saved} tokens)"
                 ));
+            }
+            AgentEvent::SystemNotice { category, text }
+                if category == super::PROMPT_ANSWERED_ELSEWHERE =>
+            {
+                self.handle_approval_answered_elsewhere(&text);
             }
             AgentEvent::SystemNotice { category, text } => {
                 // Daemon-emitted out-of-band notices (posture transitions,
@@ -374,7 +379,9 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_event_tool_executing(&mut self, name: String, args: String) {
+    /// Close the cells of the response that just asked for a tool, so the
+    /// stability walk can move them into scrollback.
+    fn close_response_cells(&mut self) {
         // Drop a trailing empty streaming Assistant cell: models sometimes open
         // with a tool call after emitting no text, which would otherwise leave
         // a dangling cell rendering only the streaming cursor `▊`. The same
@@ -397,6 +404,10 @@ impl<'a> App<'a> {
                 *streaming = false;
             }
         }
+    }
+
+    fn handle_event_tool_executing(&mut self, name: String, args: String) {
+        self.close_response_cells();
         // Status row: "Running <tool>" + a compact args snippet so the user
         // can see *which* call is in flight (e.g. a long-running shell).
         self.stream_status.set_header(format!("Running {name}"));
@@ -478,14 +489,166 @@ impl<'a> App<'a> {
         self.refresh_ambient_status();
     }
 
-    fn handle_event_shell_confirmation(&mut self, command: String, respond: oneshot::Sender<bool>) {
-        self.cells.push(HistoryCell::ShellApproval {
-            command,
+    fn handle_event_approval_request(
+        &mut self,
+        request: cortex::approval::ApprovalRequest,
+        respond: oneshot::Sender<cortex::approval::ApprovalDecision>,
+    ) {
+        let offers_session = request.session_scope.is_some();
+        // The question comes before the tool starts, so it is what ends the
+        // response here. What the response streamed has to leave the viewport
+        // now: left above the card, a few lines of it push the card off screen
+        // and the person is asked to answer something they cannot see.
+        self.close_response_cells();
+        self.cells.push(HistoryCell::Approval {
+            request,
             status: ApprovalStatus::Pending,
         });
+        // One question is answered at a time. Replacing the one on screen
+        // would drop its answer channel, which the daemon reads as "nobody
+        // is here" for a question the person never got to answer.
+        if matches!(self.state, AppState::AwaitingApproval { .. }) {
+            self.queued_approvals.push_back(super::QueuedApproval {
+                respond: Some(respond),
+                offers_session,
+            });
+            return;
+        }
+        self.ask_approval(Some(respond), offers_session);
+    }
+
+    /// Put a question on screen and start its unanswerable moment.
+    fn ask_approval(
+        &mut self,
+        respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
+        offers_session: bool,
+    ) {
+        self.approval_scroll = 0;
         self.state = AppState::AwaitingApproval {
-            respond: Some(respond),
+            respond,
+            offers_session,
+            answerable_at: Instant::now() + super::APPROVAL_ARM_DELAY,
+            choice: None,
         };
+    }
+
+    /// Give the turn the person's answer and move on from the question.
+    pub(super) fn answer_approval(&mut self, decision: cortex::approval::ApprovalDecision) {
+        use cortex::approval::ApprovalDecision;
+        let AppState::AwaitingApproval { respond, .. } = &mut self.state else {
+            return;
+        };
+        if let Some(tx) = respond.take() {
+            // The turn was cancelled while the question was up: nothing is
+            // waiting for the answer.
+            let _ = tx.send(decision);
+        }
+        self.settle_approval(match decision {
+            ApprovalDecision::Allow => ApprovalStatus::Approved,
+            ApprovalDecision::AllowForSession => ApprovalStatus::ApprovedForSession,
+            ApprovalDecision::Deny => ApprovalStatus::Denied,
+            ApprovalDecision::Unavailable => ApprovalStatus::NotAnswered,
+        });
+    }
+
+    /// Act on an answer key once no second letter has followed it.
+    pub fn tick_approval(&mut self) {
+        let AppState::AwaitingApproval {
+            choice: Some(choice),
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        if Instant::now() >= choice.settles_at {
+            let decision = choice.decision;
+            self.answer_approval(decision);
+        }
+    }
+
+    /// Record how the question on screen was settled and move to the next
+    /// one waiting, or back to the turn.
+    pub(super) fn settle_approval(&mut self, shown: ApprovalStatus) {
+        // The oldest open card is the one on screen: cards are pushed in the
+        // order asked and an open one never leaves for the scrollback.
+        let start = self.cells_emitted.min(self.cells.len());
+        if let Some(status) = self.cells[start..].iter_mut().find_map(|cell| match cell {
+            HistoryCell::Approval { status, .. } if matches!(status, ApprovalStatus::Pending) => {
+                Some(status)
+            }
+            _ => None,
+        }) {
+            *status = shown;
+        }
+        match self.queued_approvals.pop_front() {
+            Some(next) => self.ask_approval(next.respond, next.offers_session),
+            None => {
+                self.approval_scroll = 0;
+                self.resume_streaming();
+            }
+        }
+    }
+
+    /// Another window answered. Its answer closed this window's end of the
+    /// question, which is how the card it belongs to is told apart.
+    fn handle_approval_answered_elsewhere(&mut self, value: &str) {
+        use cortex::approval::ApprovalDecision;
+        let shown = match ApprovalDecision::parse(value) {
+            Some(ApprovalDecision::Allow) => ApprovalStatus::Approved,
+            Some(ApprovalDecision::AllowForSession) => ApprovalStatus::ApprovedForSession,
+            Some(ApprovalDecision::Deny) => ApprovalStatus::Denied,
+            Some(ApprovalDecision::Unavailable) | None => ApprovalStatus::NotAnswered,
+        };
+        let closed = |respond: &Option<oneshot::Sender<ApprovalDecision>>| {
+            respond.as_ref().is_none_or(oneshot::Sender::is_closed)
+        };
+        // Questions waiting behind the one on screen: their cards follow it,
+        // in the same order.
+        let start = self.cells_emitted.min(self.cells.len());
+        let mut open_cards = self.cells[start..]
+            .iter_mut()
+            .filter_map(|cell| match cell {
+                HistoryCell::Approval { status, .. }
+                    if matches!(status, ApprovalStatus::Pending) =>
+                {
+                    Some(status)
+                }
+                _ => None,
+            });
+        let on_screen = open_cards.next();
+        let mut kept = std::collections::VecDeque::new();
+        for queued in self.queued_approvals.drain(..) {
+            let card = open_cards.next();
+            if closed(&queued.respond) {
+                if let Some(status) = card {
+                    *status = shown.clone();
+                }
+            } else {
+                kept.push_back(queued);
+            }
+        }
+        self.queued_approvals = kept;
+        let on_screen_closed =
+            matches!(&self.state, AppState::AwaitingApproval { respond, .. } if closed(respond));
+        if on_screen_closed && on_screen.is_some() {
+            self.settle_approval(shown);
+        }
+    }
+
+    /// The turn is over with questions still open: nobody can answer them
+    /// now, and a card left asking would sit in the scrollback offering keys
+    /// that do nothing.
+    pub(super) fn retire_open_approvals(&mut self) {
+        let start = self.cells_emitted.min(self.cells.len());
+        for cell in &mut self.cells[start..] {
+            if let HistoryCell::Approval { status, .. } = cell {
+                if matches!(status, ApprovalStatus::Pending) {
+                    *status = ApprovalStatus::NotAnswered;
+                }
+            }
+        }
+        self.queued_approvals.clear();
+        self.approval_scroll = 0;
     }
 
     fn handle_event_usage(&mut self, usage: cortex::llm::UsageData) {
@@ -497,6 +660,7 @@ impl<'a> App<'a> {
     }
 
     fn handle_event_turn_complete(&mut self) {
+        self.retire_open_approvals();
         let flush_width = if self.last_viewport_width > 0 {
             self.last_viewport_width
         } else {
@@ -599,6 +763,7 @@ impl<'a> App<'a> {
     }
 
     fn handle_event_error(&mut self, e: String) {
+        self.retire_open_approvals();
         let flush_width = if self.last_viewport_width > 0 {
             self.last_viewport_width
         } else {
@@ -797,6 +962,7 @@ impl<'a> App<'a> {
             DEFAULT_FLUSH_WIDTH
         };
         self.event_rx = None;
+        self.retire_open_approvals();
         let split = self.cells_emitted.min(self.cells.len());
         for cell in self.cells[split..].iter_mut() {
             if let HistoryCell::Assistant { streaming, .. } = cell {

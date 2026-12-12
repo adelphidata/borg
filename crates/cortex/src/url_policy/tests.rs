@@ -193,23 +193,68 @@ async fn ipv4_embedded_in_ipv6_takes_the_v4_verdict() {
             other => panic!("expected Block for {ip}, got {other:?}"),
         }
     }
-    for ip in ["64:ff9b::a00:1", "64:ff9b::7f00:1", "::127.0.0.1"] {
+    for ip in [
+        "64:ff9b::a00:1",
+        "64:ff9b::7f00:1",
+        "::127.0.0.1",
+        // A local-use NAT64 address leads wherever that network's gateway
+        // sends it, so it counts as private whatever it carries.
+        "64:ff9b:1:808:8:800::",
+        "64:ff9b:1:1::808:808",
+    ] {
         match classify(&format!("http://[{ip}]/"), &cfg_default()).await {
             ClassifyOutcome::Block { rule, .. } => assert_eq!(rule, "private_ip", "{ip}"),
             other => panic!("expected Block for {ip}, got {other:?}"),
         }
     }
     // On an IPv6-only network every v4-only public host resolves like this.
-    for ip in [
-        "64:ff9b::808:808",
-        "64:ff9b:1:808:8:800::",
-        "64:ff9b:1:1::808:808",
+    let out = classify("http://[64:ff9b::808:808]/", &cfg_default()).await;
+    assert!(matches!(out, ClassifyOutcome::Allow { .. }), "{out:?}");
+}
+
+/// Spec: a NAT64 address reaches the v4 address inside it, so it gets that
+/// address's verdict. A public one stays open: on an IPv6-only network DNS64
+/// gives every v4-only site an address of this form.
+#[tokio::test]
+async fn nat64_addresses_get_the_verdict_of_the_v4_address_they_reach() {
+    for (url, want) in [
+        ("http://[64:ff9b::a9fe:a9fe]/", Some("ssrf_blocked_ip")), // 169.254.169.254
+        ("http://[64:ff9b::10.0.0.1]/", Some("private_ip")),
+        ("http://[64:ff9b::127.0.0.1]/", Some("private_ip")),
+        ("http://[64:ff9b:1::10.0.0.1]/", Some("private_ip")), // local-use prefix
+        ("http://[64:ff9b::93.184.216.34]/", None),
     ] {
-        let out = classify(&format!("http://[{ip}]/"), &cfg_default()).await;
-        assert!(
-            matches!(out, ClassifyOutcome::Allow { .. }),
-            "{ip}: {out:?}"
-        );
+        let rule = match classify(url, &cfg_default()).await {
+            ClassifyOutcome::Block { rule, .. } => Some(rule),
+            ClassifyOutcome::Allow { .. } => None,
+            other => panic!("{url}: unexpected {other:?}"),
+        };
+        assert_eq!(rule.as_deref(), want, "{url}");
+    }
+}
+
+/// Spec: `allow_private_urls` never opens cloud metadata, wherever the local
+/// NAT64 prefix length puts the v4 address (RFC 6052, section 2.2).
+#[test]
+fn local_nat64_never_reaches_metadata() {
+    for ip in [
+        "64:ff9b:1:a9fe:a9:fe00::",   // /48
+        "64:ff9b:1:a9:fe:a9fe::",     // /56
+        "64:ff9b:1:0:a9:fea9:fe00:0", // /64
+        "64:ff9b:1::169.254.169.254", // /96
+    ] {
+        let ip: std::net::IpAddr = ip.parse().expect("ip");
+        assert!(ssrf::is_always_blocked_ip(&ip), "{ip}");
+    }
+    let lan: std::net::IpAddr = "64:ff9b:1::10.0.0.1".parse().expect("ip");
+    assert!(!ssrf::is_always_blocked_ip(&lan));
+}
+
+#[test]
+fn ipv4_compatible_loopback_is_private() {
+    for (ip, want) in [("::127.0.0.1", true), ("::1", true), ("::8.8.8.8", false)] {
+        let ip: std::net::IpAddr = ip.parse().expect("ip");
+        assert_eq!(is_private_class(&ip), want, "{ip}");
     }
 }
 

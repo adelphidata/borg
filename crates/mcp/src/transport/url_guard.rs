@@ -243,32 +243,46 @@ fn ip_is_always_blocked(ip: IpAddr) -> bool {
     }
 }
 
+/// `64:ff9b:1::/48` — NAT64 prefix for use inside one network (RFC 8215).
+fn is_local_nat64(v6: Ipv6Addr) -> bool {
+    v6.segments()[..3] == [0x64, 0xff9b, 1]
+}
+
+/// Every v4 address a local NAT64 address can stand for, one for each prefix
+/// length RFC 6052 allows inside the range (/48, /56, /64, /96; octet 8 is
+/// always skipped). `None` for any other address.
+fn local_nat64_v4_candidates(v6: Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
+    let o = v6.octets();
+    is_local_nat64(v6).then(|| {
+        [
+            Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+            Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+            Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+            Ipv4Addr::new(o[12], o[13], o[14], o[15]),
+        ]
+    })
+}
+
 /// The IPv4 addresses a packet to `v6` can end up at, so the v4 checks apply
 /// to `::ffff:169.254.169.254` and friends: mapped, compatible, 6to4, NAT64
-/// (`64:ff9b::/96`, `64:ff9b:1::/48`) and Teredo (server, and the bit-inverted
-/// client). Mirrors the cortex-side `ssrf::embedded_v4s`.
+/// (`64:ff9b::/96`, and every layout of `64:ff9b:1::/48`) and Teredo (server,
+/// and the bit-inverted client). Mirrors the cortex-side `ssrf::embedded_v4s`.
 fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
     let pair = |hi: u16, lo: u16| Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
     let found = match v6.segments() {
         [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
         | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
-        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None],
-        // The local-use prefix is a /48, whose layout puts the address around
-        // the reserved octet in the middle and ignores the rest (RFC 6052,
-        // 2.2). A network may also carve a /96 out of it, with the address at
-        // the end as usual. Nothing in the address says which, so both count.
-        [0x64, 0xff9b, 1, hi, mid, low, end_hi, end_lo] => {
-            let middle = (mid, low) != (0, 0);
-            [
-                middle.then(|| pair(hi, (mid & 0xff) << 8 | low >> 8)),
-                (!middle || (end_hi, end_lo) != (0, 0)).then(|| pair(end_hi, end_lo)),
-            ]
+        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None, None, None],
+        [0x64, 0xff9b, 1, ..] => {
+            local_nat64_v4_candidates(v6).map_or([None; 4], |v4s| v4s.map(Some))
         }
         [0x2001, 0, server_hi, server_lo, _, _, client_hi, client_lo] => [
             Some(pair(server_hi, server_lo)),
             Some(pair(!client_hi, !client_lo)),
+            None,
+            None,
         ],
-        _ => [None, None],
+        _ => [None; 4],
     };
     found.into_iter().flatten()
 }
@@ -294,6 +308,8 @@ fn ip_is_local(ip: IpAddr) -> bool {
             (seg[0] & 0xfe00) == 0xfc00
             // fe80::/10 link-local
                 || (seg[0] & 0xffc0) == 0xfe80
+                || is_local_nat64(v6)
+            // `::ffff:127.0.0.1` is not `is_loopback()` as a v6 address.
                 || embedded_v4s(v6).any(|v4| ip_is_local(IpAddr::V4(v4)))
         }
     }
@@ -343,6 +359,13 @@ mod tests {
             "https://172.16.0.1/mcp",
             "https://[fc00::1]/mcp",
             "https://[fe80::1]/mcp",
+            // A private v4 address inside each v6 form that reaches it.
+            "https://[::ffff:127.0.0.1]/mcp",
+            "https://[::127.0.0.1]/mcp",
+            "https://[::ffff:10.0.0.5]/mcp",
+            "https://[2002:c0a8:0101::1]/mcp", // 192.168.1.1
+            "https://[64:ff9b::10.0.0.5]/mcp",
+            "https://[64:ff9b:1::10.0.0.5]/mcp",
             "https://169.254.169.254/latest/meta-data/",
             "https://metadata.google.internal/computeMetadata/v1/",
         ] {
@@ -502,8 +525,11 @@ mod tests {
             "https://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254/",
             "https://[::ffff:169.254.169.254]/",
-            "https://168.63.129.16/",   // Azure wireserver
-            "https://100.100.100.200/", // Alibaba metadata
+            "https://[64:ff9b::169.254.169.254]/",
+            "https://[64:ff9b:1::169.254.169.254]/",
+            "https://[64:ff9b:1:a9fe:a9:fe00::]/", // the same, /48 layout
+            "https://168.63.129.16/",              // Azure wireserver
+            "https://100.100.100.200/",            // Alibaba metadata
         ] {
             let err = check_url_syntactic(url, &permissive).unwrap_err();
             assert!(
@@ -542,8 +568,9 @@ mod tests {
 
     /// An IPv6 address that carries an IPv4 one reaches that v4 host, so it
     /// takes the v4 verdict. The metadata forms are refused at any setting,
-    /// the local ones only by default, and a public v4 behind NAT64 stays
-    /// reachable: that is every v4-only host on an IPv6-only network.
+    /// the local ones only by default, and a public v4 behind the well-known
+    /// NAT64 prefix stays reachable: that is every v4-only host on an
+    /// IPv6-only network.
     #[test]
     fn embedded_ipv4_takes_the_verdict_of_the_v4_address() {
         // (address, always blocked, local)
@@ -553,8 +580,10 @@ mod tests {
             ("64:ff9b:1::a9fe:a9fe", true, true),
             ("64:ff9b:1:a9fe:a9:fe00::", true, true),
             ("64:ff9b:1:a9fe:a9:fe00:808:808", true, true),
-            ("64:ff9b:1:1::808:808", false, false),
-            ("64:ff9b:1:808:8:800::", false, false),
+            // The local-use prefix leads wherever that network's gateway
+            // sends it, so it is local whatever it carries.
+            ("64:ff9b:1:1::808:808", false, true),
+            ("64:ff9b:1:808:8:800::", false, true),
             ("2002:a9fe:a9fe::1", true, true),
             // Teredo: metadata address as the server, then as the client.
             ("2001:0:a9fe:a9fe::", true, true),

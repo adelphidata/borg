@@ -482,6 +482,10 @@ mod tests {
         /// When present, `open_session` blocks acquiring a permit — lets a
         /// test pile up in-flight requests to hit the dispatcher cap.
         open_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// When set, the turn asks before acting, waits for the answer and
+        /// streams it back as `ANSWER:<wire value>`, the way the agent parks
+        /// a turn on a question.
+        asks: Option<cortex::approval::ApprovalRequest>,
     }
 
     #[async_trait]
@@ -531,6 +535,25 @@ mod tests {
                         let _ = tx.send(AgentEvent::Error(format!("fs write: {e}"))).await;
                         return;
                     }
+                    let _ = tx.send(AgentEvent::TurnComplete).await;
+                });
+                return Ok(rx);
+            }
+            if let Some(request) = self.asks.clone() {
+                tokio::spawn(async move {
+                    let (respond, answer) = tokio::sync::oneshot::channel();
+                    let _ = tx
+                        .send(AgentEvent::ApprovalRequest { request, respond })
+                        .await;
+                    let decision = answer
+                        .await
+                        .unwrap_or(cortex::approval::ApprovalDecision::Unavailable);
+                    let _ = tx
+                        .send(AgentEvent::TextDelta(format!(
+                            "ANSWER:{}",
+                            decision.as_wire()
+                        )))
+                        .await;
                     let _ = tx.send(AgentEvent::TurnComplete).await;
                 });
                 return Ok(rx);
@@ -605,6 +628,7 @@ mod tests {
             onboarding_err: false,
             cancel_fails: false,
             open_gate: None,
+            asks: None,
         }
     }
 
@@ -2593,6 +2617,265 @@ mod tests {
                     && f["params"]["update"]["content"]["text"] == json!("FS:BUF")
             }),
             "the buffer content returned by the IDE must reach the turn: {frames:?}"
+        );
+    }
+
+    fn delete_request() -> cortex::approval::ApprovalRequest {
+        cortex::approval::ApprovalRequest {
+            tool: "run_shell".into(),
+            title: "Borg wants to run a command".into(),
+            detail: "rm -rf build".into(),
+            session_scope: Some("rm commands".into()),
+            destructive: true,
+        }
+    }
+
+    /// Run one turn that asks `request`, answer the editor's permission
+    /// prompt with `reply` (a JSON-RPC `result` or `error` member), and
+    /// return the prompt as the editor got it with every frame written.
+    async fn turn_that_asks(
+        request: cortex::approval::ApprovalRequest,
+        reply: &str,
+    ) -> (Value, Vec<Value>) {
+        use tokio::io::AsyncWriteExt;
+        let mut daemon = fake_daemon();
+        daemon.asks = Some(request);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().to_string();
+        let (mut input, input_reader) = tokio::io::duplex(4096);
+        let (writer, output) = CaptureWriter::new();
+        let transport = tokio::spawn(run_transport(daemon, BufReader::new(input_reader), writer));
+        input
+            .write_all(
+                format!(
+                    concat!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{{\"cwd\":\"{}\"}}}}\n",
+                        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"sess-1\",\"prompt\":[{{\"type\":\"text\",\"text\":\"go\"}}]}}}}\n",
+                    ),
+                    cwd
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write requests");
+
+        let asked = wait_for_outbound_frame(&output, "session/request_permission").await;
+        let id = asked["id"].clone();
+        input
+            .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{reply}}}\n").as_bytes())
+            .await
+            .expect("write the answer");
+        wait_for_predicate_frame(&output, |f| {
+            f["id"] == json!(2) && f.get("method").is_none()
+        })
+        .await;
+        drop(input);
+        tokio::time::timeout(std::time::Duration::from_secs(5), transport)
+            .await
+            .expect("transport must exit after EOF")
+            .expect("join")
+            .expect("run_transport");
+        let frames = parse_lines(output.lock().unwrap().clone());
+        (asked, frames)
+    }
+
+    fn answer_the_turn_got(frames: &[Value]) -> String {
+        frames
+            .iter()
+            .find_map(|f| {
+                f["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .and_then(|text| text.strip_prefix("ANSWER:"))
+            })
+            .unwrap_or_else(|| panic!("the turn got no answer: {frames:?}"))
+            .to_string()
+    }
+
+    fn prompt_tool_call_status(asked: &Value, frames: &[Value]) -> String {
+        let id = &asked["params"]["toolCall"]["toolCallId"];
+        frames
+            .iter()
+            .find(|f| {
+                f["params"]["update"]["sessionUpdate"] == json!("tool_call_update")
+                    && &f["params"]["update"]["toolCallId"] == id
+            })
+            .unwrap_or_else(|| panic!("the prompt's tool call was left open: {frames:?}"))["params"]
+            ["update"]["status"]
+            .as_str()
+            .expect("status")
+            .to_string()
+    }
+
+    /// Before this the question was dropped unanswered, so every change an
+    /// editor session wanted to make came back as "nobody can approve".
+    #[tokio::test]
+    async fn a_change_is_put_to_the_person_at_the_editor_and_their_choice_decides() {
+        let (asked, frames) = turn_that_asks(
+            delete_request(),
+            r#""result":{"outcome":{"outcome":"selected","optionId":"allow_for_chat"}}"#,
+        )
+        .await;
+
+        let params = &asked["params"];
+        assert_eq!(params["sessionId"], json!("sess-1"));
+        assert_eq!(
+            params["toolCall"]["title"],
+            json!("Borg wants to run a command")
+        );
+        assert_eq!(params["toolCall"]["kind"], json!("execute"));
+        assert_eq!(params["toolCall"]["status"], json!("pending"));
+        assert_eq!(
+            params["toolCall"]["content"][0]["content"]["text"],
+            json!("rm -rf build\n\nThis may be hard to undo.")
+        );
+        let options: Vec<(&str, &str)> = params["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .map(|o| (o["name"].as_str().unwrap(), o["kind"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("Allow", "allow_once"),
+                ("Allow rm commands in this chat", "allow_always"),
+                ("Deny", "reject_once"),
+            ]
+        );
+
+        assert_eq!(answer_the_turn_got(&frames), "always");
+        assert_eq!(prompt_tool_call_status(&asked, &frames), "completed");
+        let closed = frames
+            .iter()
+            .position(|f| f["params"]["update"]["sessionUpdate"] == json!("tool_call_update"))
+            .expect("closed");
+        let answered = frames
+            .iter()
+            .position(|f| f["params"]["update"]["sessionUpdate"] == json!("agent_message_chunk"))
+            .expect("answered");
+        assert!(
+            closed < answered,
+            "the prompt closes before the turn moves on"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_action_asked_about_every_time_offers_no_chat_wide_choice() {
+        let mut request = delete_request();
+        request.session_scope = None;
+        request.destructive = false;
+        let (asked, frames) = turn_that_asks(
+            request,
+            r#""result":{"outcome":{"outcome":"selected","optionId":"deny"}}"#,
+        )
+        .await;
+        let kinds: Vec<&str> = asked["params"]["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["allow_once", "reject_once"]);
+        assert_eq!(
+            asked["params"]["toolCall"]["content"][0]["content"]["text"],
+            json!("rm -rf build")
+        );
+        assert_eq!(answer_the_turn_got(&frames), "false");
+        assert_eq!(prompt_tool_call_status(&asked, &frames), "failed");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_editor_closed_or_answered_strangely_allows_nothing() {
+        for reply in [
+            r#""result":{"outcome":{"outcome":"cancelled"}}"#,
+            r#""result":{"outcome":{"outcome":"selected","optionId":"something-else"}}"#,
+            r#""result":{}"#,
+        ] {
+            let (_, frames) = turn_that_asks(delete_request(), reply).await;
+            assert_eq!(answer_the_turn_got(&frames), "false", "{reply}");
+        }
+    }
+
+    /// An editor without permission prompts must not read as a refusal by
+    /// the person: the agent says nobody could be asked.
+    #[tokio::test]
+    async fn an_editor_that_cannot_ask_counts_as_nobody_there() {
+        let (asked, frames) = turn_that_asks(
+            delete_request(),
+            r#""error":{"code":-32601,"message":"Method not found"}"#,
+        )
+        .await;
+        assert_eq!(answer_the_turn_got(&frames), "unavailable");
+        assert_eq!(prompt_tool_call_status(&asked, &frames), "failed");
+    }
+
+    /// A turn can end with its question still up (cancelled, or failed).
+    /// The prompt's wait ends with it instead of holding its slot forever.
+    #[tokio::test]
+    async fn a_turn_that_ends_with_its_prompt_open_stops_waiting_for_the_editor() {
+        let daemon = fake_daemon();
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        daemon.events.lock().await.insert(
+            "sess-1".into(),
+            vec![
+                AgentEvent::ApprovalRequest {
+                    request: delete_request(),
+                    respond,
+                },
+                AgentEvent::Error("cancelled".into()),
+            ],
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().to_path_buf();
+        let state = AcpState {
+            daemon,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            client_capabilities: Arc::new(StdMutex::new(ClientCapabilities::default())),
+            onboarding_confirmed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            daemon_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+        };
+        state.sessions.lock().await.insert(
+            "sess-1".into(),
+            SessionRecord {
+                workspace_cwd: workspace.clone(),
+                workspace_root: workspace,
+                runtime: SessionRuntime::default(),
+            },
+        );
+        let (writer, output) = CaptureWriter::new();
+        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
+        let callback_client = callback_client_over(writer.clone());
+        let pending = callback_client.pending.clone();
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(json!(2)),
+            method: "session/prompt".to_string(),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "prompt": [{"type": "text", "text": "go"}],
+            })),
+        };
+        handle_request(state, req, writer, callback_client)
+            .await
+            .expect("a cancelled turn is not a failure");
+
+        // The frame is written after the wait for its answer is recorded.
+        wait_for_outbound_frame(&output, "session/request_permission").await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pending.lock().await.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt is still waiting on the editor"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let frames = parse_lines(output.lock().unwrap().clone());
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f["params"]["update"]["sessionUpdate"] == json!("tool_call_update")),
+            "nothing was decided, so nothing is reported as decided: {frames:?}"
         );
     }
 

@@ -74,12 +74,16 @@ pub(crate) fn outcome_of(collected: CollectOutcome, timeout_secs: u64) -> RunOut
             result: None,
             error: Some(error),
         },
-        CollectOutcome::InteractivePromptRequested(_) => RunOutcome {
+        CollectOutcome::InteractivePromptRequested(detail) => RunOutcome {
             status: event_status::FAILED,
             result: None,
             error: Some(
-                "Stopped to ask a question, but nobody answers a subscription run. Say in the instruction what to do instead of asking."
-                    .to_string(),
+                if detail.starts_with(crate::session::convert::PROMPT_REQUEST_APPROVAL) {
+                    "Stopped for approval to make a change, but nobody answers a subscription run. Turn off \"Ask before making changes\" in Settings to let it act on its own."
+                } else {
+                    "Stopped to ask a question, but nobody answers a subscription run. Say in the instruction what to do instead of asking."
+                }
+                .to_string(),
             ),
         },
     }

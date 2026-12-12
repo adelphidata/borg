@@ -1016,15 +1016,18 @@ async fn collect_agent_response(
                             response_text.push_str(&format!("\n\n[Error: {friendly}]"));
                         }
                     }
-                    AgentEvent::ShellConfirmation { respond, command } => {
+                    AgentEvent::ApprovalRequest { respond, request } => {
+                        // A channel has no approve button, so the action is
+                        // skipped and the agent says which one in its reply.
                         // Audit-trail event, not an error condition. INFO so it's
                         // visible without `RUST_LOG=warn` flagging it as a problem.
-                        info!(channel = %channel_name, command = %command, "auto-denying shell confirmation in gateway mode");
-                        response_text
-                            .push_str("\n[Operation denied: shell command requires confirmation]");
-                        if respond.send(false).is_err() {
+                        info!(channel = %channel_name, tool = %request.tool, action = %request.detail, "approval unavailable in gateway mode");
+                        if respond
+                            .send(cortex::approval::ApprovalDecision::Unavailable)
+                            .is_err()
+                        {
                             warn!(
-                                "Failed to send shell-confirmation denial on channel '{channel_name}': receiver dropped"
+                                "Failed to answer approval request on channel '{channel_name}': receiver dropped"
                             );
                         }
                     }
@@ -1153,7 +1156,7 @@ async fn collect_agent_response(
 /// Returns true if an `AgentEvent` represents the agent making forward
 /// progress. Used to reset the inactivity timer in `collect_agent_response`.
 ///
-/// `UserInputRequest` and `ShellConfirmation` are intentionally excluded:
+/// `UserInputRequest` and `ApprovalRequest` are intentionally excluded:
 /// they mean the agent is *waiting on the user*, not working, so the
 /// inactivity timer should keep counting.
 fn event_is_activity(event: &AgentEvent) -> bool {
@@ -2687,13 +2690,19 @@ mod tests {
     }
 
     #[test]
-    fn event_is_activity_excludes_user_input_and_shell() {
+    fn event_is_activity_excludes_user_input_and_approval() {
         use cortex::tool_handlers::user_input::Answer;
-        let (txb, _rxb) = tokio::sync::oneshot::channel::<bool>();
+        let (txb, _rxb) = tokio::sync::oneshot::channel();
         let (txs, _rxs) =
             tokio::sync::oneshot::channel::<std::collections::HashMap<String, Answer>>();
-        assert!(!event_is_activity(&AgentEvent::ShellConfirmation {
-            command: "ls".into(),
+        assert!(!event_is_activity(&AgentEvent::ApprovalRequest {
+            request: cortex::approval::ApprovalRequest {
+                tool: "run_shell".into(),
+                title: "Borg wants to run a command".into(),
+                detail: "touch x".into(),
+                session_scope: None,
+                destructive: false,
+            },
             respond: txb,
         }));
         assert!(!event_is_activity(&AgentEvent::UserInputRequest {
