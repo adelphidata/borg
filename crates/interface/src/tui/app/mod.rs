@@ -105,6 +105,17 @@ pub(super) trait PopupHandler {
 /// otherwise allow a command nobody has read.
 pub(crate) const APPROVAL_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// A question that arrived while another was on screen. Two helper agents
+/// can each want a change at the same moment; they are answered in turn.
+pub struct QueuedApproval {
+    pub respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
+    pub offers_session: bool,
+}
+
+/// What another window answered a question with, as the daemon's
+/// `prompt_resolved` event carries it to this one.
+pub(crate) const PROMPT_ANSWERED_ELSEWHERE: &str = "prompt_resolved";
+
 pub enum AppState {
     Idle,
     // Live header/details shown beside the elapsed clock live on `App` as
@@ -574,6 +585,13 @@ pub struct App<'a> {
     pub last_prompt_tokens: u64,
     /// Messages queued by Enter during streaming, auto-submitted FIFO on turn complete
     pub queued_messages: VecDeque<QueuedMessage>,
+    /// Questions waiting behind the one on screen, oldest first.
+    pub queued_approvals: VecDeque<QueuedApproval>,
+    /// Rows the open approval card is scrolled by, when it is taller than
+    /// the terminal.
+    pub approval_scroll: u16,
+    /// Rows of the open approval card that do not fit, as of the last draw.
+    pub approval_overflow: u16,
     /// Whether the last agent turn ended with an error (pauses queue drain)
     pub last_turn_errored: bool,
     /// Whether the "[queue paused]" message has already been shown (prevents duplicates)
@@ -728,6 +746,9 @@ impl<'a> App<'a> {
             session_completion_tokens: 0,
             last_prompt_tokens: 0,
             queued_messages: VecDeque::new(),
+            queued_approvals: VecDeque::new(),
+            approval_scroll: 0,
+            approval_overflow: 0,
             last_turn_errored: false,
             queue_pause_notified: false,
             pending_notification: None,

@@ -174,7 +174,10 @@ impl<'a> App<'a> {
         if is_suspend_key(&key) && !self.any_popup_visible() && !self.wants_alt_screen() {
             return Ok(AppAction::Suspend);
         }
-        if matches!(self.state, AppState::Idle | AppState::Streaming { .. }) {
+        if matches!(
+            self.state,
+            AppState::Idle | AppState::Streaming { .. } | AppState::AwaitingApproval { .. }
+        ) {
             // A burst that went idle is finished text. It goes into the
             // composer before this key is routed, and the popups follow:
             // a popup still filtered by what was there before the paste
@@ -223,7 +226,20 @@ impl<'a> App<'a> {
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
         use cortex::approval::ApprovalDecision;
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // A draft in the composer means the person was typing when the card
+        // came up. Their keys keep going to the draft, where the `a` of
+        // "wait" is a letter and not "allow for this chat". Sending or
+        // clearing the draft gives the keys back to the question. Esc stays
+        // the question's: it only ever refuses.
+        if self.composer.has_draft() && key.code != KeyCode::Esc {
+            let action = self.handle_key_streaming(key)?;
+            if !matches!(self.state, AppState::AwaitingApproval { .. }) {
+                // The draft's key stopped the turn (Ctrl+C, /cancel).
+                self.retire_open_approvals();
+            }
+            return Ok(action);
+        }
         let AppState::AwaitingApproval {
             respond,
             offers_session,
@@ -232,20 +248,32 @@ impl<'a> App<'a> {
         else {
             return Ok(AppAction::Continue);
         };
-        // A key still on its way from the last question must not answer this
-        // one before it has been drawn.
-        if std::time::Instant::now() < *answerable_at {
+        // A key still on its way from the last question, or the tail of a
+        // word being typed, must not answer this one before it has been
+        // read. Each such key starts the wait again, so only a key pressed
+        // after a pause counts.
+        let now = std::time::Instant::now();
+        if now < *answerable_at {
+            *answerable_at = now + super::APPROVAL_ARM_DELAY;
             return Ok(AppAction::Continue);
         }
+        // Ctrl+A and Ctrl+N are editing keys, not answers.
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let (decision, shown) = match key.code {
-            KeyCode::Char('y' | 'Y') => (ApprovalDecision::Allow, ApprovalStatus::Approved),
-            KeyCode::Char('a' | 'A') if *offers_session => (
+            KeyCode::Char('y' | 'Y') if plain => {
+                (ApprovalDecision::Allow, ApprovalStatus::Approved)
+            }
+            KeyCode::Char('a' | 'A') if plain && *offers_session => (
                 ApprovalDecision::AllowForSession,
                 ApprovalStatus::ApprovedForSession,
             ),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                (ApprovalDecision::Deny, ApprovalStatus::Denied)
-            }
+            KeyCode::Char('n' | 'N') if plain => (ApprovalDecision::Deny, ApprovalStatus::Denied),
+            KeyCode::Esc => (ApprovalDecision::Deny, ApprovalStatus::Denied),
+            // A card taller than the terminal is read by scrolling it.
+            KeyCode::Up => return Ok(self.scroll_approval(-1)),
+            KeyCode::Down => return Ok(self.scroll_approval(1)),
+            KeyCode::PageUp => return Ok(self.scroll_approval(-10)),
+            KeyCode::PageDown => return Ok(self.scroll_approval(10)),
             _ => return Ok(AppAction::Continue),
         };
         if let Some(tx) = respond.take() {
@@ -253,11 +281,15 @@ impl<'a> App<'a> {
             // waiting for the answer.
             let _ = tx.send(decision);
         }
-        if let Some(HistoryCell::Approval { status, .. }) = self.cells.last_mut() {
-            *status = shown;
-        }
-        self.resume_streaming();
+        self.settle_approval(shown);
         Ok(AppAction::Continue)
+    }
+
+    fn scroll_approval(&mut self, rows: i32) -> AppAction {
+        let max = i32::from(self.approval_overflow);
+        let next = (i32::from(self.approval_scroll) + rows).clamp(0, max);
+        self.approval_scroll = u16::try_from(next).unwrap_or(0);
+        AppAction::Continue
     }
 
     fn handle_key_plan_review(&mut self, key: crossterm::event::KeyEvent) -> Result<AppAction> {
@@ -381,6 +413,7 @@ impl<'a> App<'a> {
                 });
             }
             self.previous_collab_mode = None;
+            self.retire_open_approvals();
             self.state = AppState::Idle;
         } else if key.code == KeyCode::Up && key.modifiers.contains(KeyModifiers::ALT) {
             // Pop last queued message back into composer for editing

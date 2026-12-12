@@ -219,7 +219,18 @@ impl<'a> App<'a> {
         // frame, never rendered in the viewport itself.
         self.flush_branded_header_once();
 
-        frame.render_widget(self.pending_cells_paragraph(area.width), area);
+        let cells = self.pending_cells_paragraph(area.width);
+        // A question taller than the terminal is scrolled by its reader;
+        // anything else shows from its top.
+        let asking = matches!(self.state, AppState::AwaitingApproval { .. });
+        let rows = u16::try_from(cells.line_count(area.width)).unwrap_or(u16::MAX);
+        self.approval_overflow = if asking {
+            rows.saturating_sub(area.height)
+        } else {
+            0
+        };
+        self.approval_scroll = self.approval_scroll.min(self.approval_overflow);
+        frame.render_widget(cells.scroll((self.approval_scroll, 0)), area);
     }
 
     /// The un-flushed cells as the viewport draws them.
@@ -306,18 +317,33 @@ impl<'a> App<'a> {
         }
         let line = match &self.state {
             AppState::Streaming { .. } => unreachable!("handled above"),
-            AppState::AwaitingApproval { offers_session, .. } => Line::from(vec![Span::styled(
-                format!(
-                    " {} Borg is waiting for your answer — press {}",
-                    theme::BULLET,
-                    if *offers_session {
-                        "y, a or n"
-                    } else {
-                        "y or n"
-                    }
-                ),
-                theme::tool_style(),
-            )]),
+            AppState::AwaitingApproval { offers_session, .. } => {
+                let keys = if *offers_session {
+                    "y, a or n"
+                } else {
+                    "y or n"
+                };
+                // Say why the keys are not answering, or that there is more
+                // of the action to read.
+                let how = if self.composer.has_draft() {
+                    format!("send or clear your message, then press {keys}")
+                } else if self.approval_overflow > self.approval_scroll {
+                    format!("↓ to read the rest, then press {keys}")
+                } else {
+                    format!("press {keys}")
+                };
+                let more = match self.queued_approvals.len() {
+                    0 => String::new(),
+                    n => format!(" ({n} more waiting)"),
+                };
+                Line::from(vec![Span::styled(
+                    format!(
+                        " {} Borg is waiting for your answer — {how}{more}",
+                        theme::BULLET
+                    ),
+                    theme::tool_style(),
+                )])
+            }
             AppState::PlanReview => Line::from(vec![Span::styled(
                 format!(" {} Plan ready — choose an action", theme::BULLET),
                 theme::tool_style(),

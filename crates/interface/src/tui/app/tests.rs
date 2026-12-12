@@ -3537,8 +3537,8 @@ fn a_question_with_a_long_action_gets_the_rows_to_show_it() {
     let text = screen(&mut app, 80, 30);
     assert!(text.contains("Borg wants to run a command"), "{text}");
     assert!(text.contains("Edit src/file1.rs"), "{text}");
-    assert!(text.contains("Edit src/file12.rs"), "{text}");
-    assert!(text.contains("8 more lines"), "{text}");
+    assert!(text.contains("Edit src/file20.rs"), "{text}");
+    assert!(!text.contains("more lines"), "{text}");
     assert!(text.contains("a allow file changes in this chat"), "{text}");
 }
 
@@ -3555,13 +3555,39 @@ fn a_question_on_a_short_terminal_keeps_the_composer_and_the_keys_row() {
         respond,
     });
 
-    // Too short for the whole card: it is cut from the bottom, and the rows
-    // under it still say a question is waiting and which keys answer it.
+    // Too short for the whole card. The rows under it still say a question
+    // is waiting, which keys answer it, and that there is more to read.
     let text = screen(&mut app, 80, 10);
     assert_eq!(text.lines().count(), 10, "{text}");
     assert!(text.contains("Borg wants to run a command"), "{text}");
-    assert!(text.contains("press y or n"), "{text}");
+    assert!(text.contains("Edit src/file1.rs"), "{text}");
+    assert!(!text.contains("Edit src/file20.rs"), "{text}");
+    assert!(
+        text.contains("↓ to read the rest, then press y or n"),
+        "{text}"
+    );
     assert!(text.contains("y to allow"), "{text}");
+
+    // Scrolling brings the end of the action, and the card's last line, up.
+    read_the_question(&mut app);
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::PageDown)).unwrap();
+        screen(&mut app, 80, 10);
+    }
+    let text = screen(&mut app, 80, 10);
+    assert!(text.contains("Edit src/file20.rs"), "{text}");
+    assert!(text.contains("y allow"), "{text}");
+    assert!(text.contains("— press y or n"), "{text}");
+    assert!(
+        matches!(app.state, AppState::AwaitingApproval { .. }),
+        "scrolling answers nothing"
+    );
+
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    let text = screen(&mut app, 80, 10);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
 }
 
 #[test]
@@ -3636,18 +3662,239 @@ fn an_action_asked_about_every_time_offers_no_standing_answer() {
 }
 
 #[test]
-fn a_long_action_is_cut_to_a_readable_card() {
+fn an_open_question_shows_its_whole_action_and_an_answered_one_keeps_the_head() {
     let mut request = approval_request(None, true);
     request.detail = (1..=30)
         .map(|n| format!("Delete file{n}.txt"))
         .collect::<Vec<_>>()
         .join("\n");
-    let cell = HistoryCell::Approval {
-        request,
+    let open = HistoryCell::Approval {
+        request: request.clone(),
         status: crate::tui::history::ApprovalStatus::Pending,
     };
-    let text = flatten(&cell.render(80, None));
+    let text = flatten(&open.render(80, None));
+    assert!(text.contains("Delete file30.txt"), "{text}");
+    assert!(!text.contains("more lines"), "{text}");
+
+    let answered = HistoryCell::Approval {
+        request,
+        status: crate::tui::history::ApprovalStatus::Denied,
+    };
+    let text = flatten(&answered.render(80, None));
     assert!(text.contains("Delete file12.txt"), "{text}");
     assert!(!text.contains("Delete file13.txt"), "{text}");
     assert!(text.contains("… 18 more lines"), "{text}");
+}
+
+/// Every approval card still in the view, as (action, what it says below).
+fn cards(app: &App<'static>) -> Vec<(String, String)> {
+    app.cells
+        .iter()
+        .filter_map(|cell| match cell {
+            HistoryCell::Approval { request, .. } => {
+                let text = flatten(&cell.render(80, None));
+                let last = text.lines().last().unwrap_or_default().trim().to_string();
+                Some((request.detail.clone(), last))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn ask_about(
+    app: &mut App<'static>,
+    detail: &str,
+) -> oneshot::Receiver<cortex::approval::ApprovalDecision> {
+    let (respond, answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.to_string(),
+            ..approval_request(None, false)
+        },
+        respond,
+    });
+    answer
+}
+
+#[test]
+fn a_second_question_waits_its_turn_instead_of_replacing_the_first() {
+    use cortex::approval::ApprovalDecision;
+    let mut app = make_app();
+    let mut first = ask_about(&mut app, "touch one");
+    let mut second = ask_about(&mut app, "touch two");
+    // Replaced, the first's answer channel would be dropped, which the
+    // daemon reads as "nobody is here".
+    assert!(matches!(
+        first.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(screen(&mut app, 100, 24).contains("(1 more waiting)"));
+
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(first.try_recv().ok(), Some(ApprovalDecision::Allow));
+    assert!(
+        matches!(app.state, AppState::AwaitingApproval { .. }),
+        "the second question is now the one on screen"
+    );
+    // The `y` that answered the first cannot also answer the second.
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert!(second.try_recv().is_err());
+
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('n'))).unwrap();
+    assert_eq!(second.try_recv().ok(), Some(ApprovalDecision::Deny));
+    assert!(matches!(app.state, AppState::Streaming { .. }));
+    assert_eq!(
+        cards(&app),
+        [
+            ("touch one".to_string(), "Allowed".to_string()),
+            ("touch two".to_string(), "Denied".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn an_answer_given_in_another_window_settles_the_card_here() {
+    let mut app = make_app();
+    let answer = ask_about(&mut app, "touch one");
+    // The other window's answer reaches the daemon, which retires this
+    // window's end of the question and then says how it was answered.
+    drop(answer);
+    app.process_agent_event(AgentEvent::SystemNotice {
+        category: super::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+        text: "always".to_string(),
+    });
+
+    assert!(
+        matches!(app.state, AppState::Streaming { .. }),
+        "the keys are the composer's again"
+    );
+    assert_eq!(
+        cards(&app),
+        [("touch one".to_string(), "Allowed".to_string())]
+    );
+    assert!(
+        !app.cells
+            .iter()
+            .any(|c| matches!(c, HistoryCell::System { .. })),
+        "the notice is not shown as a message"
+    );
+}
+
+#[test]
+fn an_answer_elsewhere_to_a_waiting_question_leaves_the_one_on_screen() {
+    let mut app = make_app();
+    let mut first = ask_about(&mut app, "touch one");
+    let second = ask_about(&mut app, "touch two");
+    drop(second);
+    app.process_agent_event(AgentEvent::SystemNotice {
+        category: super::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+        text: "false".to_string(),
+    });
+
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert!(app.queued_approvals.is_empty());
+    let shown = cards(&app);
+    assert_eq!(shown[1], ("touch two".to_string(), "Denied".to_string()));
+    assert!(shown[0].1.contains("y allow"), "{shown:?}");
+
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(
+        first.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+    assert!(matches!(app.state, AppState::Streaming { .. }));
+}
+
+#[test]
+fn a_turn_that_ends_with_a_question_open_retires_the_card() {
+    for end in [
+        AgentEvent::TurnComplete,
+        AgentEvent::Error("cancelled".into()),
+    ] {
+        let mut app = make_app();
+        let _first = ask_about(&mut app, "touch one");
+        let _second = ask_about(&mut app, "touch two");
+        app.process_agent_event(end);
+
+        assert!(!matches!(app.state, AppState::AwaitingApproval { .. }));
+        assert!(app.queued_approvals.is_empty());
+        for (action, says) in cards(&app) {
+            assert_eq!(says, "Not answered", "{action}");
+        }
+    }
+}
+
+#[test]
+fn letters_of_a_message_being_typed_do_not_answer_the_question() {
+    let mut app = make_app();
+    app.enter_streaming();
+    // Typing a steer when the card comes up.
+    for c in "wai".chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    read_the_question(&mut app);
+    for c in "t, any".chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    assert!(answer.try_recv().is_err(), "the draft's letters answered");
+    // Keys this close together are held as a possible paste until they stop.
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    app.tick_paste_burst();
+    assert_eq!(app.composer.text(), "wait, any");
+    assert!(
+        screen(&mut app, 100, 24).contains("send or clear your message, then press y, a or n"),
+        "{}",
+        screen(&mut app, 100, 24)
+    );
+
+    // Esc is the one key that is the question's even with a draft: it refuses.
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Deny)
+    );
+}
+
+#[test]
+fn keys_typed_as_the_question_appears_keep_it_unanswerable_until_a_pause() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    let AppState::AwaitingApproval { answerable_at, .. } = &app.state else {
+        panic!("asking");
+    };
+    let first_deadline = *answerable_at;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    app.handle_key(key(KeyCode::Char('a'))).unwrap();
+    assert!(answer.try_recv().is_err());
+    let AppState::AwaitingApproval { answerable_at, .. } = &app.state else {
+        panic!("still asking");
+    };
+    assert!(*answerable_at > first_deadline, "the wait starts again");
+}
+
+#[test]
+fn editing_chords_are_not_answers() {
+    use crossterm::event::KeyModifiers;
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    read_the_question(&mut app);
+    for c in ['a', 'y', 'n'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT))
+            .unwrap();
+    }
+    assert!(answer.try_recv().is_err());
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
 }

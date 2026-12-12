@@ -400,6 +400,8 @@ pub enum ApprovalStatus {
     /// in this conversation.
     ApprovedForSession,
     Denied,
+    /// The turn ended, or was stopped, before anyone answered.
+    NotAnswered,
 }
 
 #[derive(Clone)]
@@ -1409,8 +1411,7 @@ fn render_tool_result_ok(
     lines
 }
 
-/// Most lines of an action shown in the approval card. A long patch or
-/// script still shows its head; the person is deciding on what they can see.
+/// Most lines of an action an answered approval card keeps in the scrollback.
 const APPROVAL_DETAIL_LINES: usize = 12;
 
 /// Render the approval card: what the agent wants to do, the action itself,
@@ -1430,13 +1431,21 @@ fn render_approval(
         format!("  {}", request.title),
         title_style,
     ))];
+    // A question still open shows the whole action: allowing a script on
+    // the strength of its first lines is not an answer. Once answered, the
+    // card keeps its head and the scrollback stays short.
     let detail: Vec<&str> = request.detail.lines().collect();
-    for line in detail.iter().take(APPROVAL_DETAIL_LINES) {
+    let shown = if matches!(status, ApprovalStatus::Pending) {
+        detail.len()
+    } else {
+        APPROVAL_DETAIL_LINES
+    };
+    for line in detail.iter().take(shown) {
         lines.push(Line::from(Span::raw(format!("    {line}"))));
     }
-    if detail.len() > APPROVAL_DETAIL_LINES {
+    if detail.len() > shown {
         lines.push(Line::from(Span::styled(
-            format!("    … {} more lines", detail.len() - APPROVAL_DETAIL_LINES),
+            format!("    … {} more lines", detail.len() - shown),
             theme::dim(),
         )));
     }
@@ -1470,6 +1479,7 @@ fn render_approval(
             theme::success_style(),
         )),
         ApprovalStatus::Denied => Line::from(Span::styled("  Denied", theme::dim())),
+        ApprovalStatus::NotAnswered => Line::from(Span::styled("  Not answered", theme::dim())),
     });
     lines
 }
