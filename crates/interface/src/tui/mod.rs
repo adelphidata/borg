@@ -1284,6 +1284,7 @@ async fn run_event_loop(
             _ = tick_interval.tick() => {
                 app.tick_throbber();
                 app.tick_paste_burst();
+                app.tick_approval();
                 app.tick_file_search();
                 drain_queued_if_idle(app)?
             }

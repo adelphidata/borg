@@ -105,6 +105,21 @@ pub(super) trait PopupHandler {
 /// otherwise allow a command nobody has read.
 pub(crate) const APPROVAL_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// How long an answer key waits before it counts. `y`, `a` and `n` are also
+/// the first letters of "you", "actually" and "no, wait": a second letter
+/// inside this window means the person is writing a message, and the first
+/// letter belongs to it. Without the wait, the `a` of a sentence allowed a
+/// whole kind of command for the rest of the chat.
+pub(crate) const APPROVAL_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// An answer key pressed a moment ago.
+pub struct ApprovalChoice {
+    /// The key as typed, so it can start a message if more letters follow.
+    pub key: char,
+    pub decision: cortex::approval::ApprovalDecision,
+    pub settles_at: Instant,
+}
+
 /// A question that arrived while another was on screen. Two helper agents
 /// can each want a change at the same moment; they are answered in turn.
 pub struct QueuedApproval {
@@ -129,6 +144,9 @@ pub enum AppState {
         offers_session: bool,
         /// Keys before this moment are ignored (see [`APPROVAL_ARM_DELAY`]).
         answerable_at: Instant,
+        /// An answer key that was pressed and is not acted on yet (see
+        /// [`APPROVAL_SETTLE_DELAY`]).
+        choice: Option<ApprovalChoice>,
     },
     PlanReview,
     /// Full-screen transcript pager open (Ctrl+T). All keys route to the pager.

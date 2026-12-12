@@ -528,7 +528,42 @@ impl<'a> App<'a> {
             respond,
             offers_session,
             answerable_at: Instant::now() + super::APPROVAL_ARM_DELAY,
+            choice: None,
         };
+    }
+
+    /// Give the turn the person's answer and move on from the question.
+    pub(super) fn answer_approval(&mut self, decision: cortex::approval::ApprovalDecision) {
+        use cortex::approval::ApprovalDecision;
+        let AppState::AwaitingApproval { respond, .. } = &mut self.state else {
+            return;
+        };
+        if let Some(tx) = respond.take() {
+            // The turn was cancelled while the question was up: nothing is
+            // waiting for the answer.
+            let _ = tx.send(decision);
+        }
+        self.settle_approval(match decision {
+            ApprovalDecision::Allow => ApprovalStatus::Approved,
+            ApprovalDecision::AllowForSession => ApprovalStatus::ApprovedForSession,
+            ApprovalDecision::Deny => ApprovalStatus::Denied,
+            ApprovalDecision::Unavailable => ApprovalStatus::NotAnswered,
+        });
+    }
+
+    /// Act on an answer key once no second letter has followed it.
+    pub fn tick_approval(&mut self) {
+        let AppState::AwaitingApproval {
+            choice: Some(choice),
+            ..
+        } = &self.state
+        else {
+            return;
+        };
+        if Instant::now() >= choice.settles_at {
+            let decision = choice.decision;
+            self.answer_approval(decision);
+        }
     }
 
     /// Record how the question on screen was settled and move to the next

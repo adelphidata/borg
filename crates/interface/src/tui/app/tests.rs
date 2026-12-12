@@ -3438,6 +3438,33 @@ fn read_the_question(app: &mut App<'static>) {
     }
 }
 
+/// Let a pressed answer key stand: no second letter followed it.
+fn let_the_answer_stand(app: &mut App<'static>) {
+    if let AppState::AwaitingApproval {
+        choice: Some(choice),
+        ..
+    } = &mut app.state
+    {
+        choice.settles_at = Instant::now();
+    }
+    app.tick_approval();
+}
+
+/// Press one key at an open question and let it stand.
+fn answer_with(app: &mut App<'static>, code: KeyCode) {
+    app.handle_key(key(code)).unwrap();
+    let_the_answer_stand(app);
+}
+
+/// Type the way a person does: too slowly to be taken for a paste.
+fn type_slowly(app: &mut App<'static>, text: &str) {
+    for c in text.chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    app.tick_paste_burst();
+}
+
 #[test]
 fn a_key_that_arrives_with_the_question_does_not_answer_it() {
     let mut app = make_app();
@@ -3451,7 +3478,7 @@ fn a_key_that_arrives_with_the_question_does_not_answer_it() {
     assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
 
     read_the_question(&mut app);
-    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('y'));
     assert_eq!(
         answer.try_recv().ok(),
         Some(cortex::approval::ApprovalDecision::Allow)
@@ -3605,7 +3632,7 @@ fn a_question_about_something_destructive_says_so_until_it_is_answered() {
     );
 
     read_the_question(&mut app);
-    app.handle_key(key(KeyCode::Char('n'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('n'));
     assert!(
         !last_cell_text(&app).contains("hard to undo"),
         "{}",
@@ -3629,7 +3656,7 @@ fn each_answer_key_tells_the_turn_and_the_card_what_was_decided() {
         let mut app = make_app();
         let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
         read_the_question(&mut app);
-        app.handle_key(key(code)).unwrap();
+        answer_with(&mut app, code);
         assert_eq!(answer.try_recv().ok(), Some(decision), "{code:?}");
         // The turn is still running on the other side.
         assert!(matches!(app.state, AppState::Streaming { .. }), "{code:?}");
@@ -3648,13 +3675,18 @@ fn an_action_asked_about_every_time_offers_no_standing_answer() {
     let mut answer = ask_for_approval(&mut app, None);
     read_the_question(&mut app);
     assert!(!last_cell_text(&app).contains("in this chat"));
-    // `a` and stray keys neither answer nor leave the question.
-    for code in [KeyCode::Char('a'), KeyCode::Char('x'), KeyCode::Enter] {
-        app.handle_key(key(code)).unwrap();
-        assert!(answer.try_recv().is_err(), "{code:?} answered");
-        assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
-    }
-    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    // `a` is no answer here. It is a letter, and starts a message.
+    answer_with(&mut app, KeyCode::Char('a'));
+    assert!(answer.try_recv().is_err(), "`a` answered");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert_eq!(app.composer.text(), "a");
+    app.handle_key(key(KeyCode::Backspace)).unwrap();
+    // Enter on its own answers nothing.
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    assert!(answer.try_recv().is_err(), "Enter answered");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    answer_with(&mut app, KeyCode::Char('y'));
     assert_eq!(
         answer.try_recv().ok(),
         Some(cortex::approval::ApprovalDecision::Allow)
@@ -3731,18 +3763,18 @@ fn a_second_question_waits_its_turn_instead_of_replacing_the_first() {
     assert!(screen(&mut app, 100, 24).contains("(1 more waiting)"));
 
     read_the_question(&mut app);
-    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('y'));
     assert_eq!(first.try_recv().ok(), Some(ApprovalDecision::Allow));
     assert!(
         matches!(app.state, AppState::AwaitingApproval { .. }),
         "the second question is now the one on screen"
     );
     // The `y` that answered the first cannot also answer the second.
-    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('y'));
     assert!(second.try_recv().is_err());
 
     read_the_question(&mut app);
-    app.handle_key(key(KeyCode::Char('n'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('n'));
     assert_eq!(second.try_recv().ok(), Some(ApprovalDecision::Deny));
     assert!(matches!(app.state, AppState::Streaming { .. }));
     assert_eq!(
@@ -3800,7 +3832,7 @@ fn an_answer_elsewhere_to_a_waiting_question_leaves_the_one_on_screen() {
     assert!(shown[0].1.contains("y allow"), "{shown:?}");
 
     read_the_question(&mut app);
-    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    answer_with(&mut app, KeyCode::Char('y'));
     assert_eq!(
         first.try_recv().ok(),
         Some(cortex::approval::ApprovalDecision::Allow)
@@ -3893,8 +3925,100 @@ fn editing_chords_are_not_answers() {
 
     app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT))
         .unwrap();
+    let_the_answer_stand(&mut app);
     assert_eq!(
         answer.try_recv().ok(),
         Some(cortex::approval::ApprovalDecision::Allow)
     );
+}
+
+/// Found by typing at a live question: "wait any" dropped its `w` and took
+/// its `a` as "allow touch commands in this chat", and the command ran.
+#[test]
+fn a_sentence_started_at_an_open_question_is_a_message_not_an_answer() {
+    for sentence in ["wait any", "actually no", "you should not", "no, use mv"] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, Some("touch commands"));
+        read_the_question(&mut app);
+        type_slowly(&mut app, sentence);
+        let_the_answer_stand(&mut app);
+        assert!(answer.try_recv().is_err(), "{sentence:?} answered");
+        assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+        assert_eq!(app.composer.text(), sentence);
+    }
+}
+
+#[test]
+fn an_answer_key_counts_once_no_second_letter_follows_it() {
+    use cortex::approval::ApprovalDecision;
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("touch commands"));
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('a'))).unwrap();
+    app.tick_approval();
+    assert!(
+        answer.try_recv().is_err(),
+        "answered before the wait was over"
+    );
+    assert!(app.composer.text().is_empty());
+
+    let_the_answer_stand(&mut app);
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(ApprovalDecision::AllowForSession)
+    );
+}
+
+#[test]
+fn enter_or_the_same_key_again_answers_without_the_wait() {
+    use cortex::approval::ApprovalDecision;
+    for (second, decision) in [
+        (KeyCode::Enter, ApprovalDecision::Allow),
+        (KeyCode::Char('y'), ApprovalDecision::Allow),
+    ] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, None);
+        read_the_question(&mut app);
+        app.handle_key(key(KeyCode::Char('y'))).unwrap();
+        app.handle_key(key(second)).unwrap();
+        assert_eq!(answer.try_recv().ok(), Some(decision), "{second:?}");
+        assert!(app.composer.text().is_empty(), "{second:?}");
+    }
+    // Esc refuses even after an allow key was pressed.
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert_eq!(answer.try_recv().ok(), Some(ApprovalDecision::Deny));
+}
+
+#[test]
+fn an_answer_typed_as_a_word_and_sent_answers_the_question() {
+    use cortex::approval::ApprovalDecision;
+    for (word, scope, decision) in [
+        ("yes", None, Some(ApprovalDecision::Allow)),
+        ("No", None, Some(ApprovalDecision::Deny)),
+        (
+            "always",
+            Some("touch commands"),
+            Some(ApprovalDecision::AllowForSession),
+        ),
+        // Not offered for this action, so it is not an answer to it.
+        ("always", None, None),
+    ] {
+        let mut app = make_app();
+        app.enter_streaming();
+        let mut answer = ask_for_approval(&mut app, scope);
+        read_the_question(&mut app);
+        type_slowly(&mut app, word);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(answer.try_recv().ok(), decision, "{word:?} {scope:?}");
+        if decision.is_some() {
+            assert!(
+                app.composer.text().is_empty(),
+                "{word:?} was left in the box"
+            );
+        }
+    }
 }

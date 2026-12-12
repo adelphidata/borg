@@ -39,9 +39,14 @@ In the terminal:
 - Questions are answered one at a time. When helper agents ask at the same
   moment, the next card opens once you answer the one on screen.
 - An action too long for the window scrolls with `↑` and `↓`.
-- While you have a message typed, your keys go to the message, so the `a` in
-  "wait" is not an answer. Send or clear the message, then answer. `Esc`
-  still denies.
+- You can still write to Borg while a question is open. A letter that is
+  not an answer starts a message, and so does an answer key followed at once
+  by another letter: "actually, wait" is a message, not "allow in this chat".
+  An answer key on its own counts after a quarter of a second; `Enter` or
+  the same key again skips the wait.
+- While you have a message typed, your keys go to the message. Send or clear
+  it, then answer. `Esc` still denies. Typing `yes`, `no` or `always` and
+  pressing `Enter` answers too.
 
 In an editor connected through `borg acp`, the question is the editor's own
 permission prompt, with the same three choices.
