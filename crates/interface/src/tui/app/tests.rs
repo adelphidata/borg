@@ -3431,6 +3431,33 @@ fn ask_for_approval(
     answer
 }
 
+/// Let the pause before a question takes keys run out.
+fn read_the_question(app: &mut App<'static>) {
+    if let AppState::AwaitingApproval { answerable_at, .. } = &mut app.state {
+        *answerable_at = Instant::now();
+    }
+}
+
+#[test]
+fn a_key_that_arrives_with_the_question_does_not_answer_it() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    // The second `y` of a double press meant for the question before.
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert!(
+        answer.try_recv().is_err(),
+        "an unread question was answered"
+    );
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+}
+
 fn last_cell_text(app: &App<'static>) -> String {
     flatten(&app.cells.last().expect("a cell").render(80, None))
 }
@@ -3466,6 +3493,7 @@ fn each_answer_key_tells_the_turn_and_the_card_what_was_decided() {
     ] {
         let mut app = make_app();
         let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+        read_the_question(&mut app);
         app.handle_key(key(code)).unwrap();
         assert_eq!(answer.try_recv().ok(), Some(decision), "{code:?}");
         // The turn is still running on the other side.
@@ -3483,6 +3511,7 @@ fn each_answer_key_tells_the_turn_and_the_card_what_was_decided() {
 fn an_action_asked_about_every_time_offers_no_standing_answer() {
     let mut app = make_app();
     let mut answer = ask_for_approval(&mut app, None);
+    read_the_question(&mut app);
     assert!(!last_cell_text(&app).contains("in this chat"));
     // `a` and stray keys neither answer nor leave the question.
     for code in [KeyCode::Char('a'), KeyCode::Char('x'), KeyCode::Enter] {

@@ -227,10 +227,16 @@ impl<'a> App<'a> {
         let AppState::AwaitingApproval {
             respond,
             offers_session,
+            answerable_at,
         } = &mut self.state
         else {
             return Ok(AppAction::Continue);
         };
+        // A key still on its way from the last question must not answer this
+        // one before it has been drawn.
+        if std::time::Instant::now() < *answerable_at {
+            return Ok(AppAction::Continue);
+        }
         let (decision, shown) = match key.code {
             KeyCode::Char('y' | 'Y') => (ApprovalDecision::Allow, ApprovalStatus::Approved),
             KeyCode::Char('a' | 'A') if *offers_session => (

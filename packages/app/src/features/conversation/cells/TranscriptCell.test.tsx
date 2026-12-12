@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { TranscriptCell } from "./index";
+import { ARM_DELAY_MS } from "./ApprovalCell";
 import { registerComposer } from "../composerFocus";
 import type { Cell } from "../useConversation";
 import { formatClock } from "../../../lib/format";
@@ -196,6 +197,18 @@ describe("TranscriptCell — other kinds", () => {
     expect(screen.getByText("done").tagName).toBe("STRONG");
   });
 
+  /** Renders a question and waits out the pause before its buttons answer. */
+  const renderArmed = (cell: Cell) => {
+    vi.useFakeTimers();
+    try {
+      const view = renderCell(cell);
+      act(() => void vi.advanceTimersByTime(ARM_DELAY_MS));
+      return view;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
   const approval = (over: Partial<Cell & { kind: "approval" }> = {}): Cell => ({
     kind: "approval",
     promptId: "p1",
@@ -207,8 +220,25 @@ describe("TranscriptCell — other kinds", () => {
     ...over,
   });
 
+  it("ignores a click that lands before the question could be read", () => {
+    // The next card appears where the last one was answered.
+    vi.useFakeTimers();
+    try {
+      const { respond } = renderCell(approval({ detail: "rm -rf build", destructive: true }));
+      fireEvent.click(screen.getByText("Allow"));
+      fireEvent.click(screen.getByText("Deny"));
+      expect(respond).not.toHaveBeenCalled();
+
+      act(() => void vi.advanceTimersByTime(ARM_DELAY_MS));
+      fireEvent.click(screen.getByText("Allow"));
+      expect(respond).toHaveBeenCalledWith("p1", "true");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks before a change, naming the action, and sends each answer", () => {
-    const { respond } = renderCell(approval());
+    const { respond } = renderArmed(approval());
     expect(screen.getByText("Borg wants to run a command")).toBeTruthy();
     expect(screen.getByText("cargo test -p cortex")).toBeTruthy();
 
@@ -235,7 +265,7 @@ describe("TranscriptCell — other kinds", () => {
       document.body.appendChild(composer);
       const unregister = registerComposer(() => composer);
       try {
-        renderCell(approval());
+        renderArmed(approval());
         fireEvent.click(screen.getByText(choice));
         expect(document.activeElement).toBe(composer);
       } finally {
@@ -257,10 +287,11 @@ describe("TranscriptCell — other kinds", () => {
     expect(screen.getByText(want)).toBeTruthy();
   });
 
-  it("shows no verdict for a prompt that was retired without an answer from here", () => {
+  it("says a question retired with its turn was never answered", () => {
     renderCell(approval({ answered: true }));
     expect(screen.queryByText("Allow")).toBeNull();
     expect(screen.queryByText(/Allowed|Denied/)).toBeNull();
+    expect(screen.getByText("Not answered")).toBeTruthy();
   });
 
   it("keeps a usage cell out of the transcript when its numbers sit on a reply", () => {

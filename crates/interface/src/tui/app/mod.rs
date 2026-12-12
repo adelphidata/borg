@@ -100,6 +100,11 @@ pub(super) trait PopupHandler {
     }
 }
 
+/// How long a new approval question ignores keys. The next question follows
+/// the last within a moment, and a second `y` meant for the first would
+/// otherwise allow a command nobody has read.
+pub(crate) const APPROVAL_ARM_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
 pub enum AppState {
     Idle,
     // Live header/details shown beside the elapsed clock live on `App` as
@@ -113,6 +118,8 @@ pub enum AppState {
         respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
         /// The request offers "allow for this chat", so `a` is a valid key.
         offers_session: bool,
+        /// Keys before this moment are ignored (see [`APPROVAL_ARM_DELAY`]).
+        answerable_at: Instant,
     },
     PlanReview,
     /// Full-screen transcript pager open (Ctrl+T). All keys route to the pager.

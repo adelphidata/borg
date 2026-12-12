@@ -491,6 +491,7 @@ impl<'a> App<'a> {
         self.state = AppState::AwaitingApproval {
             respond: Some(respond),
             offers_session,
+            answerable_at: Instant::now() + super::APPROVAL_ARM_DELAY,
         };
     }
 
