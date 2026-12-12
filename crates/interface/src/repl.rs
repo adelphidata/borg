@@ -171,6 +171,20 @@ impl<W: Write> ResponseOut<'_, W> {
     }
 }
 
+/// What a command with nobody to ask says about an action it skipped, and
+/// how the person can let it through.
+pub(crate) fn not_run_note(request: &cortex::approval::ApprovalRequest) -> String {
+    let what = request
+        .detail
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .unwrap_or(&request.title);
+    format!(
+        "Not run, needs your approval: {what}\nApprove it in a chat (`borg`), or run `borg settings set security.ask_before_changes false` to stop asking."
+    )
+}
+
 /// Print one turn's events and return the process exit code.
 ///
 /// The exit code is the contract for scripts: `0` only when the turn
@@ -234,13 +248,7 @@ async fn drain_one_shot(
                     tracing::warn!("approval channel closed before reply");
                 }
                 if !json_output {
-                    note(
-                        err,
-                        format_args!(
-                            "Not run, needs your approval: {}\nApprove it in a chat (`borg`), or run `borg settings set security.ask_before_changes false` to stop asking.",
-                            request.detail.lines().next().unwrap_or_default()
-                        ),
-                    );
+                    note(err, format_args!("{}", not_run_note(&request)));
                 }
             }
             AgentEvent::Error(e) => {

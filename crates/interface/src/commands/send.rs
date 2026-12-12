@@ -185,6 +185,40 @@ fn echo(text: &str) -> std::io::Result<()> {
     out.flush()
 }
 
+/// What one event of the turn asks of this command.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Echo(String),
+    /// The turn wants a person's go-ahead. This command is run by scripts
+    /// as much as by people, so it never has one to give.
+    Skip {
+        prompt_id: String,
+        note: String,
+    },
+    Failed(String),
+    Done,
+    Nothing,
+}
+
+fn step(kind: Option<Kind>) -> Step {
+    match kind {
+        Some(Kind::TextDelta(delta)) if !delta.text.is_empty() => Step::Echo(delta.text),
+        Some(Kind::ApprovalRequest(asked)) => Step::Skip {
+            note: crate::repl::not_run_note(&cortex::approval::ApprovalRequest {
+                tool: asked.tool,
+                title: asked.title,
+                detail: asked.detail,
+                session_scope: None,
+                destructive: asked.destructive,
+            }),
+            prompt_id: asked.prompt_id,
+        },
+        Some(Kind::Error(error)) => Step::Failed(error.message),
+        Some(Kind::TurnComplete(_)) => Step::Done,
+        _ => Step::Nothing,
+    }
+}
+
 /// Send `message` to the session named by `target`.
 ///
 /// Blocks until the turn finishes. The stream is what keeps the turn alive
@@ -222,9 +256,9 @@ pub(crate) async fn run(target: &str, message: &str) -> Result<()> {
     let mut saw_error = None;
     let mut wrote_any = false;
     while let Some(event) = stream.message().await.context("session event stream")? {
-        match event.kind {
-            Some(Kind::TextDelta(delta)) if !delta.text.is_empty() => {
-                if echo(&delta.text).is_err() {
+        match step(event.kind) {
+            Step::Echo(text) => {
+                if echo(&text).is_err() {
                     // Whoever was reading stopped (`borg send … | head -1`).
                     // That is an ordinary way to stop reading, not a failure
                     // of the turn, so stop echoing and let the session finish.
@@ -232,12 +266,26 @@ pub(crate) async fn run(target: &str, message: &str) -> Result<()> {
                 }
                 wrote_any = true;
             }
-            Some(Kind::Error(error)) => {
-                saw_error = Some(error.message);
+            Step::Skip { prompt_id, note } => {
+                // Left unanswered, the turn waits on this command for as
+                // long as it runs, and a cron line or a git hook runs until
+                // the turn ends.
+                client
+                    .respond_to_prompt(
+                        &session_id,
+                        &prompt_id,
+                        cortex::approval::ApprovalDecision::Unavailable.as_wire(),
+                    )
+                    .await
+                    .context("could not tell the session that nobody is here to approve")?;
+                eprintln!("{note}");
+            }
+            Step::Failed(message) => {
+                saw_error = Some(message);
                 break;
             }
-            Some(Kind::TurnComplete(_)) => break,
-            _ => {}
+            Step::Done => break,
+            Step::Nothing => {}
         }
     }
     if wrote_any {
@@ -255,6 +303,63 @@ pub(crate) async fn run(target: &str, message: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_is_answered_as_nobody_here_and_the_skipped_action_is_named() {
+        let asked = Kind::ApprovalRequest(protocols::session::ApprovalRequest {
+            prompt_id: "p-7".into(),
+            tool: "run_shell".into(),
+            title: "Run a command".into(),
+            detail: "rm -rf build\n(in /work)".into(),
+            session_scope: "rm commands".into(),
+            destructive: true,
+        });
+        let Step::Skip { prompt_id, note } = step(Some(asked)) else {
+            panic!("a question is not left waiting");
+        };
+        assert_eq!(prompt_id, "p-7");
+        assert!(
+            note.starts_with("Not run, needs your approval: rm -rf build\n"),
+            "{note}"
+        );
+        assert!(note.contains("security.ask_before_changes false"), "{note}");
+    }
+
+    #[test]
+    fn a_question_with_no_detail_is_named_by_its_title() {
+        let request = cortex::approval::ApprovalRequest {
+            tool: "browser".into(),
+            title: "Use the browser".into(),
+            detail: String::new(),
+            session_scope: None,
+            destructive: false,
+        };
+        assert!(crate::repl::not_run_note(&request)
+            .starts_with("Not run, needs your approval: Use the browser\n"));
+    }
+
+    #[test]
+    fn the_reply_is_echoed_until_the_turn_ends_or_fails() {
+        use protocols::session::{ErrorEvent, TextDelta, TurnComplete};
+        assert_eq!(
+            step(Some(Kind::TextDelta(TextDelta { text: "hi".into() }))),
+            Step::Echo("hi".into())
+        );
+        assert_eq!(
+            step(Some(Kind::TextDelta(TextDelta {
+                text: String::new()
+            }))),
+            Step::Nothing
+        );
+        assert_eq!(step(Some(Kind::TurnComplete(TurnComplete {}))), Step::Done);
+        assert_eq!(
+            step(Some(Kind::Error(ErrorEvent {
+                message: "boom".into()
+            }))),
+            Step::Failed("boom".into())
+        );
+        assert_eq!(step(None), Step::Nothing);
+    }
 
     /// A closed session, as the listing renders one.
     fn candidate(id: &str, title: &str, updated: u64) -> SessionCandidate {
