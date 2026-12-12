@@ -52,7 +52,12 @@ describe("pendingPrompts", () => {
   it("counts only the questions still waiting on the user", () => {
     expect(
       pendingPrompts([
-        cell({ kind: "shell-confirm", answered: false }),
+        cell({
+          kind: "approval",
+          title: "Borg wants to run a command",
+          detail: "",
+          answered: false,
+        }),
         cell({ kind: "input-request", answered: false }),
         cell({ kind: "input-request", answered: true }),
         cell({ kind: "assistant" }),
@@ -134,10 +139,20 @@ describe("useTurnNotifications", () => {
   it("names the command a prompt is asking to run", () => {
     title = "Ship it";
     const { rerender } = mount([], true);
-    rerender([cell({ kind: "shell-confirm", command: "git push", answered: false })], true);
+    rerender(
+      [
+        cell({
+          kind: "approval",
+          title: "Borg wants to run a command",
+          detail: "git push",
+          answered: false,
+        }),
+      ],
+      true,
+    );
     expect(native.notifications.at(-1)).toMatchObject({
       title: "Ship it",
-      body: "Borg wants to run: git push",
+      body: "Borg wants to run a command: git push",
     });
   });
 
@@ -173,7 +188,17 @@ describe("useTurnNotifications", () => {
   it("badges without nagging when the user is already looking at the window", () => {
     focused = true;
     const { rerender } = mount([], false);
-    rerender([cell({ kind: "shell-confirm", answered: false })], false);
+    rerender(
+      [
+        cell({
+          kind: "approval",
+          title: "Borg wants to run a command",
+          detail: "",
+          answered: false,
+        }),
+      ],
+      false,
+    );
     expect(native.badges.at(-1)).toBe(1);
     expect(native.notifications).toEqual([]);
   });

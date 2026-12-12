@@ -50,6 +50,8 @@ pub fn is_always_blocked_ip(ip: &IpAddr) -> bool {
                 return is_always_blocked_v4(v4);
             }
             is_always_blocked_v6(*v6)
+                || local_nat64_v4_candidates(v6)
+                    .is_some_and(|v4s| v4s.into_iter().any(is_always_blocked_v4))
         }
     }
 }
@@ -89,19 +91,19 @@ pub(crate) fn ipv6_to_v4_for_private_check(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 ///   - `::ffff:a.b.c.d` (IPv4-mapped)
 ///   - `::a.b.c.d`      (IPv4-compatible, deprecated but accepted)
 ///   - `2002:abcd:ef01::*` (6to4 — `a.b.c.d` encoded in segments 1-2)
+///   - `64:ff9b::a.b.c.d` (NAT64 well-known prefix, RFC 6052)
 fn ipv6_to_v4_equivalent(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
     }
-    // `to_ipv4()` returns Some for both mapped and compatible forms, but
-    // also for some well-known v6 addresses like `::1`; we already
-    // handled mapped above, so only treat the remaining case as compat
-    // when the high 96 bits are zero.
+    // `to_ipv4()` returns Some for both mapped and compatible forms; mapped
+    // is handled above, so what is left is compat, with the high 96 bits zero.
+    // `::1` comes out as `0.0.0.1`: callers test the v6 loopback first.
     let segs = v6.segments();
     if segs[0..6].iter().all(|&s| s == 0) {
         if let Some(v4) = v6.to_ipv4() {
-            // Skip ::1 (loopback) and :: (unspecified) — handled elsewhere.
-            if !v4.is_loopback() && !v4.is_unspecified() {
+            // Skip :: (unspecified) — handled elsewhere.
+            if !v4.is_unspecified() {
                 return Some(v4);
             }
         }
@@ -111,7 +113,36 @@ fn ipv6_to_v4_equivalent(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         let b = u32::from(segs[1]) << 16 | u32::from(segs[2]);
         return Some(Ipv4Addr::from(b));
     }
+    // NAT64: a gateway on the network forwards 64:ff9b::/96 to the v4 address
+    // in the last 32 bits. DNS64 answers with this form for public v4-only
+    // hosts too, so the address must be judged by that v4, not refused.
+    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        let b = u32::from(segs[6]) << 16 | u32::from(segs[7]);
+        return Some(Ipv4Addr::from(b));
+    }
     None
+}
+
+/// `64:ff9b:1::/48` — NAT64 prefix for use inside one network (RFC 8215).
+/// Where the v4 address sits in it depends on that network's setup, so the
+/// whole range counts as private.
+pub(crate) fn is_local_nat64(v6: &Ipv6Addr) -> bool {
+    v6.segments()[..3] == [0x64, 0xff9b, 1]
+}
+
+/// Every v4 address a [`is_local_nat64`] address can stand for, one for each
+/// prefix length RFC 6052 allows inside the range (/48, /56, /64, /96; octet 8
+/// is always skipped). `None` for any other address.
+fn local_nat64_v4_candidates(v6: &Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
+    let o = v6.octets();
+    is_local_nat64(v6).then(|| {
+        [
+            Ipv4Addr::new(o[6], o[7], o[9], o[10]),
+            Ipv4Addr::new(o[7], o[9], o[10], o[11]),
+            Ipv4Addr::new(o[9], o[10], o[11], o[12]),
+            Ipv4Addr::new(o[12], o[13], o[14], o[15]),
+        ]
+    })
 }
 
 /// `100.64.0.0/10` — CGNAT / shared address space (RFC 6598). Not covered by

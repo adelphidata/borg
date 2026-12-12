@@ -133,6 +133,7 @@ define_settings! {
         "security.scheduled_command_sandbox" => security.scheduled_command_sandbox, parsed(bool);
         "security.emergency_paused" => security.emergency_paused, parsed(bool);
         "security.allow_instruction_writes" => security.allow_instruction_writes, parsed(bool);
+        "security.ask_before_changes" => security.ask_before_changes, parsed(bool);
         "security.blocked_paths" => security.blocked_paths, json;
         "security.allowed_paths" => security.allowed_paths, json;
         "security.trusted_publisher_keys" => security.trusted_publisher_keys, json;
@@ -1018,6 +1019,7 @@ define_settings! {
         "llm.vertex_location" => "Vertex location", Text, "Essentials";
         "temperature" => "Temperature", Float, "Essentials";
         "conversation.collaboration_mode" => "Mode", Select, "Essentials";
+        "security.ask_before_changes" => "Ask before making changes", Bool, "Essentials";
         "budget.monthly_token_limit" => "Monthly token limit", Uint, "Essentials";
 
         // — Conversation — day-to-day tuning

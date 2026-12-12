@@ -123,6 +123,24 @@ impl SequencedBuffer {
             .collect()
     }
 
+    /// Snapshot the buffered events at or before `through` that `keep`
+    /// accepts. The other half of [`replay_since`](Self::replay_since): what
+    /// a subscriber's cursor has already passed and may still need.
+    pub fn find_through(
+        &self,
+        through: u64,
+        keep: impl Fn(&ProtoEvent) -> bool,
+    ) -> Vec<ProtoEvent> {
+        let ring = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ring.iter()
+            .filter(|e| e.event_seq <= through && keep(e))
+            .cloned()
+            .collect()
+    }
+
     /// Subscribe to new events from this point forward.
     pub fn subscribe(&self) -> broadcast::Receiver<ProtoEvent> {
         self.bcast.subscribe()

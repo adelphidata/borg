@@ -8,10 +8,12 @@ import {
 } from "./useTurnNotifications";
 import type { Cell } from "./useConversation";
 
-const shellConfirm = (answered: boolean): Cell => ({
-  kind: "shell-confirm",
+const approval = (answered: boolean, detail = "touch x"): Cell => ({
+  kind: "approval",
   promptId: "p1",
-  command: "ls",
+  title: "Borg wants to run a command",
+  detail,
+  destructive: false,
   answered,
 });
 
@@ -32,15 +34,15 @@ describe("pendingPrompts", () => {
   it("counts only the prompts still waiting on the user", () => {
     const cells: Cell[] = [
       { kind: "assistant", text: "hi" },
-      shellConfirm(false),
+      approval(false),
       inputRequest(false),
-      shellConfirm(true),
+      approval(true),
     ];
     expect(pendingPrompts(cells)).toBe(2);
   });
 
   it("is zero once every prompt is answered — this is what clears the badge", () => {
-    expect(pendingPrompts([shellConfirm(true), inputRequest(true)])).toBe(0);
+    expect(pendingPrompts([approval(true), inputRequest(true)])).toBe(0);
   });
 
   it("ignores ordinary transcript content", () => {
@@ -126,13 +128,18 @@ describe("promptBody", () => {
   it.each<{ name: string; cells: Cell[]; want: string }>([
     {
       name: "names the command",
-      cells: [{ kind: "shell-confirm", promptId: "p", command: "rm -r build", answered: false }],
-      want: "Borg wants to run: rm -r build",
+      cells: [approval(false, "rm -r build")],
+      want: "Borg wants to run a command: rm -r build",
     },
     {
       name: "names only the first line of a script",
-      cells: [{ kind: "shell-confirm", promptId: "p", command: "cd app\nmake", answered: false }],
-      want: "Borg wants to run: cd app",
+      cells: [approval(false, "cd app\nmake")],
+      want: "Borg wants to run a command: cd app",
+    },
+    {
+      name: "names the action alone when it has no detail",
+      cells: [approval(false, "")],
+      want: "Borg wants to run a command",
     },
     {
       name: "asks the question itself",
@@ -141,8 +148,8 @@ describe("promptBody", () => {
     },
     {
       name: "reads the newest prompt still open, not an answered one",
-      cells: [shellConfirm(false), inputRequest(true, "Old question?")],
-      want: "Borg wants to run: ls",
+      cells: [approval(false), inputRequest(true, "Old question?")],
+      want: "Borg wants to run a command: touch x",
     },
     {
       name: "falls back when the prompt carries no words",

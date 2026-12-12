@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use crate::daemon_client::AcpFsClient;
 
 use super::handlers::handle_request;
+use super::translate::{permission_decision, permission_request, permission_settled};
 use super::{AcpDaemon, AcpRequestError, AcpState, ClientCapabilities};
 
 pub(super) type SharedWriter = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
@@ -40,7 +41,13 @@ pub(super) struct JsonRpcCallbackClient {
 const CALLBACK_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl JsonRpcCallbackClient {
-    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    /// Write a request to the client and hand back where its response will
+    /// arrive, with the key to forget it by if nobody waits any longer.
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(String, oneshot::Receiver<Result<Value, String>>)> {
         let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = Value::Number(serde_json::Number::from(id_num));
         let key = rpc_id_key(&id);
@@ -61,6 +68,11 @@ impl JsonRpcCallbackClient {
             self.pending.lock().await.remove(&key);
             return Err(e);
         }
+        Ok((key, rx))
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let (key, rx) = self.send_request(method, params).await?;
         match tokio::time::timeout(CALLBACK_RESPONSE_TIMEOUT, rx).await {
             Ok(response) => response
                 .map_err(|_| anyhow!("ACP callback response channel closed"))?
@@ -73,6 +85,68 @@ impl JsonRpcCallbackClient {
                 ))
             }
         }
+    }
+
+    /// Ask the person at the editor whether an action may run, and tell the
+    /// turn what they said.
+    ///
+    /// A person is deciding, so there is no deadline; the wait ends with
+    /// the turn (`turn_over`). An editor that cannot ask at all counts as
+    /// nobody being there, which the agent reports instead of guessing.
+    pub(super) async fn ask_permission(
+        self,
+        session_id: String,
+        request: cortex::approval::ApprovalRequest,
+        respond: oneshot::Sender<cortex::approval::ApprovalDecision>,
+        turn_over: tokio_util::sync::CancellationToken,
+    ) {
+        use cortex::approval::ApprovalDecision;
+        static ASKED: AtomicU64 = AtomicU64::new(1);
+        let tool_call_id = format!("approval-{}", ASKED.fetch_add(1, Ordering::Relaxed));
+        let params = permission_request(&session_id, &tool_call_id, &request);
+        let decision = match self
+            .send_request("session/request_permission", params)
+            .await
+        {
+            Ok((key, answer)) => tokio::select! {
+                answer = answer => match answer {
+                    Ok(Ok(response)) => permission_decision(&response),
+                    Ok(Err(message)) => {
+                        tracing::warn!(
+                            session = %session_id,
+                            error = %message,
+                            "ACP client refused the permission request",
+                        );
+                        ApprovalDecision::Unavailable
+                    }
+                    Err(_) => ApprovalDecision::Unavailable,
+                },
+                () = turn_over.cancelled() => {
+                    self.pending.lock().await.remove(&key);
+                    return;
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    session = %session_id,
+                    error = %format!("{e:#}"),
+                    "ACP permission request could not be sent",
+                );
+                ApprovalDecision::Unavailable
+            }
+        };
+        // Closed before the turn is told, so the editor never sees this
+        // update after the turn's own.
+        let settled = permission_settled(&session_id, &tool_call_id, decision);
+        if let Err(e) = send_notification(&self.writer, "session/update", settled).await {
+            tracing::warn!(
+                session = %session_id,
+                error = %format!("{e:#}"),
+                "ACP: could not close the permission prompt's tool call",
+            );
+        }
+        // The turn may have been cancelled while the person was deciding.
+        let _ = respond.send(decision);
     }
 }
 

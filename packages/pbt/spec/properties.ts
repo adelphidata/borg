@@ -59,10 +59,16 @@ function navMatchesRoute(): boolean {
 
 /**
  * The route changes before the nav re-renders, so a mismatch is allowed for a
- * moment; one that lasts is a stale highlight.
+ * moment; one that lasts is a stale highlight. A reload ends the wait: it
+ * replaces the nav being watched, and no state is captured while the page
+ * loads, which on a slow machine alone outlasts the three seconds.
  */
 export const activeNavSettlesOnRoute = always(
-  now(() => !navMatchesRoute()).implies(eventually(navMatchesRoute).within(3, "seconds")),
+  now(() => !navMatchesRoute()).implies(
+    eventually(navMatchesRoute)
+      .within(3, "seconds")
+      .or(eventually(() => lastAction.current === "Reload").within(10, "seconds")),
+  ),
 );
 
 /** Nothing scrolls sideways, at any viewport width. */

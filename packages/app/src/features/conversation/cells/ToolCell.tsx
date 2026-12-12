@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { CodeBlock, StatusDot } from "@borg/ui";
 import type { Cell } from "../useConversation";
-import { toolOutcome, type ToolOutcome } from "./toolOutcome";
+import { notRunLabel, toolOutcome, type ToolOutcome } from "./toolOutcome";
 
 /** The dot each outcome wears. A stopped call is neither a success nor a fault. */
 const TONES = {
@@ -106,9 +106,9 @@ export function ToolCell({ cell }: { cell: Cell & { kind: "tool" } }) {
   const subtitle = useMemo(() => summarize(args), [args]);
   const expanded = open || !cell.done;
   const outcome = toolOutcome(cell);
-  // The daemon's cancel marker is a record for the model, not a sentence for
-  // the reader.
-  const output = outcome === "stopped" ? "Stopped" : cell.output;
+  // What the daemon stores for a call that never ran is a record for the
+  // model, not a sentence for the reader.
+  const output = notRunLabel(cell) ?? cell.output;
   const summary = output.length > 400 ? `${output.slice(0, 400)}…` : output;
 
   return (

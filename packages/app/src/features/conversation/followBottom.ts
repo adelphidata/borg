@@ -191,12 +191,17 @@ export function useFollowBottom(
         setPinnedNow(false);
         return;
       }
-      const near = isNearBottom(el);
-      if (!near) setPinnedNow(false);
+      // Past here the view held still or moved down, and from the bottom
+      // there is nowhere down to go: a wide gap under a following view is
+      // content that arrived, not a reader who left. The browser reports the
+      // hook's own move a frame late, and puts back a position it clamped
+      // when the page got shorter, so the gap it reports can be a whole new
+      // cell wide. The resize that follows catches up.
+      if (!isNearBottom(el)) return;
       // Only the move back down re-pins; a scroll while already following
       // must not bless a selection made in the meantime.
-      else if (!pinnedRef.current) repin();
-      if (near) setMissed(false);
+      if (!pinnedRef.current) repin();
+      setMissed(false);
     };
     // The wheel arrives before the scroll it causes, and a resize can land in
     // between. With nothing above to scroll to, no scroll follows and there is

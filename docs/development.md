@@ -70,7 +70,7 @@ Source paths to know:
 
 ## Runtime requirements
 
-The binary requires one of `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, or a running Ollama instance at runtime. For development, create a `.env` file from the example:
+The binary requires one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, or a running Ollama instance at runtime. For development, create a `.env` file from the example:
 
 ```sh
 cp .env.example .env

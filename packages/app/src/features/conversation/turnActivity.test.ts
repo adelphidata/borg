@@ -26,9 +26,11 @@ const thinking = (streaming: boolean): Cell => ({
   startedAt: 0,
 });
 const prompt = (answered: boolean): Cell => ({
-  kind: "shell-confirm",
+  kind: "approval",
   promptId: "p1",
-  command: "ls",
+  title: "Borg wants to run a command",
+  detail: "touch x",
+  destructive: false,
   answered,
 });
 

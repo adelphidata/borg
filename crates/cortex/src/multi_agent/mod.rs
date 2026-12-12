@@ -537,6 +537,60 @@ pub struct AgentControl {
     /// gRPC `SubscribeAgentTreeEvents` stream can fan them out to operators.
     /// Optional so unit tests and embedded callers don't need to wire one.
     bus: Option<AgentTreeBus>,
+    /// Shared with every child this controller spawns.
+    approval_relay: ApprovalRelay,
+}
+
+/// Where a child's approval requests go: the event channel of the turn its
+/// parent is running, so the person watching that turn is the one asked.
+///
+/// The parent points this at each turn as it starts. The handle is weak: it
+/// never keeps a finished turn's channel open, and a child that asks after the
+/// parent's turn has ended finds nobody and is told so.
+#[derive(Clone, Default)]
+pub struct ApprovalRelay(Arc<std::sync::Mutex<Option<mpsc::WeakSender<crate::agent::AgentEvent>>>>);
+
+impl ApprovalRelay {
+    /// Send later requests to the turn that owns `event_tx`.
+    pub(crate) fn point_at(&self, event_tx: &mpsc::Sender<crate::agent::AgentEvent>) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(event_tx.downgrade());
+    }
+
+    /// Ask the parent's turn and wait for the answer.
+    pub(crate) async fn ask(
+        &self,
+        request: crate::approval::ApprovalRequest,
+        cancel: &CancellationToken,
+    ) -> crate::approval::ApprovalDecision {
+        use crate::approval::ApprovalDecision;
+        let live = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(mpsc::WeakSender::upgrade);
+        let Some(event_tx) = live else {
+            return ApprovalDecision::Unavailable;
+        };
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        let sent = event_tx
+            .send(crate::agent::AgentEvent::ApprovalRequest { request, respond })
+            .await;
+        // Holding the sender through the wait would keep the parent's turn
+        // from closing its channel.
+        drop(event_tx);
+        if sent.is_err() {
+            return ApprovalDecision::Unavailable;
+        }
+        tokio::select! {
+            answer = answer => answer.unwrap_or(ApprovalDecision::Unavailable),
+            () = cancel.cancelled() => ApprovalDecision::Unavailable,
+        }
+    }
 }
 
 /// Error variants from `AgentControl` mutating ops. Distinguished so callers
@@ -558,6 +612,11 @@ pub enum AgentControlError {
 }
 
 impl AgentControl {
+    /// The relay children of this controller ask for approval through.
+    pub(crate) fn approval_relay(&self) -> &ApprovalRelay {
+        &self.approval_relay
+    }
+
     pub fn new(
         config: &crate::config::MultiAgentConfig,
         parent_session_id: &str,
@@ -581,6 +640,7 @@ impl AgentControl {
             current_depth,
             execution_context: None,
             bus: None,
+            approval_relay: ApprovalRelay::default(),
         }
     }
 
@@ -935,6 +995,7 @@ impl AgentControl {
             semaphore: self.semaphore.clone(),
             completion_tx: self.completion_tx.clone(),
             live: live.clone(),
+            approval_relay: self.approval_relay.clone(),
         };
         let join_handle = tokio::spawn(run_sub_agent_task(spawn_ctx));
 
@@ -3300,6 +3361,93 @@ mod sub_agent_surface_tests {
             c.get_status("a").is_some(),
             "an unstamped handle has an unknown age; guessing it is old loses results"
         );
+    }
+}
+
+#[cfg(test)]
+mod approval_relay_tests {
+    use super::*;
+    use crate::agent::AgentEvent;
+    use crate::approval::{ApprovalDecision, ApprovalRequest};
+
+    fn request() -> ApprovalRequest {
+        ApprovalRequest {
+            tool: "run_shell".into(),
+            title: "Borg wants to run a command".into(),
+            detail: "touch x".into(),
+            session_scope: None,
+            destructive: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_childs_question_reaches_the_parents_turn_and_the_answer_comes_back() {
+        let relay = ApprovalRelay::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        relay.point_at(&tx);
+        let person = tokio::spawn(async move {
+            match rx.recv().await {
+                Some(AgentEvent::ApprovalRequest { request, respond }) => {
+                    let _ = respond.send(ApprovalDecision::AllowForSession);
+                    Some(request.detail)
+                }
+                _ => None,
+            }
+        });
+        let decision = relay.ask(request(), &CancellationToken::new()).await;
+        assert_eq!(decision, ApprovalDecision::AllowForSession);
+        assert_eq!(person.await.unwrap().as_deref(), Some("touch x"));
+    }
+
+    #[tokio::test]
+    async fn with_no_turn_to_ask_a_child_is_told_nobody_is_there() {
+        let cancel = CancellationToken::new();
+        // Never pointed at a turn.
+        let relay = ApprovalRelay::default();
+        assert_eq!(
+            relay.ask(request(), &cancel).await,
+            ApprovalDecision::Unavailable
+        );
+        // The turn it was pointed at has ended. The relay holds the channel
+        // weakly, so it does not keep that turn's stream open either.
+        let (tx, mut rx) = mpsc::channel::<AgentEvent>(4);
+        relay.point_at(&tx);
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "the relay kept the turn open");
+        assert_eq!(
+            relay.ask(request(), &cancel).await,
+            ApprovalDecision::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_surface_that_drops_the_question_or_a_stopped_child_ends_the_wait() {
+        let relay = ApprovalRelay::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        relay.point_at(&tx);
+        let dropper = tokio::spawn(async move {
+            drop(rx.recv().await);
+            rx
+        });
+        assert_eq!(
+            relay.ask(request(), &CancellationToken::new()).await,
+            ApprovalDecision::Unavailable
+        );
+
+        // Held open, as a card on screen is, until the child is stopped.
+        let mut rx = dropper.await.unwrap();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let holder = tokio::spawn(async move {
+            let held = rx.recv().await;
+            stop.cancel();
+            held
+        });
+        assert_eq!(
+            relay.ask(request(), &cancel).await,
+            ApprovalDecision::Unavailable
+        );
+        assert!(holder.await.unwrap().is_some());
     }
 }
 

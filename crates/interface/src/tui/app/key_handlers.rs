@@ -14,7 +14,7 @@ use anyhow::Result;
 
 use cortex::config::CollaborationMode;
 
-use super::super::history::{ApprovalStatus, HistoryCell};
+use super::super::history::HistoryCell;
 use super::super::plan_overlay::PlanOption;
 use super::super::transcript_pager::PagerAction;
 use super::{read_clipboard, App, AppAction, AppState, BacktrackPhase, QueuedMessage};
@@ -174,7 +174,10 @@ impl<'a> App<'a> {
         if is_suspend_key(&key) && !self.any_popup_visible() && !self.wants_alt_screen() {
             return Ok(AppAction::Suspend);
         }
-        if matches!(self.state, AppState::Idle | AppState::Streaming { .. }) {
+        if matches!(
+            self.state,
+            AppState::Idle | AppState::Streaming { .. } | AppState::AwaitingApproval { .. }
+        ) {
             // A burst that went idle is finished text. It goes into the
             // composer before this key is routed, and the popups follow:
             // a popup still filtered by what was there before the paste
@@ -222,31 +225,137 @@ impl<'a> App<'a> {
         &mut self,
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
-        use crossterm::event::KeyCode;
-        if let AppState::AwaitingApproval { respond } = &mut self.state {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if let Some(tx) = respond.take() {
-                        let _ = tx.send(true);
-                    }
-                    if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
-                        *status = ApprovalStatus::Approved;
-                    }
-                    self.resume_streaming();
+        use cortex::approval::ApprovalDecision;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // Ctrl+A and Ctrl+N are editing keys, not letters.
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        // A draft in the composer means the person is writing a message.
+        // Their keys keep going to the draft, where the `a` of "wait" is a
+        // letter and not "allow for this chat". Sending or clearing the
+        // draft gives the keys back to the question. Esc stays the
+        // question's: it only ever refuses.
+        if self.composer.has_draft() && key.code != KeyCode::Esc {
+            if key.code == KeyCode::Enter && plain {
+                // "yes" and Enter is an answer, not a message to the agent.
+                if let Some(decision) = self.approval_answer_in_words() {
+                    self.composer.set_text("");
+                    self.answer_approval(decision);
+                    return Ok(AppAction::Continue);
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    if let Some(tx) = respond.take() {
-                        let _ = tx.send(false);
-                    }
-                    if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
-                        *status = ApprovalStatus::Denied;
-                    }
-                    self.resume_streaming();
+            }
+            return self.key_for_the_draft(key);
+        }
+        let AppState::AwaitingApproval {
+            answerable_at,
+            choice,
+            ..
+        } = &mut self.state
+        else {
+            return Ok(AppAction::Continue);
+        };
+        // A key still on its way from the last question must not answer
+        // this one before it has been read. Each such key starts the wait
+        // again, so only a key pressed after a pause counts.
+        let now = std::time::Instant::now();
+        if now < *answerable_at {
+            *answerable_at = now + super::APPROVAL_ARM_DELAY;
+            return Ok(AppAction::Continue);
+        }
+        let letter = match key.code {
+            KeyCode::Char(c) if plain => Some(c),
+            _ => None,
+        };
+        if let Some(pressed) = choice.take() {
+            match (key.code, letter) {
+                (KeyCode::Enter, _) => {
+                    self.answer_approval(pressed.decision);
+                    return Ok(AppAction::Continue);
                 }
-                _ => {}
+                // The same key again is impatience, not a word.
+                (_, Some(c)) if c.eq_ignore_ascii_case(&pressed.key) => {
+                    self.answer_approval(pressed.decision);
+                    return Ok(AppAction::Continue);
+                }
+                // A second letter this soon is a word. Both letters start
+                // the message, and the question stays open.
+                (_, Some(_)) => {
+                    let first = crossterm::event::KeyEvent::new(
+                        KeyCode::Char(pressed.key),
+                        KeyModifiers::NONE,
+                    );
+                    self.key_for_the_draft(first)?;
+                    return self.key_for_the_draft(key);
+                }
+                (KeyCode::Esc, _) => {}
+                _ => *choice = Some(pressed),
             }
         }
+        match (key.code, letter) {
+            (KeyCode::Esc, _) => self.answer_approval(ApprovalDecision::Deny),
+            // A card taller than the terminal is read by scrolling it.
+            (KeyCode::Up, _) => return Ok(self.scroll_approval(-1)),
+            (KeyCode::Down, _) => return Ok(self.scroll_approval(1)),
+            (KeyCode::PageUp, _) => return Ok(self.scroll_approval(-10)),
+            (KeyCode::PageDown, _) => return Ok(self.scroll_approval(10)),
+            (_, Some(c)) => match self.approval_answer_for(c) {
+                Some(decision) => {
+                    if let AppState::AwaitingApproval { choice, .. } = &mut self.state {
+                        *choice = Some(super::ApprovalChoice {
+                            key: c,
+                            decision,
+                            settles_at: now + super::APPROVAL_SETTLE_DELAY,
+                        });
+                    }
+                }
+                // Any other letter starts a message.
+                None => return self.key_for_the_draft(key),
+            },
+            _ => {}
+        }
         Ok(AppAction::Continue)
+    }
+
+    /// What an answer key decides, if `key` is one this question offers.
+    fn approval_answer_for(&self, key: char) -> Option<cortex::approval::ApprovalDecision> {
+        use cortex::approval::ApprovalDecision;
+        let AppState::AwaitingApproval { offers_session, .. } = &self.state else {
+            return None;
+        };
+        match key.to_ascii_lowercase() {
+            'y' => Some(ApprovalDecision::Allow),
+            'a' if *offers_session => Some(ApprovalDecision::AllowForSession),
+            'n' => Some(ApprovalDecision::Deny),
+            _ => None,
+        }
+    }
+
+    /// The draft read as an answer: a person who types "yes" and presses
+    /// Enter at a question is answering it.
+    fn approval_answer_in_words(&self) -> Option<cortex::approval::ApprovalDecision> {
+        let text = self.composer.text();
+        match text.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => self.approval_answer_for('y'),
+            "a" | "always" => self.approval_answer_for('a'),
+            "n" | "no" => self.approval_answer_for('n'),
+            _ => None,
+        }
+    }
+
+    /// Hand a key to the message being written while a question is open.
+    fn key_for_the_draft(&mut self, key: crossterm::event::KeyEvent) -> Result<AppAction> {
+        let action = self.handle_key_streaming(key)?;
+        if !matches!(self.state, AppState::AwaitingApproval { .. }) {
+            // The draft's key stopped the turn (Ctrl+C, /cancel).
+            self.retire_open_approvals();
+        }
+        Ok(action)
+    }
+
+    fn scroll_approval(&mut self, rows: i32) -> AppAction {
+        let max = i32::from(self.approval_overflow);
+        let next = (i32::from(self.approval_scroll) + rows).clamp(0, max);
+        self.approval_scroll = u16::try_from(next).unwrap_or(0);
+        AppAction::Continue
     }
 
     fn handle_key_plan_review(&mut self, key: crossterm::event::KeyEvent) -> Result<AppAction> {
@@ -370,6 +479,7 @@ impl<'a> App<'a> {
                 });
             }
             self.previous_collab_mode = None;
+            self.retire_open_approvals();
             self.state = AppState::Idle;
         } else if key.code == KeyCode::Up && key.modifiers.contains(KeyModifiers::ALT) {
             // Pop last queued message back into composer for editing
