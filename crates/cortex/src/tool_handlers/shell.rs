@@ -491,9 +491,8 @@ pub async fn handle_run_shell_with_context(
     // `$PATH`, so running it raw fails; we also lose blocked-path
     // enforcement, vitals classification, and the patch's own rollback.
     if action == "run" {
-        if let Some(patch_text) = coding::maybe_extract_apply_patch_from_shell(command) {
-            let patch_args = serde_json::json!({ "patch": patch_text });
-            return crate::tool_handlers::filesystem::handle_apply_patch(&patch_args, config);
+        if let Some(found) = coding::maybe_extract_apply_patch_from_shell(command) {
+            return apply_shell_patch(found, workdir.as_deref(), config, ctx);
         }
     }
 
@@ -1168,6 +1167,84 @@ fn wrap_run_shell_for_sandbox(
     (wrapped.program, wrapped.args)
 }
 
+/// Apply an `apply_patch` heredoc found in a shell command, in this session's
+/// context and in the directory the shell would have run it in: `workdir`
+/// (or the workspace) and then any leading `cd`. Relative patch paths name
+/// files there, so applying them from anywhere else edits the wrong files.
+fn apply_shell_patch(
+    found: coding::ShellPatch,
+    workdir: Option<&std::path::Path>,
+    config: &Config,
+    ctx: &ExecutionContext,
+) -> Result<String> {
+    let start = workdir.unwrap_or(ctx.workspace_cwd());
+    let dir = match &found.dir {
+        coding::PatchDir::Start => start.to_path_buf(),
+        coding::PatchDir::Cd(target) => {
+            let target = crate::util::unix_ext::expand_tilde(target);
+            match logical_cd(start, std::path::Path::new(&target)) {
+                Ok(dir) => dir,
+                Err(missing) => return Ok(not_a_directory(&missing)),
+            }
+        }
+        coding::PatchDir::Unsupported(arg) => {
+            return Ok(format!(
+                "Error applying patch: the shell would expand `cd {arg}`, so the directory \
+                 it names is unknown. Use a literal path, or call apply_patch with paths \
+                 relative to the workspace."
+            ))
+        }
+    };
+    if let Some(missing) = [start, dir.as_path()].into_iter().find(|d| !d.is_dir()) {
+        return Ok(not_a_directory(missing));
+    }
+    // The shell's directory becomes the patch's base, so relative paths in
+    // either patch format resolve there, inside the session's own bounds.
+    let ctx = match ctx.in_dir(&dir) {
+        Ok(moved) => moved,
+        Err(e) => return Ok(format!("Error applying patch: {e:#}")),
+    };
+    crate::tool_handlers::filesystem::handle_apply_patch_with_context(
+        &serde_json::json!({ "patch": found.patch }),
+        config,
+        &ctx,
+    )
+}
+
+fn not_a_directory(path: &std::path::Path) -> String {
+    format!(
+        "Error applying patch: {} is not a directory.",
+        path.display()
+    )
+}
+
+/// The directory `cd target` changes into from `start`, the way a shell's
+/// default (logical) `cd` finds it: `..` drops the last name written, so
+/// `link/..` is the directory holding `link`, not the parent of where it
+/// points. As in bash, the directory before each `..` must exist; `Err`
+/// carries the first one that does not.
+fn logical_cd(
+    start: &std::path::Path,
+    target: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, std::path::PathBuf> {
+    use std::path::Component;
+    let mut dir = start.to_path_buf();
+    for part in target.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !dir.is_dir() {
+                    return Err(dir);
+                }
+                dir.pop();
+            }
+            // A root or prefix replaces what came before, as `push` does.
+            other => dir.push(other),
+        }
+    }
+    Ok(dir)
+}
+
 /// Run `command` under a pseudo-terminal so it sees stdout as a TTY. Used for
 /// REPLs and tools whose output (or willingness to start) depends on `isatty`.
 /// Output is read off the master end into a single combined buffer; stdout
@@ -1189,6 +1266,13 @@ async fn run_in_pty(
     suppress_deltas: bool,
 ) -> Result<String> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+
+    // The PTY builder quietly starts a child in $HOME when its directory is
+    // not one, so a command meant for a deleted checkout would run against
+    // the user's home. Refuse instead, as the piped spawn does.
+    if let Some(dir) = workdir.filter(|dir| !dir.is_dir()) {
+        anyhow::bail!("working directory is not a directory: {}", dir.display());
+    }
 
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -1467,8 +1551,9 @@ fn mask_env_assignments(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        command_reads_blocked_env_file, handle_run_shell, mask_env_assignments, parse_timeout_ms,
-        redact_command_for_audit, wrap_run_shell_for_sandbox, HeadTailBuffer,
+        command_reads_blocked_env_file, handle_run_shell, handle_run_shell_with_context,
+        mask_env_assignments, parse_timeout_ms, redact_command_for_audit,
+        wrap_run_shell_for_sandbox, HeadTailBuffer,
     };
     use crate::agent::AgentEvent;
     use crate::config::Config;
@@ -2157,6 +2242,37 @@ mod tests {
         );
     }
 
+    /// A tty command whose directory is a file must not fall back to running
+    /// in $HOME.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_tty_refuses_a_workdir_that_is_not_a_directory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "x").expect("write file");
+        let (event_tx, _event_rx) = mpsc::channel(8);
+
+        let args = serde_json::json!({
+            "command": "pwd",
+            "tty": true,
+            "workdir": file.to_string_lossy().as_ref(),
+        });
+        let err = handle_run_shell(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &event_tx,
+            "call-1",
+            None,
+        )
+        .await
+        .expect_err("a file is no working directory");
+        assert!(
+            format!("{err:#}").contains("not a directory"),
+            "unexpected error: {err:#}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn run_shell_tty_honors_workdir_and_timeout() {
@@ -2225,6 +2341,140 @@ mod tests {
             tmp.path().join("routed.txt").exists(),
             "patched file should be created in cwd"
         );
+    }
+
+    /// A workspace with a `sub/` directory, and a session context rooted
+    /// there.
+    fn shell_patch_workspace() -> (tempfile::TempDir, std::path::PathBuf, ExecutionContext) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        std::fs::create_dir(root.join("sub")).expect("mkdir sub");
+        let ctx = ExecutionContext::for_workspace(root.clone(), root.clone()).expect("ctx");
+        (tmp, root, ctx)
+    }
+
+    const ADD_NEW_TXT: &str = "*** Begin Patch\n*** Add File: new.txt\n+made\n*** End Patch";
+
+    /// Run a shell-wrapped patch that adds `new.txt`, behind `prefix`.
+    async fn run_shell_patch(
+        prefix: &str,
+        workdir: Option<&std::path::Path>,
+        ctx: &ExecutionContext,
+    ) -> String {
+        run_shell_patch_body(prefix, ADD_NEW_TXT, workdir, ctx).await
+    }
+
+    async fn run_shell_patch_body(
+        prefix: &str,
+        body: &str,
+        workdir: Option<&std::path::Path>,
+        ctx: &ExecutionContext,
+    ) -> String {
+        let command = format!("{prefix}apply_patch <<'EOF'\n{body}\nEOF");
+        let mut args = serde_json::json!({ "command": command });
+        if let Some(dir) = workdir {
+            args["workdir"] = dir.to_string_lossy().as_ref().into();
+        }
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        handle_run_shell_with_context(
+            &args,
+            &Config::default(),
+            &ExecutionPolicy::default(),
+            &event_tx,
+            "call-1",
+            None,
+            ctx,
+        )
+        .await
+        .expect("run_shell")
+    }
+
+    /// `cd sub && apply_patch` writes under `sub/`, where the shell would
+    /// have, not at the workspace root.
+    #[tokio::test]
+    async fn a_shell_patch_after_cd_lands_in_that_directory() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+
+        let result = run_shell_patch("cd sub && ", None, &ctx).await;
+
+        assert!(root.join("sub/new.txt").exists(), "{result}");
+        assert!(!root.join("new.txt").exists(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn a_shell_patch_lands_in_the_commands_workdir() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+
+        let result = run_shell_patch("", Some(&root.join("sub")), &ctx).await;
+
+        assert!(root.join("sub/new.txt").exists(), "{result}");
+        assert!(!root.join("new.txt").exists(), "{result}");
+    }
+
+    /// A unified diff after `cd` resolves there too, not only the patch DSL.
+    #[tokio::test]
+    async fn a_unified_diff_after_cd_edits_the_file_in_that_directory() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+        std::fs::write(root.join("foo.txt"), "old\n").expect("write root foo");
+        std::fs::write(root.join("sub/foo.txt"), "old\n").expect("write sub foo");
+        let diff =
+            "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ b/foo.txt\n@@ -1 +1 @@\n-old\n+new";
+
+        let result = run_shell_patch_body("cd sub && ", diff, None, &ctx).await;
+
+        let read = |rel: &str| std::fs::read_to_string(root.join(rel)).expect("read");
+        assert_eq!(read("sub/foo.txt"), "new\n", "{result}");
+        assert_eq!(read("foo.txt"), "old\n", "{result}");
+    }
+
+    /// A `cd` out of a workspace-confined session is refused, not followed.
+    #[tokio::test]
+    async fn a_shell_patch_cannot_cd_out_of_a_confined_workspace() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+        let outside = tempfile::tempdir().expect("tempdir");
+        let outside = outside.path().canonicalize().expect("canonicalize");
+
+        let result = run_shell_patch(&format!("cd {} && ", outside.display()), None, &ctx).await;
+
+        assert!(result.contains("outside the workspace"), "{result}");
+        assert!(!outside.join("new.txt").exists(), "{result}");
+        assert!(!root.join("new.txt").exists(), "{result}");
+    }
+
+    /// `cd link/..` is the directory holding `link`, as a shell's logical
+    /// `cd` sees it, not the parent of the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_patch_after_cd_through_a_link_and_back_lands_beside_the_link() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        let elsewhere = elsewhere.path().canonicalize().expect("canonicalize");
+        std::fs::create_dir_all(elsewhere.join("lib")).expect("mkdir lib");
+        std::fs::create_dir(elsewhere.join("sub")).expect("mkdir other sub");
+        std::os::unix::fs::symlink(elsewhere.join("lib"), root.join("vendor")).expect("symlink");
+
+        let result = run_shell_patch("cd vendor/../sub && ", None, &ctx).await;
+
+        assert!(root.join("sub/new.txt").exists(), "{result}");
+        assert!(!elsewhere.join("sub/new.txt").exists(), "{result}");
+    }
+
+    /// A `cd` the shell would fail, or one whose target only the shell can
+    /// work out, writes nothing.
+    #[tokio::test]
+    async fn a_shell_patch_behind_an_unusable_cd_writes_nothing() {
+        let (_tmp, root, ctx) = shell_patch_workspace();
+
+        for (prefix, why) in [
+            ("cd missing/../sub && ", "not a directory"),
+            ("cd $SUB && ", "would expand"),
+        ] {
+            let result = run_shell_patch(prefix, None, &ctx).await;
+
+            assert!(result.contains(why), "{prefix}: {result}");
+            assert!(!root.join("sub/new.txt").exists(), "{prefix}");
+            assert!(!root.join("new.txt").exists(), "{prefix}");
+        }
     }
 
     #[cfg(unix)]
