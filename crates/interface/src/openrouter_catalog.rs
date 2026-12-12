@@ -79,6 +79,22 @@ fn seed_cache(models: ModelList) {
     store_in_cache(models);
 }
 
+/// Serializes tests that touch the process-global [`CACHE`] static, in this
+/// module and in any other that reads the OpenRouter list — without it they
+/// race and observe each other's writes (a one-model seeded list, say).
+/// A Tokio mutex, so the guard can be held across `await` points.
+#[cfg(test)]
+pub(crate) static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// For a synchronous test elsewhere: the OpenRouter list is the curated one,
+/// with no live cache, for as long as the guard is held.
+#[cfg(test)]
+pub(crate) fn curated_only() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = CACHE_TEST_LOCK.blocking_lock();
+    reset_cache();
+    guard
+}
+
 #[derive(Debug, Deserialize)]
 struct CatalogResponse {
     data: Vec<CatalogEntry>,
@@ -162,12 +178,6 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    /// Serialize tests that touch the process-global [`CACHE`] static —
-    /// without this they race and observe each other's writes, producing
-    /// flaky `None`/stale values. Uses a Tokio mutex so the guard can be
-    /// held across `await` points without tripping clippy.
-    static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Curated ids in catalog order. The fixtures build live responses out of
     /// real curated entries, so a catalog edit that breaks the intersect shows
