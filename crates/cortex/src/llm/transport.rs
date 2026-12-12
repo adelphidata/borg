@@ -326,11 +326,18 @@ pub(crate) fn build_anthropic_request(
     request: &TransportRequest<'_>,
     stream: bool,
 ) -> serde_json::Value {
-    let system_text: Option<String> = request
+    // Anthropic takes one top-level system field. Every system message goes
+    // into it, in order, so an instruction added after the main prompt (a
+    // dream pass's report format, a memory flush) still reaches the model.
+    // The main prompt stays first, so its stable prefix still caches.
+    let system_chunks: Vec<&str> = request
         .messages
         .iter()
-        .find(|m| m.role == Role::System)
-        .and_then(|m| m.text_content().map(String::from));
+        .filter(|m| m.role == Role::System)
+        .filter_map(Message::text_content)
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    let system_text = (!system_chunks.is_empty()).then(|| system_chunks.join("\n\n"));
 
     // Repair before converting, exactly as the OpenAI-compatible path does.
     // Anthropic requires every `tool_use` id to be unique *within one
@@ -2800,6 +2807,55 @@ mod tests {
     /// carries a second-resolution clock, so marking the whole prompt produces a
     /// block that is byte-different every turn and can never hit the cache. The
     /// marked block must be the stable head only.
+    /// A background pass (dream, memory flush) adds its own instruction as a
+    /// second system message after the agent's prompt. Anthropic has one
+    /// system field, so that instruction must be folded in rather than lost,
+    /// and the cached head must still be the agent prompt's stable prefix.
+    #[test]
+    fn anthropic_keeps_a_system_message_added_after_the_prompt() {
+        let stable = "<system_instructions>\nidentity\n</system_instructions>\n\n";
+        let prompt = format!("{stable}<environment>\nCurrent Time: 12:00:01\n</environment>\n");
+        let messages = vec![
+            Message::system(&prompt),
+            Message::system("End with a <dream_report> block."),
+            Message::system("  \n "),
+            Message::user("consolidate"),
+        ];
+
+        let body =
+            build_anthropic_request(&anthropic_system_request(&messages, Some(stable)), false);
+        let blocks = system_blocks(&body);
+        let text: String = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+        assert!(
+            text.contains("<dream_report>"),
+            "pass instruction dropped: {text}"
+        );
+        assert!(
+            text.starts_with(&prompt),
+            "agent prompt must stay first: {text}"
+        );
+        assert!(
+            !text.ends_with("\n\n  \n "),
+            "a blank system message adds nothing: {text:?}"
+        );
+        assert_eq!(
+            blocks[0]["text"], stable,
+            "the cached block is still the stable prefix"
+        );
+
+        let plain = build_anthropic_request(&anthropic_system_request(&messages, None), false);
+        let plain_text = plain["system"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                system_blocks(&plain)
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect()
+            });
+        assert!(plain_text.contains("<dream_report>"), "{plain_text}");
+    }
+
     #[test]
     fn anthropic_system_cache_block_is_stable_across_a_clock_tick() {
         let stable = "<system_instructions>\nidentity\n</system_instructions>\n\n";
