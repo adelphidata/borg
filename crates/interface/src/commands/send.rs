@@ -270,15 +270,20 @@ pub(crate) async fn run(target: &str, message: &str) -> Result<()> {
                 // Left unanswered, the turn waits on this command for as
                 // long as it runs, and a cron line or a git hook runs until
                 // the turn ends.
-                client
-                    .respond_to_prompt(
-                        &session_id,
-                        &prompt_id,
-                        cortex::approval::ApprovalDecision::Unavailable.as_wire(),
-                    )
+                let unavailable = cortex::approval::ApprovalDecision::Unavailable.as_wire();
+                match client
+                    .respond_to_prompt(&session_id, &prompt_id, unavailable)
                     .await
-                    .context("could not tell the session that nobody is here to approve")?;
-                eprintln!("{note}");
+                {
+                    Ok(_) => eprintln!("{note}"),
+                    // A person at a window with this conversation open
+                    // answered first. The turn goes on with their answer.
+                    Err(e) => tracing::debug!(
+                        prompt = %prompt_id,
+                        error = %format!("{e:#}"),
+                        "approval was settled before this command could decline it",
+                    ),
+                }
             }
             Step::Failed(message) => {
                 saw_error = Some(message);

@@ -255,6 +255,10 @@ async fn drain_one_shot(
                 note(err, format_args!("Error: {e}"));
                 saw_error = true;
             }
+            // This run answers its questions on the spot. That a window got
+            // to one first is not something to print.
+            AgentEvent::SystemNotice { category, .. }
+                if category == crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE => {}
             // A notice (budget warning, posture change) is not a failure.
             AgentEvent::SystemNotice { text, .. } => {
                 note(err, format_args!("{text}"));
@@ -501,6 +505,27 @@ mod drain_one_shot_tests {
                 "case {name}"
             );
         }
+    }
+
+    /// A window can answer a question a moment before this run declines it.
+    /// The word the answer travels as is not a line for the terminal.
+    #[tokio::test]
+    async fn an_answer_given_in_a_window_is_not_printed_as_a_notice() {
+        let answered = AgentEvent::SystemNotice {
+            category: crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+            text: "true".to_string(),
+        };
+        let mut out = Vec::new();
+        let events = vec![
+            answered,
+            budget_notice(),
+            text("ok"),
+            AgentEvent::TurnComplete,
+        ];
+        let (code, err) = drain_into(events, false, &mut out).await;
+        assert_eq!(code, 0);
+        assert!(!err.contains("true"), "{err}");
+        assert!(err.contains("90% of monthly token budget"), "{err}");
     }
 
     #[tokio::test]
