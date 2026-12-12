@@ -270,6 +270,12 @@ impl SessionHost {
         Ok(())
     }
 
+    /// True while the turn is parked on a question to the person: it will
+    /// not move until someone answers or stops it.
+    pub fn awaiting_answer(&self) -> bool {
+        self.inner.prompts.any_open()
+    }
+
     /// The questions still waiting for an answer that a subscriber resuming
     /// from `since` would not get from [`replay_since`](Self::replay_since).
     /// A client that opens the conversation while the turn is parked on a
@@ -946,7 +952,12 @@ impl SessionRegistry {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.values().filter(|e| e.host.is_busy()).count()
+                // A turn parked on a question will not settle by waiting, and
+                // nobody answers a daemon that is stopping.
+                guard
+                    .values()
+                    .filter(|e| e.host.is_busy() && !e.host.awaiting_answer())
+                    .count()
             };
             if busy == 0 {
                 break;
@@ -1042,6 +1053,10 @@ mod tests {
 
     /// Stub backend: emits N TextDelta events then TurnComplete, sleeping
     /// `step_delay` between each so cancellation tests can interrupt.
+    /// A delta of this text asks for approval instead, and waits for the
+    /// answer or for the turn to be stopped.
+    const ASKS: &str = "\u{0}ask";
+
     struct StubBackend {
         id: String,
         deltas: Vec<String>,
@@ -1061,6 +1076,27 @@ mod tests {
             _text_file_bridge: Option<Arc<dyn cortex::execution_context::TextFileBridge>>,
         ) {
             for d in &self.deltas {
+                if d == ASKS {
+                    let (respond, answer) = tokio::sync::oneshot::channel();
+                    let request = cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "mkdir notes".into(),
+                        session_scope: None,
+                        destructive: false,
+                    };
+                    let _ = event_tx
+                        .send(AgentEvent::ApprovalRequest { request, respond })
+                        .await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            let _ = event_tx.send(AgentEvent::Error("cancelled".into())).await;
+                            return;
+                        }
+                        _ = answer => {}
+                    }
+                    continue;
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         let _ = event_tx.send(AgentEvent::Error("cancelled".into())).await;
@@ -1914,6 +1950,45 @@ mod tests {
             matches!(&last.kind, Some(Kind::Error(e)) if e.message == "cancelled"),
             "over-ceiling turn must be cancelled (tail-persisting path), got {:?}",
             last.kind
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_sit_out_the_drain_for_a_turn_parked_on_a_question() {
+        // A turn waiting for a person's answer never settles on its own.
+        // Counted as work in flight, it made every stop with a question on
+        // screen take the whole drain ceiling.
+        let registry = SessionRegistry::new();
+        let backend = stub("s-shutdown-parked", &[ASKS, "after"], 1);
+        let close_calls = backend.close_calls.clone();
+        let host = SessionHost::new(backend);
+        let mut rx = host.subscribe();
+        registry.insert(host.clone());
+        host.start_turn("go".into(), Vec::new(), None, None).await;
+        loop {
+            let evt = rx.recv().await.expect("the question arrives");
+            if matches!(evt.kind, Some(Kind::ApprovalRequest(_))) {
+                break;
+            }
+        }
+        assert!(host.is_busy() && host.awaiting_answer());
+
+        let started = std::time::Instant::now();
+        let closed = registry
+            .shutdown_close_all(Duration::from_secs(30), Duration::from_millis(10))
+            .await;
+
+        assert_eq!(closed, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a parked turn held shutdown for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(close_calls.load(Ordering::SeqCst), 1, "backend finalized");
+        let evts = drain_until_terminal(&mut rx).await;
+        assert!(
+            matches!(&evts.last().expect("an event").kind, Some(Kind::Error(e)) if e.message == "cancelled"),
+            "the parked turn is stopped, not answered for the person"
         );
     }
 

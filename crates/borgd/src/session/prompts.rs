@@ -58,6 +58,18 @@ impl PromptRegistry {
         }
     }
 
+    /// True while any prompt is still waiting for its answer.
+    pub fn any_open(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().any(|pending| match pending {
+            PendingPrompt::Approval(tx) => !tx.is_closed(),
+            PendingPrompt::UserInput(tx) => !tx.is_closed(),
+        })
+    }
+
     /// Resolve a parked prompt with `value`. Returns the answer to announce
     /// to every subscriber (the decision, for an approval; empty for user
     /// input), or `Err(message)` if the id is unknown / the value couldn't be
@@ -132,6 +144,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let answered = reg.register(PendingPrompt::Approval(tx));
         assert!(reg.is_open(&answered));
+        assert!(reg.any_open());
         // The answer announced to other windows is the decision, however the
         // reply spelled it.
         assert_eq!(reg.respond(&answered, "a"), Ok("always"));
@@ -143,6 +156,7 @@ mod tests {
         let abandoned = reg.register(PendingPrompt::Approval(tx));
         drop(rx);
         assert!(!reg.is_open(&abandoned));
+        assert!(!reg.any_open(), "an abandoned prompt is not a question");
 
         let (tx, rx) = oneshot::channel::<HashMap<String, Answer>>();
         let question = reg.register(PendingPrompt::UserInput(tx));
