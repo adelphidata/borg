@@ -183,24 +183,22 @@ fn data_dirs(
         .map(|h| format!("{}/.borg", h.display()))
         .unwrap_or_else(|| "~/.borg".to_string());
     let mut dirs = vec![default];
+    // By the letter, not through `Path`: a policy path keeps its `/` on every
+    // platform, and `/srv/borg` (no drive) counts as absolute on Windows too.
     let moved = borg_home
-        .map(str::trim)
+        .map(|p| p.trim().trim_end_matches(['/', '\\']))
         .filter(|p| !p.is_empty())
         .and_then(|p| {
-            let path = std::path::Path::new(p);
-            let placed = if path.is_absolute() {
-                path.to_path_buf()
+            let placed = if p.starts_with('/') || std::path::Path::new(p).is_absolute() {
+                p.to_string()
             } else {
-                cwd?.join(path)
+                let cwd = cwd?.display().to_string();
+                format!("{}/{p}", cwd.trim_end_matches(['/', '\\']))
             };
             // `./data` and `data` are one directory: drop the `.` parts.
-            let clean: std::path::PathBuf = placed
-                .components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect();
-            Some(clean.display().to_string())
-        })
-        .filter(|p| p != "/");
+            let clean: Vec<&str> = placed.split('/').filter(|part| *part != ".").collect();
+            Some(clean.join("/"))
+        });
     if let Some(moved) = moved {
         if !dirs.contains(&moved) {
             dirs.push(moved);
