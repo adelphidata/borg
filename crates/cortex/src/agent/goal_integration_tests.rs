@@ -68,6 +68,7 @@ async fn agent_with_db(db: Option<Database>) -> Agent {
         turn_reasoning_content: String::new(),
         turn_reasoning_model: None,
         tool_intent_signalled: false,
+        content_filtered: false,
         emitted_text_bytes: 0,
         nudged_for_dropped_tools: false,
         pending_request_hint: None,
