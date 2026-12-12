@@ -540,6 +540,11 @@ impl SessionHost {
                     inner_fwd.buffer.push(proto);
                 }
             }
+            // A question still open now came from a helper agent that asked
+            // through this turn and is still waiting. Every window retires
+            // the turn's cards when it ends, so nobody could answer it:
+            // dropping it tells the helper that, instead of leaving it parked.
+            inner_fwd.prompts.clear();
             // Turn fully streamed → session is idle again. This MUST remain the
             // FINAL statement of the forwarder: the next turn's `start_turn`
             // awaits this task (`prior.await`) before it sets `busy = true`, so
@@ -1056,6 +1061,9 @@ mod tests {
     /// A delta of this text asks for approval instead, and waits for the
     /// answer or for the turn to be stopped.
     const ASKS: &str = "\u{0}ask";
+    /// A delta of this text asks the way a helper agent does: through the
+    /// turn, without the turn waiting for the answer.
+    const HELPER_ASKS: &str = "\u{0}helper-ask";
 
     struct StubBackend {
         id: String,
@@ -1063,6 +1071,12 @@ mod tests {
         step_delay: Duration,
         close_calls: Arc<AtomicUsize>,
         append_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The helper's end of a question asked with [`HELPER_ASKS`].
+        helper_answer: Arc<
+            std::sync::Mutex<
+                Option<tokio::sync::oneshot::Receiver<cortex::approval::ApprovalDecision>>,
+            >,
+        >,
     }
 
     #[async_trait]
@@ -1076,6 +1090,21 @@ mod tests {
             _text_file_bridge: Option<Arc<dyn cortex::execution_context::TextFileBridge>>,
         ) {
             for d in &self.deltas {
+                if d == HELPER_ASKS {
+                    let (respond, answer) = tokio::sync::oneshot::channel();
+                    let request = cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "touch x".into(),
+                        session_scope: None,
+                        destructive: false,
+                    };
+                    let _ = event_tx
+                        .send(AgentEvent::ApprovalRequest { request, respond })
+                        .await;
+                    *self.helper_answer.lock().unwrap() = Some(answer);
+                    continue;
+                }
                 if d == ASKS {
                     let (respond, answer) = tokio::sync::oneshot::channel();
                     let request = cortex::approval::ApprovalRequest {
@@ -1137,6 +1166,7 @@ mod tests {
             step_delay: Duration::from_millis(delay_ms),
             close_calls: Arc::new(AtomicUsize::new(0)),
             append_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            helper_answer: Arc::default(),
         })
     }
 
@@ -2038,6 +2068,30 @@ mod tests {
             })
             .collect();
         assert_eq!(answers, ["unavailable"], "not allowed, not denied");
+    }
+
+    #[tokio::test]
+    async fn a_helpers_question_does_not_outlive_the_turn_that_carried_it() {
+        // The helper asked a moment before the turn finished. Windows retire
+        // the card with the turn, so an open prompt would park the helper for
+        // as long as the conversation stays loaded.
+        let backend = stub("s-helper-asks", &[HELPER_ASKS, "done"], 1);
+        let helper_answer = backend.helper_answer.clone();
+        let host = SessionHost::new(backend);
+        let mut window = host.subscribe();
+        host.start_turn("go".into(), Vec::new(), None, None).await;
+        let events = drain_until_terminal(&mut window).await;
+        assert!(matches!(
+            &events.last().expect("an event").kind,
+            Some(Kind::TurnComplete(_))
+        ));
+
+        let answer = helper_answer.lock().unwrap().take().expect("it asked");
+        let told = tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("the helper is not left waiting");
+        assert!(told.is_err(), "nobody answered for the person");
+        assert!(!host.awaiting_answer());
     }
 
     #[tokio::test]

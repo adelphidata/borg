@@ -1966,6 +1966,28 @@ mod approval_gate_tests {
     }
 
     #[tokio::test]
+    async fn what_was_allowed_for_one_chat_is_asked_again_in_the_next() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("one.txt");
+        let mut agent = minimal_test_agent(Config::default());
+        let touch = [shell_call("c1", &format!("touch {}", file.display()))];
+        let shown = run(
+            &mut agent,
+            &touch,
+            false,
+            vec![ApprovalDecision::AllowForSession],
+        )
+        .await;
+        assert_eq!(shown.len(), 1);
+
+        agent.new_session().await;
+
+        let again = [shell_call("c2", &format!("touch {}", file.display()))];
+        let shown = run(&mut agent, &again, false, vec![ApprovalDecision::Deny]).await;
+        assert_eq!(shown.len(), 1, "the new chat starts with nothing allowed");
+    }
+
+    #[tokio::test]
     async fn reading_runs_without_a_question() {
         let mut agent = minimal_test_agent(Config::default());
         let calls = [shell_call("c1", "echo approval-gate-read")];
