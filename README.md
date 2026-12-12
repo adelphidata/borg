@@ -28,6 +28,7 @@
 ## What it does
 
 - **Sandboxed by default.** Every tool runs inside macOS Seatbelt or Linux Bubblewrap with no network and no access to your secrets.
+- **Asks before it changes anything.** Reading is free. Writing, deleting or updating waits for your yes, until you tell Borg to stop asking.
 - **Your data stays with you.** Memory, settings and history live on your computer, with no account and no analytics.
 - **Guards your secrets.** Credentials live in your OS keychain, and keys and tokens are redacted from tool output and from everything Borg sends out.
 - **Runs offline.** Point Borg at a local model and chat, memory, skills and scheduling all run on your computer.
@@ -52,7 +53,7 @@ https://github.com/user-attachments/assets/placeholder
 
 1. **Install.** Download the app for your platform, or install the CLI with one command.
 2. **Set up.** A short wizard asks for your name, a model provider and the channels you want. The desktop app starts the engine for you.
-3. **Ask.** Type or talk to Borg. It plans, runs every tool in a sandbox and reports back.
+3. **Ask.** Type or talk to Borg. It plans, runs every tool in a sandbox, asks before it changes anything and reports back.
 4. **Let it run.** Close the window and Borg keeps going: schedules fire, heartbeats check in, channels stay connected.
 
 The only outbound traffic is to the model provider you choose, the services you connect, and GitHub for update checks. Point it at Ollama and your conversations never leave your computer.
@@ -76,7 +77,7 @@ borg
 
 <br>
 
-> Every tool runs in a sandbox: Seatbelt on macOS, Bubblewrap on Linux. Network is off unless a tool asks for it. `~/.borg`, `.ssh`, `.aws`, `.gnupg` and other sensitive paths are blocked. Scripts Borg writes are HMAC-sealed so a tampered file won't run. Secrets are redacted from tool output and from everything Borg sends out. Prompt injection scoring flags suspicious input, per-session rate limits cap tool calls and shell commands, and a URL classifier gates every web fetch. Credentials live in your OS keychain and the database is owner-only. See [SECURITY.md](SECURITY.md) for the full list.
+> Borg asks before it writes, deletes or updates anything, and you can allow a kind of action for the rest of a chat or turn the question off ([approvals](docs/approvals.md)). Every tool runs in a sandbox: Seatbelt on macOS, Bubblewrap on Linux. Network is off unless a tool asks for it. `~/.borg`, `.ssh`, `.aws`, `.gnupg` and other sensitive paths are blocked. Scripts Borg writes are HMAC-sealed so a tampered file won't run. Secrets are redacted from tool output and from everything Borg sends out. Prompt injection scoring flags suspicious input, per-session rate limits cap tool calls and shell commands, and a URL classifier gates every web fetch. Credentials live in your OS keychain and the database is owner-only. See [SECURITY.md](SECURITY.md) for the full list.
 
 </details>
 

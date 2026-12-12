@@ -55,4 +55,5 @@ Borg includes multiple layers of security by design:
 - **Prompt injection detection** — scoring-based input sanitization flags suspicious content
 - **Rate limiting** — per-session caps on tool calls, shell commands, file writes, and web requests
 - **URL safety classifier + per-site policy** — pre-flight gate on `web_fetch` / `browser.navigate`: SSRF defense, allowlist/denylist, transforms, per-host throttle, redirect re-validation
+- **Approval before changes** — with `security.ask_before_changes` (default on) the agent stops before a tool call that writes, deletes or updates and waits for a person; unattended runs and channels, where nobody can answer, do not run the action. See [docs/approvals.md](docs/approvals.md)
 - **Sender pairing** — gateway messages from unknown senders require approval before processing

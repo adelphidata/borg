@@ -1,0 +1,89 @@
+# Asking before changes
+
+Borg asks before it does something that writes, deletes or updates. Reading
+never asks. You answer in the conversation, and the turn waits for you.
+
+This is on by default. Turn it off in **Settings → Before making changes →
+Don't ask**, or:
+
+```bash
+borg settings set security.ask_before_changes false
+```
+
+With it off, Borg acts on its own, as it did before this setting existed. The
+sandbox, the command deny list, the blocked paths and the rate limits apply
+either way: asking is your chance to say no to an action that is allowed but
+unwanted, not the thing that keeps a bad command from running.
+
+## What you see
+
+A card in the conversation names the action and shows it in full: the command
+as it will run, or one line per file a patch adds, edits, deletes or moves.
+
+| Answer | Desktop and web | Terminal | Effect |
+|---|---|---|---|
+| Allow | **Allow** | `y` | Runs this one action. |
+| Allow in this chat | **Allow … in this chat** | `a` | Runs it, and stops asking about that kind of action until the conversation ends. |
+| Deny | **Deny** | `n` or `Esc` | Does not run. Borg is told you said no and asks what you want instead. |
+
+Stopping the turn while a card is open also ends the wait, and nothing runs.
+
+"Allow in this chat" says what it covers: `cargo test commands`, `file
+changes`, `browser actions`. It is remembered in memory only, for that
+conversation only. A new conversation, or a restart of Borg, starts from
+nothing.
+
+Some actions are asked about every time and never offer it:
+
+- Commands that are hard to undo: `rm`, `git push`, `git reset`, `git clean`,
+  `dd`, `kill`, `chmod`, `find -delete`, `kubectl delete`,
+  `terraform destroy`, `docker rm`, and anything run through `sudo`. The card
+  marks these.
+- Commands that write through a redirect (`> file`), and commands Borg cannot
+  read with confidence: command substitution, here-documents, subshells.
+- Shells, interpreters and remote commands (`bash -c`, `python`, `node`,
+  `ssh`), where the first words say nothing about what will happen.
+- Phone calls, new channels and changes to skills.
+
+## What asks and what does not
+
+| Never asks | Asks |
+|---|---|
+| Reading files, listing folders, searching | Creating, editing, deleting or moving files |
+| Web search and fetching a page | Browser clicks, typing, form fills, uploads |
+| Read-only commands: `ls`, `cat`, `rg`, `git status`, `git diff`, `git log` … | Every other command |
+| Listing schedules, subscriptions and meetings | Creating or changing a schedule or subscription |
+| Looking at the screen | Clicking and typing on this computer |
+| Borg's own notes, goals and helper agents | Tools from connected MCP servers, unless you marked them read-only (`tools.read_only`) |
+
+A command made of several parts (`cd app && npm test`) asks if any part does.
+Helper agents ask through the conversation that started them, so their
+questions arrive in the same place.
+
+Plan mode still comes first: an action Plan mode blocks is refused without a
+question.
+
+## When nobody is there to answer
+
+A question needs a person at the conversation. Where there is none, the action
+does not run:
+
+- **Scheduled tasks, heartbeat check-ins and subscription runs** stop, and the
+  run is recorded as failed with the action that needed an answer. Run the
+  work from a chat, or turn the setting off to let unattended work make
+  changes.
+- **Messaging channels** have no buttons. Borg skips the action and says in
+  its reply which one needed approval.
+- **`borg ask`** prints the action it did not run and how to approve it.
+
+## For developers
+
+The classifier is `crates/cortex/src/approval.rs`; the agent loop asks from
+`approval_gate` in `crates/cortex/src/agent/tool_execution.rs`, after the
+hook, Plan-mode, repeat, budget and rate checks, on both the one-at-a-time and
+the parallel path. The request travels as `AgentEvent::ApprovalRequest` and,
+over gRPC, as `TurnEvent.approval_request`; the answer comes back through
+`Session.RespondToPrompt` as `true`, `always` or `false`.
+
+A `PreToolUse` hook ([hooks](hooks.md)) runs before the question and can still
+refuse or rewrite a call on its own.
