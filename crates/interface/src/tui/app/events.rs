@@ -374,7 +374,9 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_event_tool_executing(&mut self, name: String, args: String) {
+    /// Close the cells of the response that just asked for a tool, so the
+    /// stability walk can move them into scrollback.
+    fn close_response_cells(&mut self) {
         // Drop a trailing empty streaming Assistant cell: models sometimes open
         // with a tool call after emitting no text, which would otherwise leave
         // a dangling cell rendering only the streaming cursor `▊`. The same
@@ -397,6 +399,10 @@ impl<'a> App<'a> {
                 *streaming = false;
             }
         }
+    }
+
+    fn handle_event_tool_executing(&mut self, name: String, args: String) {
+        self.close_response_cells();
         // Status row: "Running <tool>" + a compact args snippet so the user
         // can see *which* call is in flight (e.g. a long-running shell).
         self.stream_status.set_header(format!("Running {name}"));
@@ -484,6 +490,11 @@ impl<'a> App<'a> {
         respond: oneshot::Sender<cortex::approval::ApprovalDecision>,
     ) {
         let offers_session = request.session_scope.is_some();
+        // The question comes before the tool starts, so it is what ends the
+        // response here. What the response streamed has to leave the viewport
+        // now: left above the card, a few lines of it push the card off screen
+        // and the person is asked to answer something they cannot see.
+        self.close_response_cells();
         self.cells.push(HistoryCell::Approval {
             request,
             status: ApprovalStatus::Pending,

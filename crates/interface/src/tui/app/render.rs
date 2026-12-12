@@ -219,7 +219,11 @@ impl<'a> App<'a> {
         // frame, never rendered in the viewport itself.
         self.flush_branded_header_once();
 
-        let width = area.width;
+        frame.render_widget(self.pending_cells_paragraph(area.width), area);
+    }
+
+    /// The un-flushed cells as the viewport draws them.
+    fn pending_cells_paragraph(&self, width: u16) -> Paragraph<'static> {
         let throbber_state = match &self.state {
             AppState::Streaming { .. } => Some(&self.throbber_state),
             _ => None,
@@ -240,8 +244,7 @@ impl<'a> App<'a> {
             lines.extend(cell.render(width, throbber_state));
         }
 
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, area);
+        Paragraph::new(lines).wrap(Wrap { trim: false })
     }
 
     /// Render the live streaming row (throbber + phase header + elapsed +
@@ -685,7 +688,18 @@ impl<'a> App<'a> {
         let status = self.desired_status_height();
         let queue = self.compute_queue_preview_height(terminal_size.width);
         let footer: u16 = 1;
-        let pending = self.cells.len().saturating_sub(self.cells_emitted) as u16;
+        // A streaming reply gets a short preview and scrolls up as it settles.
+        // A question is answered from what is on screen, so its card gets the
+        // rows it takes, up to everything the chrome leaves free.
+        let asking = matches!(self.state, AppState::AwaitingApproval { .. });
+        let pending = if asking {
+            let rows = self
+                .pending_cells_paragraph(terminal_size.width)
+                .line_count(terminal_size.width);
+            u16::try_from(rows).unwrap_or(u16::MAX)
+        } else {
+            self.cells.len().saturating_sub(self.cells_emitted) as u16
+        };
         // Reserve viewport rows for the slash-command popup so it can render
         // its full slate above the composer. Without this, `popup_rect_above`
         // sees only ~1 row of slack and clips the popup to a single entry.
@@ -702,7 +716,11 @@ impl<'a> App<'a> {
             .saturating_add(if terminal_size.width < 56 { 0 } else { footer })
             .saturating_add(popup_rows);
         let available_tail = terminal_size.height.saturating_sub(chrome).max(1);
-        let max_tail = (terminal_size.height / 2).max(1).min(available_tail);
+        let max_tail = if asking {
+            available_tail
+        } else {
+            (terminal_size.height / 2).max(1).min(available_tail)
+        };
         let min_tail = if available_tail >= 3 { 3 } else { 1 };
         let tail = pending.min(max_tail).max(min_tail);
         let total = chrome.saturating_add(tail);
@@ -816,10 +834,14 @@ impl<'a> App<'a> {
             // Thinking cells accept further deltas until the response they
             // belong to asks for a tool: after that, deltas go to the next
             // response's own cells (`handle_event_thinking_delta` only looks
-            // at the last two cells), so the cell is history.
-            HistoryCell::Thinking { .. } => self.cells[idx + 1..]
-                .iter()
-                .any(|c| matches!(c, HistoryCell::ToolStart { .. })),
+            // at the last two cells), so the cell is history. A question about
+            // the tool is the same signal, and it arrives first.
+            HistoryCell::Thinking { .. } => self.cells[idx + 1..].iter().any(|c| {
+                matches!(
+                    c,
+                    HistoryCell::ToolStart { .. } | HistoryCell::Approval { .. }
+                )
+            }),
             // An open ToolStart can still be mutated by a later ToolResult.
             HistoryCell::ToolStart { completed, .. } => *completed,
             // ToolStreaming is bound to its preceding open ToolStart and is

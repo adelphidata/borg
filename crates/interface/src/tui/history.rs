@@ -1440,6 +1440,12 @@ fn render_approval(
             theme::dim(),
         )));
     }
+    if request.destructive && matches!(status, ApprovalStatus::Pending) {
+        lines.push(Line::from(Span::styled(
+            "  This may be hard to undo.",
+            theme::error_style(),
+        )));
+    }
     lines.push(match status {
         ApprovalStatus::Pending => {
             let mut spans = vec![

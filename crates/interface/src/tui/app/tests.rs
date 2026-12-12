@@ -3462,12 +3462,34 @@ fn last_cell_text(app: &App<'static>) -> String {
     flatten(&app.cells.last().expect("a cell").render(80, None))
 }
 
+/// What the terminal shows below its scrollback, drawn the way the event
+/// loop draws it: settled cells leave first, then the viewport is sized.
+fn screen(app: &mut App<'static>, width: u16, height: u16) -> String {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::{Rect, Size};
+    app.flush_stable_cells(width);
+    let rows = app.compute_viewport_height(Size::new(width, height));
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, rows));
+    {
+        let mut frame = crate::tui::custom_terminal::Frame::__test_new(&mut buffer);
+        app.render_viewport(&mut frame);
+    }
+    (0..rows)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn an_approval_question_shows_the_action_and_the_keys_that_answer_it() {
     let mut app = make_app();
     let _answer = ask_for_approval(&mut app, Some("cargo test commands"));
     assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
-    let text = last_cell_text(&app);
+    let text = screen(&mut app, 80, 24);
     assert!(text.contains("Borg wants to run a command"), "{text}");
     assert!(text.contains("cargo test -p cortex"), "{text}");
     assert!(text.contains("y allow"), "{text}");
@@ -3476,6 +3498,93 @@ fn an_approval_question_shows_the_action_and_the_keys_that_answer_it() {
         "{text}"
     );
     assert!(text.contains("n deny"), "{text}");
+}
+
+#[test]
+fn what_the_reply_said_before_asking_does_not_push_the_question_off_screen() {
+    let mut app = make_app();
+    app.process_agent_event(AgentEvent::ThinkingDelta("weighing it\n".repeat(8)));
+    app.process_agent_event(AgentEvent::TextDelta(
+        "First I will say what I am about to do.\n".repeat(8),
+    ));
+    let _answer = ask_for_approval(&mut app, Some("cargo test commands"));
+
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("cargo test -p cortex"), "{text}");
+    assert!(
+        text.contains("a allow cargo test commands in this chat"),
+        "{text}"
+    );
+    // The reply is above, in the terminal's own scrollback.
+    assert!(!text.contains("First I will say"), "{text}");
+    assert!(!text.contains("weighing it"), "{text}");
+}
+
+#[test]
+fn a_question_with_a_long_action_gets_the_rows_to_show_it() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    let detail: Vec<String> = (1..=20).map(|n| format!("Edit src/file{n}.rs")).collect();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.join("\n"),
+            ..approval_request(Some("file changes"), false)
+        },
+        respond,
+    });
+
+    let text = screen(&mut app, 80, 30);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("Edit src/file1.rs"), "{text}");
+    assert!(text.contains("Edit src/file12.rs"), "{text}");
+    assert!(text.contains("8 more lines"), "{text}");
+    assert!(text.contains("a allow file changes in this chat"), "{text}");
+}
+
+#[test]
+fn a_question_on_a_short_terminal_keeps_the_composer_and_the_keys_row() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    let detail: Vec<String> = (1..=20).map(|n| format!("Edit src/file{n}.rs")).collect();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.join("\n"),
+            ..approval_request(None, false)
+        },
+        respond,
+    });
+
+    // Too short for the whole card: it is cut from the bottom, and the rows
+    // under it still say a question is waiting and which keys answer it.
+    let text = screen(&mut app, 80, 10);
+    assert_eq!(text.lines().count(), 10, "{text}");
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("press y or n"), "{text}");
+    assert!(text.contains("y to allow"), "{text}");
+}
+
+#[test]
+fn a_question_about_something_destructive_says_so_until_it_is_answered() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: approval_request(None, true),
+        respond,
+    });
+    assert!(
+        last_cell_text(&app).contains("This may be hard to undo."),
+        "{}",
+        last_cell_text(&app)
+    );
+
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('n'))).unwrap();
+    assert!(
+        !last_cell_text(&app).contains("hard to undo"),
+        "{}",
+        last_cell_text(&app)
+    );
 }
 
 #[test]
