@@ -109,5 +109,54 @@ export function keySummary(keys: ProviderKeys | undefined): string | undefined {
 /** True when every pooled key has stopped working: the state that silently stops Borg. */
 export function keysFailing(keys: ProviderKeys | undefined): boolean {
   const live = liveEntries(keys);
-  return live.length > 0 && live.every((e) => e.status !== "ok");
+  return allRefused(keys) || (live.length > 0 && live.every((e) => e.status !== "ok"));
+}
+
+/**
+ * Every key in the pool was refused by the provider (401/403 takes a key out
+ * for good). The saved key is one of them, so it is not a working key either.
+ */
+function allRefused(keys: ProviderKeys | undefined): boolean {
+  const all = keys?.entries ?? [];
+  return all.length > 0 && all.every((e) => e.status === "removed");
+}
+
+/** Failover reasons that pass on their own: the key is fine, only throttled. */
+const COOLING = new Set(["rate_limit", "overloaded"]);
+
+/**
+ * No key works and none will come back by itself: every one is out of credit,
+ * refused or broken, so the user has to put a new one in. A throttled key is
+ * only waiting, and telling the user to replace it would lose a good key.
+ */
+export function keysNeedReplacing(keys: ProviderKeys | undefined): boolean {
+  const live = liveEntries(keys);
+  return (
+    allRefused(keys) ||
+    (live.length > 0 && live.every((e) => e.status !== "ok" && !COOLING.has(e.lastErrorReason)))
+  );
+}
+
+/**
+ * Why a pooled key is not being used, in words: the daemon's `exhausted`
+ * covers a spent account, a refused key and a throttled one alike, and only
+ * the first two need the user. Reads `lastErrorReason`, which the daemon
+ * writes from its failover reason (`billing`, `auth_permanent`, …).
+ */
+export function keyProblem(
+  e: Pick<admin.CredentialEntry, "status" | "lastErrorReason">,
+): string | undefined {
+  if (e.status === "ok") return undefined;
+  switch (e.lastErrorReason) {
+    case "billing":
+      return "out of credit with the provider";
+    case "auth":
+    case "auth_permanent":
+      return "refused by the provider";
+    case "rate_limit":
+    case "overloaded":
+      return "rate limited, Borg tries it again soon";
+    default:
+      return "not working";
+  }
 }

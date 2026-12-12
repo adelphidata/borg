@@ -90,10 +90,74 @@ describe("ProviderKeysPage", () => {
     expect(screen.queryByText(/llm\.api_keys/)).toBeNull();
   });
 
-  it("says why a key is not usable", async () => {
-    const daemon = fakeDaemon(withPool([credential({ status: "exhausted" })]));
+  it.each([
+    ["billing", /· out of credit with the provider/],
+    ["auth_permanent", /· refused by the provider/],
+    ["rate_limit", /· rate limited, Borg tries it again soon/],
+    ["", /· not working/],
+  ])("says why a key is not usable (%s)", async (reason, why) => {
+    const daemon = fakeDaemon(
+      withPool([credential({ status: "exhausted", lastErrorReason: reason })]),
+    );
     mount("/settings/provider/openrouter", daemon);
-    await waitFor(() => expect(screen.getByText(/· exhausted/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(why)).toBeTruthy());
+    expect(screen.queryByText(/exhausted/)).toBeNull();
+  });
+
+  // QA: an OpenAI account out of credit read "Connected" above its only,
+  // failing key.
+  it("does not call a provider connected when none of its keys works", async () => {
+    const daemon = fakeDaemon(
+      withPool([credential({ status: "exhausted", lastErrorReason: "billing" })]),
+    );
+    mount("/settings/provider/openrouter", daemon);
+    await waitFor(() => expect(screen.getByText("No working key. Replace it below.")).toBeTruthy());
+    expect(screen.queryByText("Connected")).toBeNull();
+  });
+
+  it.each([
+    ["rate_limit", "Rate limited. Borg tries again soon."],
+    ["overloaded", "Rate limited. Borg tries again soon."],
+    ["auth_permanent", "No working key. Replace it below."],
+  ])("a pool whose only key failed with %s says %s", async (reason, headline) => {
+    // A throttled key comes back by itself; telling the user to replace it
+    // would have them delete a good key.
+    const daemon = fakeDaemon(
+      withPool([credential({ status: "exhausted", lastErrorReason: reason })]),
+    );
+    mount("/settings/provider/openrouter", daemon);
+    await waitFor(() => expect(screen.getByText(headline)).toBeTruthy());
+  });
+
+  it("says a key the provider refused is not working, even though it is still saved", async () => {
+    // A 401/403 takes the key out of the pool for good ("removed"); the
+    // saved key it came from must not keep the provider looking connected.
+    const daemon = fakeDaemon({
+      ...withPool([credential({ status: "removed", lastErrorReason: "auth_permanent" })]),
+      ListApiKeys: { entries: [{ provider: "openrouter", backend: "literal" }] },
+    });
+    mount("/settings/provider/openrouter", daemon);
+    await waitFor(() => expect(screen.getByText("No working key. Replace it below.")).toBeTruthy());
+    expect(screen.queryByText("Connected")).toBeNull();
+  });
+
+  it("asks for a new key only when no key will come back on its own", async () => {
+    const daemon = fakeDaemon(
+      withPool([
+        credential({ status: "exhausted", lastErrorReason: "billing" }),
+        credential({
+          id: "c2",
+          label: "spare",
+          status: "exhausted",
+          lastErrorReason: "rate_limit",
+        }),
+      ]),
+    );
+    mount("/settings/provider/openrouter", daemon);
+    await waitFor(() =>
+      expect(screen.getByText("Rate limited. Borg tries again soon.")).toBeTruthy(),
+    );
+    expect(screen.queryByText("No working key. Replace it below.")).toBeNull();
   });
 
   it("hides a removed key rather than listing a credential that is gone", async () => {

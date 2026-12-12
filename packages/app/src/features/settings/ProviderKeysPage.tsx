@@ -20,7 +20,14 @@ import { DaemonState } from "../../components/DaemonState";
 import { useMutation } from "../../lib/useDaemon";
 import { badgeOf } from "../connections/useConnections";
 import { providerLabel } from "../onboarding/useSetupStatus";
-import { keysFailing, liveEntries, useProviderKeys, type ProviderKeys } from "./providerKeys";
+import {
+  keyProblem,
+  keysFailing,
+  keysNeedReplacing,
+  liveEntries,
+  useProviderKeys,
+  type ProviderKeys,
+} from "./providerKeys";
 
 const STRATEGIES = ["fill_first", "round_robin", "least_used", "random"];
 
@@ -104,7 +111,13 @@ function ProviderDetail({
             {providerLabel(catalog, name)}
           </h2>
           <div className="mt-1 text-[12.5px] leading-[1.4] text-ink3">
-            {isConnected ? "Connected" : "Not connected yet."}
+            {!isConnected
+              ? "Not connected yet."
+              : keysNeedReplacing(conn)
+                ? "No working key. Replace it below."
+                : keysFailing(conn)
+                  ? "Rate limited. Borg tries again soon."
+                  : "Connected"}
           </div>
         </div>
         {isConnected && <StatusDot tone={keysFailing(conn) ? "alert" : "ok"} />}
@@ -163,7 +176,7 @@ function ProviderDetail({
                     </div>
                     <div className="mt-[3px] text-[11.5px] leading-[1.4] text-ink3">
                       {e.fingerprint} · used {e.useCount} time{e.useCount === 1 ? "" : "s"}
-                      {e.status !== "ok" && ` · ${e.status}`}
+                      {keyProblem(e) && ` · ${keyProblem(e)}`}
                       {key.from && ` · from ${key.from}`}
                     </div>
                   </div>
