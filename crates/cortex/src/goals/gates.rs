@@ -153,6 +153,7 @@ mod tests {
             last_output: None,
             last_fingerprint: None,
             created_at: 0,
+            frozen: Vec::new(),
         }
     }
 

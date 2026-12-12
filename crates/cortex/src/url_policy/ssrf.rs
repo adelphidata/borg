@@ -39,20 +39,13 @@ pub fn is_always_blocked_host(host: &str) -> bool {
 /// IPv4 link-local range (`169.254.0.0/16`). The link-local range as a
 /// whole is included because no legitimate fetch target lives there.
 ///
-/// IPv4-mapped IPv6 (`::ffff:x.x.x.x`) and IPv4-compatible IPv6
-/// (`::x.x.x.x`) are unwrapped and re-checked against the v4 list so a
-/// resolver returning `::ffff:169.254.169.254` cannot bypass us.
+/// IPv6 forms that carry an IPv4 address (see [`embedded_v4s`]) are
+/// unwrapped and re-checked against the v4 list so a resolver returning
+/// `::ffff:169.254.169.254` or `64:ff9b::a9fe:a9fe` cannot bypass us.
 pub fn is_always_blocked_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_always_blocked_v4(*v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = ipv6_to_v4_equivalent(*v6) {
-                return is_always_blocked_v4(v4);
-            }
-            is_always_blocked_v6(*v6)
-                || local_nat64_v4_candidates(v6)
-                    .is_some_and(|v4s| v4s.into_iter().any(is_always_blocked_v4))
-        }
+        IpAddr::V6(v6) => embedded_v4s(*v6).any(is_always_blocked_v4) || is_always_blocked_v6(*v6),
     }
 }
 
@@ -80,47 +73,37 @@ fn is_always_blocked_v6(v6: Ipv6Addr) -> bool {
     v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
 }
 
-/// Public version of [`ipv6_to_v4_equivalent`] used by the private-IP
-/// gate in [`super::is_private_class`].
-pub(crate) fn ipv6_to_v4_for_private_check(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    ipv6_to_v4_equivalent(v6)
-}
-
-/// Extract an equivalent IPv4 address from an IPv6 mapped/compat form so
-/// the v4 checks apply. Covers:
+/// The IPv4 addresses a packet to `v6` can end up at, so the v4 checks apply.
+/// Covers:
 ///   - `::ffff:a.b.c.d` (IPv4-mapped)
 ///   - `::a.b.c.d`      (IPv4-compatible, deprecated but accepted)
 ///   - `2002:abcd:ef01::*` (6to4 — `a.b.c.d` encoded in segments 1-2)
-///   - `64:ff9b::a.b.c.d` (NAT64 well-known prefix, RFC 6052)
-fn ipv6_to_v4_equivalent(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return Some(v4);
-    }
-    // `to_ipv4()` returns Some for both mapped and compatible forms; mapped
-    // is handled above, so what is left is compat, with the high 96 bits zero.
-    // `::1` comes out as `0.0.0.1`: callers test the v6 loopback first.
-    let segs = v6.segments();
-    if segs[0..6].iter().all(|&s| s == 0) {
-        if let Some(v4) = v6.to_ipv4() {
-            // Skip :: (unspecified) — handled elsewhere.
-            if !v4.is_unspecified() {
-                return Some(v4);
-            }
+///   - `64:ff9b::a.b.c.d` (NAT64 well-known prefix — a translating gateway
+///     forwards to the low 32 bits; on an IPv6-only network with DNS64 this
+///     is how every v4-only host resolves, so the class of the embedded
+///     address decides, not the prefix)
+///   - `64:ff9b:1::/48` (NAT64 local-use prefix — every layout RFC 6052
+///     allows, see [`local_nat64_v4_candidates`])
+///   - `2001:0::/32` (Teredo — the server in segments 2-3, the client
+///     bit-inverted in segments 6-7; both are checked)
+pub(crate) fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
+    let pair = |hi: u16, lo: u16| Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
+    let found = match v6.segments() {
+        [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
+        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None, None, None],
+        [0x64, 0xff9b, 1, ..] => {
+            local_nat64_v4_candidates(&v6).map_or([None; 4], |v4s| v4s.map(Some))
         }
-    }
-    // 6to4: 2002::/16 with the next 32 bits being the embedded v4.
-    if segs[0] == 0x2002 {
-        let b = u32::from(segs[1]) << 16 | u32::from(segs[2]);
-        return Some(Ipv4Addr::from(b));
-    }
-    // NAT64: a gateway on the network forwards 64:ff9b::/96 to the v4 address
-    // in the last 32 bits. DNS64 answers with this form for public v4-only
-    // hosts too, so the address must be judged by that v4, not refused.
-    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let b = u32::from(segs[6]) << 16 | u32::from(segs[7]);
-        return Some(Ipv4Addr::from(b));
-    }
-    None
+        [0x2001, 0, server_hi, server_lo, _, _, client_hi, client_lo] => [
+            Some(pair(server_hi, server_lo)),
+            Some(pair(!client_hi, !client_lo)),
+            None,
+            None,
+        ],
+        _ => [None; 4],
+    };
+    found.into_iter().flatten()
 }
 
 /// `64:ff9b:1::/48` — NAT64 prefix for use inside one network (RFC 8215).

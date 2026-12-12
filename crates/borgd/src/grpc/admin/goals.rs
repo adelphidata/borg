@@ -1,6 +1,7 @@
 //! Goal RPC bodies for the admin service (`super::AdminSvc`).
 
 use super::*;
+use cortex::goals::freeze;
 
 /// Boxed goal-event stream; used as the `Admin::SubscribeGoalEventsStream`
 /// associated type in the parent impl.
@@ -42,15 +43,24 @@ pub(super) async fn mutate_goal_gates(
         };
         let report = match op {
             Op::Add => {
-                let command = req.command.trim();
-                if command.is_empty() {
-                    return anyhow::Ok(protocols::admin::GoalGateList {
-                        gates: gates_to_proto(&db, &session_id).await?,
-                        report: "gate command must not be empty".to_string(),
-                    });
+                // A bad spec is the user's to fix, so it comes back as the
+                // report line rather than as a failed call.
+                let parsed = async {
+                    let (names, command) = freeze::parse_gate_spec(&req.command)?;
+                    let cwd = db.session_by_id(&session_id).await?.and_then(|s| s.cwd);
+                    let frozen = freeze::freeze(names, cwd.map(Into::into)).await?;
+                    anyhow::Ok((frozen, command))
+                };
+                match parsed.await {
+                    Ok((frozen, command)) => {
+                        let gate = db
+                            .add_frozen_goal_gate(&session_id, command, &frozen)
+                            .await?;
+                        let spec = freeze::gate_spec(&gate.frozen, &gate.command);
+                        format!("gate {} added: {spec}", gate.ordinal)
+                    }
+                    Err(e) => format!("{e:#}"),
                 }
-                let gate = db.add_goal_gate(&session_id, command).await?;
-                format!("gate {} added: {}", gate.ordinal, gate.command)
             }
             Op::Remove => {
                 if db.remove_goal_gate(&session_id, req.ordinal).await? {
@@ -86,7 +96,7 @@ async fn gates_to_proto(
         .into_iter()
         .map(|g| protocols::admin::GoalGate {
             ordinal: g.ordinal,
-            command: g.command,
+            command: freeze::gate_spec(&g.frozen, &g.command),
             attempts: g.attempts,
             last_exit_code_present: g.last_exit_code.is_some(),
             last_exit_code: g.last_exit_code.unwrap_or(0),

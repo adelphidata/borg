@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+pub mod freeze;
 pub mod gates;
 pub mod metrics;
 pub mod prompts;

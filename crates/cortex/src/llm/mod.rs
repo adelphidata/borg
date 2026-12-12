@@ -1240,7 +1240,7 @@ async fn reaches_only_private_addrs(host: &str, setting: &str) -> bool {
 /// Split out so the "all private, not just the first" guarantee is unit-testable
 /// without a live resolver.
 fn all_addrs_private(addrs: &[std::net::IpAddr]) -> bool {
-    !addrs.is_empty() && addrs.iter().all(crate::url_policy::is_provably_private)
+    !addrs.is_empty() && addrs.iter().all(crate::url_policy::only_reaches_private)
 }
 
 /// `(scheme, lowercased host, effective port)` of `url`, with the scheme's
@@ -4115,9 +4115,12 @@ mod bedrock_air_gap_tests {
         assert!(!all_addrs_private(&[ip("52.94.1.1")]));
         // NAT64 to a private v4 address is private. The local-use prefix does
         // not prove where its gateway leads.
-        assert!(all_addrs_private(&[ip("64:ff9b::10.0.0.1")]));
+        assert!(all_addrs_private(&[ip("::1"), ip("64:ff9b::10.0.0.1")]));
         assert!(!all_addrs_private(&[ip("64:ff9b::52.94.1.1")]));
         assert!(!all_addrs_private(&[ip("64:ff9b:1::52.94.1.1")]));
+        // Teredo with a private server and a public client: both can be
+        // reached, so it earns no trust.
+        assert!(!all_addrs_private(&[ip("2001:0:a00:1:0:0:f7f7:f7f7")]));
         // Empty resolution is not "all private" — it must fail closed.
         assert!(!all_addrs_private(&[]));
     }
@@ -4139,6 +4142,7 @@ mod bedrock_air_gap_tests {
             "::ffff:169.254.169.254",
             "64:ff9b::169.254.169.254",
             "2002:a9fe:a9fe::1",
+            "2001:0:a9fe:a9fe::",
         ] {
             assert!(is_metadata_ip(ip(metadata)), "{metadata}");
         }

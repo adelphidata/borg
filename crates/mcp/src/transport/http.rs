@@ -311,6 +311,12 @@ impl HttpTransport {
         if !status.is_success() {
             let code = status.as_u16();
             let body = read_error_body_capped(resp).await;
+            if code == 400 && self.session_id.is_some() && is_session_gate_error(&body) {
+                return Err(McpError::SessionExpired(format!(
+                    "{}: session rejected (400)",
+                    self.server_name
+                )));
+            }
             let detail = format!(
                 "{}: HTTP {}: {}",
                 self.server_name,
@@ -493,6 +499,25 @@ impl HttpTransport {
     }
 }
 
+/// Whether a 400 body is a server refusing a session id it does not know.
+///
+/// The spec answer is a 404, but the reference TypeScript SDK and the session
+/// example its users copy send these two 400s after a restart. Only the exact
+/// JSON-RPC error counts: a tool error that quotes the same words is an answer
+/// to the call, and treating it as a lost session would send the call twice.
+fn is_session_gate_error(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    body.pointer("/error/code").and_then(Value::as_i64) == Some(-32000)
+        && matches!(
+            body.pointer("/error/message").and_then(Value::as_str),
+            Some(
+                "Bad Request: No valid session ID provided" | "Bad Request: Server not initialized"
+            )
+        )
+}
+
 /// Request id used by the transport's own re-initialize exchange. Far above
 /// any id a session counter reaches, and its response never enters the inbox,
 /// so it cannot be confused with a session request.
@@ -523,7 +548,7 @@ impl Transport for HttpTransport {
                 // session is broken, and retrying would spin.
                 tracing::info!(
                     server = %self.server_name,
-                    "MCP session id rejected (404); re-initializing",
+                    "MCP session id rejected; re-initializing",
                 );
                 // Recovery gets exactly one attempt, and a 404 anywhere inside
                 // it means the server rejected the session it just issued.
