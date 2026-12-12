@@ -122,7 +122,15 @@ pub(crate) async fn collect_heartbeat_response(
                 drain_briefly(&mut event_rx).await;
                 // Cap at 200 chars (mirrors `log_heartbeat_activity`) so a
                 // pathological shell command can't bloat the activity log.
-                let snippet: String = text.chars().take(200).collect();
+                let mut snippet: String = text.chars().take(200).collect();
+                // Keep the private-read marker the cap may have cut off: the
+                // subscription runner words its error by it.
+                if cortex::approval::is_protected_read(&text)
+                    && !cortex::approval::is_protected_read(&snippet)
+                {
+                    snippet.push_str(" … ");
+                    snippet.push_str(cortex::approval::PROTECTED_READ_NOTE);
+                }
                 return CollectOutcome::InteractivePromptRequested(format!(
                     "{category}: {snippet}"
                 ));

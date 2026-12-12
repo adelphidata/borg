@@ -16,6 +16,8 @@ use serde_json::Value;
 
 use crate::tool::names as tn;
 
+mod protected;
+
 /// The answer to an [`ApprovalRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
@@ -188,6 +190,86 @@ pub(crate) fn required(
             destructive,
         },
         grant: class.map(|c| Grant::Class(c.to_string())),
+    })
+}
+
+/// The title of a [`protected_read`] question. Turning
+/// `security.ask_before_changes` off does not stop this one, so a surface
+/// that suggests the setting checks for it.
+pub const PROTECTED_READ_TITLE: &str = "Borg wants to run a command that reads a private file";
+
+/// How a [`protected_read`] question's detail ends. Surfaces that see only
+/// the detail (a scheduled run's list of what it skipped) tell it apart by
+/// this, so they do not suggest a setting that would not let it run.
+pub const PROTECTED_READ_NOTE: &str = "is kept private: its contents would go to the model";
+
+/// Whether an approval detail is a [`protected_read`] question's.
+pub fn is_protected_read(detail: &str) -> bool {
+    detail.contains(PROTECTED_READ_NOTE)
+}
+
+/// A shell command that names a file Borg keeps from the model (the
+/// blocklist, or Borg's own control-plane data): asked about every time, with
+/// no "allow for this chat", whatever `security.ask_before_changes` says.
+/// Outside editor sessions the shell is not sandboxed, so this question is
+/// what stands between `cat ~/.ssh/id_rsa` and the model provider. Where
+/// nobody can answer, the command does not run. See [`protected`].
+pub(crate) fn protected_read(
+    name: &str,
+    raw_args: &str,
+    security: &crate::config::SecurityConfig,
+    cwd: Option<&std::path::Path>,
+) -> Option<PendingApproval> {
+    let args = parse_args(raw_args);
+    let text = |key: &str| args.get(key).and_then(Value::as_str);
+    // Every shell line the call hands over: a command, the text typed into a
+    // running shell session, or a scheduled task's commands, whose output is
+    // put in front of the model when it fires.
+    let commands: Vec<&str> = match name {
+        tn::RUN_SHELL => match text("action").unwrap_or("run") {
+            "write_stdin" => text("stdin").into_iter().collect(),
+            "run" | "start" => text("command").into_iter().collect(),
+            _ => Vec::new(),
+        },
+        tn::SCHEDULE => ["pre_run_command", "command"]
+            .into_iter()
+            .filter_map(text)
+            .collect(),
+        _ => return None,
+    };
+    // A scheduled command runs where the task says (`pre_run_cwd`), else in
+    // the home folder, not in this chat's folder.
+    let home = dirs::home_dir();
+    let (workdir, cwd) = match name {
+        tn::SCHEDULE => (text("pre_run_cwd"), home.as_deref()),
+        _ => (text("workdir"), cwd),
+    };
+    let (command, path) = commands.into_iter().find_map(|command| {
+        protected::named_protected_path(
+            command,
+            workdir,
+            cwd,
+            &security.blocked_paths,
+            &security.allowed_paths,
+        )
+        .map(|path| (command, path))
+    })?;
+    let place = match workdir {
+        Some(dir) if !dir.trim().is_empty() => format!("\n(in {dir})"),
+        _ => String::new(),
+    };
+    // `rm -rf ~/.ssh` is both: keep the warning that it may be hard to undo.
+    let destructive = required(name, raw_args, &SessionGrants::default())
+        .is_some_and(|pending| pending.request.destructive);
+    Some(PendingApproval {
+        request: ApprovalRequest {
+            tool: name.to_string(),
+            title: PROTECTED_READ_TITLE.to_string(),
+            detail: format!("{command}{place}\n({path} {PROTECTED_READ_NOTE})"),
+            session_scope: None,
+            destructive,
+        },
+        grant: None,
     })
 }
 
@@ -1220,6 +1302,79 @@ mod tests {
     fn shell_with(command: &str, grants: &SessionGrants) -> Option<PendingApproval> {
         let args = serde_json::json!({ "command": command }).to_string();
         required(tn::RUN_SHELL, &args, grants)
+    }
+
+    /// Every way a call hands the shell a line that reads a private file is
+    /// asked about; the lines that carry no command are not.
+    #[test]
+    fn a_private_read_is_found_wherever_the_call_carries_a_shell_line() {
+        let security = crate::config::SecurityConfig::default();
+        let ask = |tool: &str, args: serde_json::Value| {
+            protected_read(tool, &args.to_string(), &security, None)
+        };
+        let key = "cat ~/.ssh/id_rsa";
+        for (tool, args) in [
+            (tn::RUN_SHELL, serde_json::json!({ "command": key })),
+            (
+                tn::RUN_SHELL,
+                serde_json::json!({ "action": "start", "command": key }),
+            ),
+            (
+                tn::RUN_SHELL,
+                serde_json::json!({ "action": "write_stdin", "session_id": "sh-1", "stdin": format!("{key}\n") }),
+            ),
+            (
+                tn::SCHEDULE,
+                serde_json::json!({ "action": "create", "type": "prompt", "pre_run_command": key, "prompt": "summarize" }),
+            ),
+            (
+                tn::SCHEDULE,
+                serde_json::json!({ "action": "create", "type": "command", "command": key }),
+            ),
+            // Run in `pre_run_cwd`, so a relative name is placed there.
+            (
+                tn::SCHEDULE,
+                serde_json::json!({ "action": "create", "type": "prompt", "pre_run_cwd": "~/.aws", "pre_run_command": "cat config" }),
+            ),
+        ] {
+            let pending = ask(tool, args.clone()).unwrap_or_else(|| panic!("{args}"));
+            assert_eq!(pending.request.title, PROTECTED_READ_TITLE);
+            assert_eq!(pending.request.tool, tool);
+            assert!(pending.grant.is_none(), "{args}");
+        }
+        for (tool, args) in [
+            (
+                tn::RUN_SHELL,
+                serde_json::json!({ "action": "poll", "session_id": "sh-1" }),
+            ),
+            (
+                tn::RUN_SHELL,
+                serde_json::json!({ "action": "write_stdin", "session_id": "sh-1", "stdin": "ls\n" }),
+            ),
+            (
+                tn::SCHEDULE,
+                serde_json::json!({ "action": "create", "type": "prompt", "prompt": "cat ~/.ssh/id_rsa" }),
+            ),
+            (
+                tn::READ_FILE,
+                serde_json::json!({ "path": "~/.ssh/id_rsa" }),
+            ),
+        ] {
+            assert!(ask(tool, args.clone()).is_none(), "{args}");
+        }
+    }
+
+    /// Deleting a private file is still a deletion: the question keeps the
+    /// warning that it may be hard to undo.
+    #[test]
+    fn a_destructive_command_on_a_private_file_keeps_its_warning() {
+        let security = crate::config::SecurityConfig::default();
+        let ask = |command: &str| {
+            let args = serde_json::json!({ "command": command }).to_string();
+            protected_read(tn::RUN_SHELL, &args, &security, None).expect(command)
+        };
+        assert!(ask("rm -rf ~/.ssh").request.destructive);
+        assert!(!ask("cat ~/.ssh/id_rsa").request.destructive);
     }
 
     #[test]

@@ -78,10 +78,12 @@ pub(crate) fn outcome_of(collected: CollectOutcome, timeout_secs: u64) -> RunOut
             status: event_status::FAILED,
             result: None,
             error: Some(
-                if detail.starts_with(crate::session::convert::PROMPT_REQUEST_APPROVAL) {
-                    "Stopped for approval to make a change, but nobody answers a subscription run. Turn off \"Ask before making changes\" in Settings to let it act on its own."
-                } else {
+                if !detail.starts_with(crate::session::convert::PROMPT_REQUEST_APPROVAL) {
                     "Stopped to ask a question, but nobody answers a subscription run. Say in the instruction what to do instead of asking."
+                } else if cortex::approval::is_protected_read(&detail) {
+                    "Stopped: a step reads a file Borg keeps private, which always needs someone to approve it. Leave that step out of the instruction, or run it from a chat."
+                } else {
+                    "Stopped for approval to make a change, but nobody answers a subscription run. Turn off \"Ask before making changes\" in Settings to let it act on its own."
                 }
                 .to_string(),
             ),
@@ -386,6 +388,26 @@ pub(crate) async fn failure_breaker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop for a private read must not send the user to a setting that
+    /// would not let the run go ahead; a stop for a change still does.
+    #[test]
+    fn a_stop_for_a_private_read_does_not_suggest_turning_asking_off() {
+        let approval = crate::session::convert::PROMPT_REQUEST_APPROVAL;
+        let error = |detail: String| {
+            outcome_of(CollectOutcome::InteractivePromptRequested(detail), 300)
+                .error
+                .expect("a stop is an error")
+        };
+        let private = error(format!(
+            "{approval}: cat .env\n(.env {})",
+            cortex::approval::PROTECTED_READ_NOTE
+        ));
+        assert!(!private.contains("Ask before making changes"), "{private}");
+        assert!(private.contains("keeps private"), "{private}");
+        let change = error(format!("{approval}: rm -rf build"));
+        assert!(change.contains("Ask before making changes"), "{change}");
+    }
 
     #[test]
     fn turn_endings_map_to_run_statuses() {

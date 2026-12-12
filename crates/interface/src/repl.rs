@@ -180,6 +180,13 @@ pub(crate) fn not_run_note(request: &cortex::approval::ApprovalRequest) -> Strin
         .next()
         .filter(|line| !line.is_empty())
         .unwrap_or(&request.title);
+    // A command that reads a private file asks whatever the setting says,
+    // so offering the setting would be advice that does nothing.
+    if request.title == cortex::approval::PROTECTED_READ_TITLE {
+        return format!(
+            "Not run, needs your approval: {what}\nIt reads a file Borg keeps private. Approve it in a chat (`borg`) if you want the model to see it."
+        );
+    }
     format!(
         "Not run, needs your approval: {what}\nApprove it in a chat (`borg`), or run `borg settings set security.ask_before_changes false` to stop asking."
     )

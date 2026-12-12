@@ -1781,7 +1781,10 @@ fn skipped_action_line(detail: &str) -> String {
 /// The run's reply, followed by the actions it could not take. The agent is
 /// told to name them too, but what a run left undone should not depend on the
 /// model remembering to say so.
-fn with_skipped_actions(reply: String, skipped: &[String]) -> String {
+/// `private` says one of them read a file Borg keeps private: that question
+/// is asked with "Ask before making changes" off too, so the setting is not
+/// offered as the way out.
+fn with_skipped_actions(reply: String, skipped: &[String], private: bool) -> String {
     if skipped.is_empty() {
         return reply;
     }
@@ -1797,9 +1800,11 @@ fn with_skipped_actions(reply: String, skipped: &[String]) -> String {
             skipped.len() - SKIPPED_ACTIONS_SHOWN
         ));
     }
-    note.push_str(
-        "\nRun the task's steps from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own.",
-    );
+    note.push_str(if private {
+        "\nA step reads a file Borg keeps private, which always needs someone to approve it. Run that step from a chat."
+    } else {
+        "\nRun the task's steps from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own."
+    });
     let reply = reply.trim_end();
     if reply.is_empty() {
         note
@@ -1830,6 +1835,7 @@ async fn collect_task_turn(
     let mut reply = String::new();
     let mut error: Option<String> = None;
     let mut skipped: Vec<String> = Vec::new();
+    let mut skipped_private = false;
     loop {
         let event = match tokio::time::timeout_at(deadline, event_rx.recv()).await {
             Err(_) => {
@@ -1849,6 +1855,7 @@ async fn collect_task_turn(
             AgentEvent::SystemNotice { category, text }
                 if category == PROMPT_REQUEST_APPROVAL && !watched() =>
             {
+                skipped_private |= cortex::approval::is_protected_read(&text);
                 let action = skipped_action_line(&text);
                 if !skipped.contains(&action) {
                     skipped.push(action);
@@ -1870,7 +1877,7 @@ async fn collect_task_turn(
     }
     match error {
         Some(message) => Err(message),
-        None => Ok(with_skipped_actions(reply, &skipped)),
+        None => Ok(with_skipped_actions(reply, &skipped, skipped_private)),
     }
 }
 
@@ -4618,10 +4625,22 @@ mod task_session_tests {
     #[test]
     fn a_long_list_of_skipped_actions_is_counted_not_spelled_out() {
         let skipped: Vec<String> = (1..=8).map(|n| format!("touch f{n}")).collect();
-        let reply = with_skipped_actions(String::new(), &skipped);
+        let reply = with_skipped_actions(String::new(), &skipped, false);
         assert!(reply.contains("- touch f5"), "{reply}");
         assert!(!reply.contains("- touch f6"), "{reply}");
         assert!(reply.contains("- and 3 more"), "{reply}");
+    }
+
+    /// A private read is asked about with the setting off too, so turning it
+    /// off is not offered as the way to let the task run.
+    #[test]
+    fn a_skipped_private_read_does_not_suggest_turning_asking_off() {
+        let skipped = vec!["cat .env".to_string()];
+        let private = with_skipped_actions(String::new(), &skipped, true);
+        assert!(!private.contains("Ask before making changes"), "{private}");
+        assert!(private.contains("Run that step from a chat"), "{private}");
+        let change = with_skipped_actions(String::new(), &skipped, false);
+        assert!(change.contains("Ask before making changes"), "{change}");
     }
 
     #[test]
