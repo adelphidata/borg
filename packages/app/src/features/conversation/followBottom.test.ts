@@ -67,6 +67,27 @@ function scroller(height: number, viewport = 200) {
       resize();
     },
     /**
+     * More arrives before the browser reports the hook's last move to the
+     * bottom: the scroll event comes first, with the view where the hook left
+     * it, and the resize after.
+     */
+    growBeforeScrollEcho(by: number) {
+      scrollHeight += by;
+      el.dispatchEvent(new Event("scroll"));
+      resize();
+    },
+    /**
+     * More arrives under a view the browser had pulled up when the page got
+     * shorter: with room again it puts the old position back, `restore` lower,
+     * and reports that move before the resize.
+     */
+    growWithPositionRestored(by: number, restore: number) {
+      scrollHeight += by;
+      top = clamp(top + restore);
+      el.dispatchEvent(new Event("scroll"));
+      resize();
+    },
+    /**
      * Mounts older cells above the reading position, as "Show earlier" does:
      * the page grows and `ConversationPage` pushes `scrollTop` down by the same
      * amount in a layout effect, so the newest message stays where it was.
@@ -367,6 +388,30 @@ describe("useFollowBottom", () => {
     expect(view.hook.result.current.pinned).toBe(true);
     act(() => view.resizeContent(300));
     expect(view.el.scrollTop).toBe(1000);
+  });
+
+  it("keeps following when more lands before the echo of its own scroll", () => {
+    // An answered question gives way to the next cells within a frame. The
+    // scroll event for the hook's own move then finds the view further from
+    // the end than the threshold, and nobody scrolled.
+    const view = mount();
+    act(() => view.resizeContent(40));
+    act(() => view.growBeforeScrollEcho(120));
+    expect(view.hook.result.current.pinned).toBe(true);
+    expect(view.el.scrollTop).toBe(960);
+    expect(view.hook.result.current.missed).toBe(false);
+  });
+
+  it("keeps following when an answered question shrinks and the next cells land", () => {
+    // The buttons give way to one line, the page gets shorter and the browser
+    // pulls the view up. The tool's cell then lands, the browser puts the old
+    // position back, and that move down arrives with a gap a cell wide.
+    const view = mount();
+    act(() => view.resizeContent(-20));
+    act(() => view.growWithPositionRestored(74, 20));
+    expect(view.hook.result.current.pinned).toBe(true);
+    expect(view.el.scrollTop).toBe(854);
+    expect(view.hook.result.current.missed).toBe(false);
   });
 
   it("holds still under a selection, and resumes once it clears and the user is back down", () => {
