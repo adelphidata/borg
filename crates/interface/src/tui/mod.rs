@@ -392,8 +392,16 @@ pub async fn run(
             Ok(meta) => {
                 let title = meta.title.clone();
                 let count = meta.message_count;
-                if let Err(e) = client.load_agent_session(&session_id, &meta.id).await {
-                    anyhow::bail!("failed to load session '{}': {e}", meta.id);
+                // A host that already shows this conversation has it loaded,
+                // and may be in the middle of a turn. Loading it again waits
+                // for that turn to end, and a turn parked on a question ends
+                // only when someone answers: the window would stay blank
+                // with the question behind it.
+                let already_open = client.live_session_id(&session_id).await == meta.id;
+                if !already_open {
+                    if let Err(e) = client.load_agent_session(&session_id, &meta.id).await {
+                        anyhow::bail!("failed to load session '{}': {e}", meta.id);
+                    }
                 }
                 // The conversation continues under the *loaded* session id,
                 // so that row (not just the host's fresh one) carries the
