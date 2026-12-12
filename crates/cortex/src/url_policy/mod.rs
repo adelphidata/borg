@@ -284,33 +284,41 @@ pub(crate) fn is_private_class(ip: &IpAddr) -> bool {
             // IPv4-compatible block `::0.0.0.0/96`, so unwrapping first would
             // turn `::1` into `0.0.0.1` — not private — and let the loopback
             // slip the gate.
-            if v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unspecified()
-                // unique-local (fc00::/7)
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // link-local (fe80::/10)
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            is_native_private_v6(v6)
+                // Where a local-use NAT64 address leads depends on that
+                // network's gateway, so a refusal counts it as private.
                 || ssrf::is_local_nat64(v6)
-            {
-                return true;
-            }
-            if let Some(v4) = ssrf::ipv6_to_v4_for_private_check(*v6) {
-                return is_private_v4(v4);
-            }
-            false
+                || ssrf::embedded_v4s(*v6).any(is_private_v4)
         }
     }
 }
 
-/// Whether `ip` certainly stays on the local network, for gates that *permit*
-/// something on that ground (air-gap mode, plain http with a credential).
-///
-/// [`is_private_class`] exists to refuse, so it counts a doubtful address as
-/// private. A local-use NAT64 address is one: its gateway can forward it to a
-/// public v4 host.
-pub(crate) fn is_provably_private(ip: &IpAddr) -> bool {
-    is_private_class(ip) && !matches!(ip, IpAddr::V6(v6) if ssrf::is_local_nat64(v6))
+/// The strict reading of [`is_private_class`], for a caller that *trusts* a
+/// private address instead of refusing it (air-gap mode, plain http with a
+/// credential): every host `ip` can lead to is private, and none is a metadata
+/// endpoint. A local-use NAT64 address never qualifies: its gateway can
+/// forward it to a public v4 host.
+pub(crate) fn only_reaches_private(ip: &IpAddr) -> bool {
+    !ssrf::is_always_blocked_ip(ip)
+        && match ip {
+            IpAddr::V4(v4) => is_private_v4(*v4),
+            IpAddr::V6(v6) => {
+                is_native_private_v6(v6)
+                    || (!ssrf::is_local_nat64(v6)
+                        && is_private_class(ip)
+                        && ssrf::embedded_v4s(*v6).all(is_private_v4))
+            }
+        }
+}
+
+fn is_native_private_v6(v6: &std::net::Ipv6Addr) -> bool {
+    v6.is_loopback()
+        || v6.is_multicast()
+        || v6.is_unspecified()
+        // unique-local (fc00::/7)
+        || (v6.segments()[0] & 0xfe00) == 0xfc00
+        // link-local (fe80::/10)
+        || (v6.segments()[0] & 0xffc0) == 0xfe80
 }
 
 fn is_private_v4(v4: std::net::Ipv4Addr) -> bool {

@@ -9,6 +9,7 @@ use anyhow::Result;
 use libsql::params;
 
 use super::Database;
+use crate::goals::freeze::FrozenPath;
 use crate::goals::Goal;
 use crate::goals::GoalStatus;
 
@@ -312,6 +313,9 @@ pub struct GoalGate {
     pub last_fingerprint: Option<String>,
     /// Unix seconds.
     pub created_at: i64,
+    /// Paths that must not change for the gate to run. See
+    /// [`crate::goals::freeze`].
+    pub frozen: Vec<FrozenPath>,
 }
 
 impl GoalGate {
@@ -322,7 +326,7 @@ impl GoalGate {
 }
 
 const GATE_COLS: &str = "session_id, ordinal, command, attempts, last_exit_code, \
-                         last_output, last_fingerprint, created_at";
+                         last_output, last_fingerprint, created_at, frozen_json";
 
 fn map_gate_row(row: &libsql::Row) -> Result<GoalGate> {
     Ok(GoalGate {
@@ -334,6 +338,7 @@ fn map_gate_row(row: &libsql::Row) -> Result<GoalGate> {
         last_output: row.get::<Option<String>>(5)?,
         last_fingerprint: row.get::<Option<String>>(6)?,
         created_at: row.get::<i64>(7)?,
+        frozen: serde_json::from_str(&row.get::<String>(8)?)?,
     })
 }
 
@@ -350,14 +355,25 @@ impl Database {
         Ok(out)
     }
 
-    /// Append a gate, returning it with its assigned ordinal.
+    /// Append a gate that freezes nothing. See [`Self::add_frozen_goal_gate`].
+    pub async fn add_goal_gate(&self, session_id: &str, command: &str) -> Result<GoalGate> {
+        self.add_frozen_goal_gate(session_id, command, &[]).await
+    }
+
+    /// Append a gate, returning it with its assigned ordinal. The gate only
+    /// runs while every path in `frozen` still has the content recorded there.
     ///
     /// Ordinals are assigned as `max + 1` rather than `count + 1` so a removal
     /// followed by an add cannot collide with a surviving row.
     /// A command whose exit code cannot describe the check is rejected here
     /// rather than stored: every surface that adds a gate reaches this call, so
     /// an always-passing gate never gets written in the first place.
-    pub async fn add_goal_gate(&self, session_id: &str, command: &str) -> Result<GoalGate> {
+    pub async fn add_frozen_goal_gate(
+        &self,
+        session_id: &str,
+        command: &str,
+        frozen: &[FrozenPath],
+    ) -> Result<GoalGate> {
         if let Some(reason) = crate::goals::gates::unverifiable_reason(command) {
             anyhow::bail!(reason);
         }
@@ -376,9 +392,15 @@ impl Database {
         self.conn
             .execute(
                 "INSERT INTO goal_gates
-                    (session_id, ordinal, command, attempts, created_at)
-                 VALUES (?1, ?2, ?3, 0, ?4)",
-                params!(session_id, ordinal, command, now),
+                    (session_id, ordinal, command, attempts, created_at, frozen_json)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                params!(
+                    session_id,
+                    ordinal,
+                    command,
+                    now,
+                    serde_json::to_string(frozen)?
+                ),
             )
             .await?;
         Ok(GoalGate {
@@ -390,6 +412,7 @@ impl Database {
             last_output: None,
             last_fingerprint: None,
             created_at: now,
+            frozen: frozen.to_vec(),
         })
     }
 

@@ -1353,6 +1353,8 @@ impl Database {
         self.conn
             .execute("DELETE FROM task_runs WHERE task_id = ?1", params!(id))
             .await?;
+        self.delete_meta(&crate::tasks::outage_reported_key(id))
+            .await?;
         let deleted = self
             .conn
             .execute("DELETE FROM scheduled_tasks WHERE id = ?1", params!(id))

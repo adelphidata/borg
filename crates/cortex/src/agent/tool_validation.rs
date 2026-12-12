@@ -150,6 +150,41 @@ pub(super) fn repeated_tool_call_block_message(name: &str, count: u32) -> String
     )
 }
 
+/// How alike two names must be for one to be offered as the other's
+/// correction. `read_files` for `read_file` clears it; `send_email` for
+/// `send_to_agent` does not.
+const CLOSE_NAME_SIMILARITY: f64 = 0.75;
+
+/// The one tool in `known` a misspelled `name` most likely means. Case and
+/// separators are ignored (`readFile`, `read-file`). Only ever a hint: the
+/// call is not run under the other name, and two equally close names give no
+/// hint, because a coin toss would send the model to the wrong tool.
+pub(super) fn closest_tool_name<'a>(
+    name: &str,
+    known: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let wanted = plain(name);
+    let mut scored: Vec<(f64, &str)> = known
+        .map(|k| {
+            let score = strsim::normalized_damerau_levenshtein(&wanted, &plain(k));
+            (score, k)
+        })
+        .filter(|(score, _)| *score >= CLOSE_NAME_SIMILARITY)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    match scored.as_slice() {
+        [(best, _), (next, _), ..] if best == next => None,
+        [(_, close), ..] => Some(close),
+        [] => None,
+    }
+}
+
 /// Tracks how many times each hallucinated tool name has been observed in
 /// the current turn. The first attempt on a given name surfaces the soft
 /// `"Unknown tool: X"` error so a typo can be corrected; after
@@ -1534,6 +1569,33 @@ mod tests {
             unknown_tool_max_per_name: max_per_name,
             ..LoopGuardConfig::default()
         })
+    }
+
+    #[test]
+    fn a_misspelled_tool_name_gets_one_clear_suggestion_or_none() {
+        let known = [
+            "read_file",
+            "read_memory",
+            "run_shell",
+            "list_dir",
+            "send_to_agent",
+        ];
+        for (name, expected) in [
+            ("read_files", Some("read_file")),
+            ("readFile", Some("read_file")),
+            ("list-dir", Some("list_dir")),
+            ("fly_to_moon", None),
+            ("send_email", None),
+        ] {
+            assert_eq!(
+                closest_tool_name(name, known.into_iter()),
+                expected,
+                "{name}"
+            );
+        }
+        // Equally close to both: no guess.
+        let tied = ["open_tab_a", "open_tab_b"];
+        assert_eq!(closest_tool_name("open_tab_c", tied.into_iter()), None);
     }
 
     #[test]

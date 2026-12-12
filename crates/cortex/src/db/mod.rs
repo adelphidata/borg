@@ -1192,7 +1192,7 @@ impl Database {
     }
 
     /// Current schema version. Bump this when adding new migrations.
-    const CURRENT_VERSION: u32 = 11;
+    const CURRENT_VERSION: u32 = 12;
 
     /// True when the stamp matches this binary exactly, so migrations can be
     /// skipped.
@@ -1293,8 +1293,9 @@ impl Database {
         self.migrate_v9().await?;
         self.migrate_v10().await?;
         self.migrate_v11().await?;
+        self.migrate_v12().await?;
         const _: () = assert!(
-            Database::CURRENT_VERSION == 11,
+            Database::CURRENT_VERSION == 12,
             "add the new migrate_vN call above and bump this constant",
         );
 

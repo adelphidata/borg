@@ -1648,6 +1648,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.1",
  "shellexpand",
+ "strsim 0.11.1",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

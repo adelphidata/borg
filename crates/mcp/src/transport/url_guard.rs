@@ -236,15 +236,9 @@ fn ip_is_always_blocked(ip: IpAddr) -> bool {
                 || o == [168, 63, 129, 16]
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6_embedded_v4(v6) {
-                return ip_is_always_blocked(IpAddr::V4(v4));
-            }
-            // AWS IPv6 metadata endpoint fd00:ec2::254.
-            v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
-                || local_nat64_v4_candidates(v6).is_some_and(|v4s| {
-                    v4s.into_iter()
-                        .any(|v4| ip_is_always_blocked(IpAddr::V4(v4)))
-                })
+            embedded_v4s(v6).any(|v4| ip_is_always_blocked(IpAddr::V4(v4)))
+                // AWS IPv6 metadata endpoint fd00:ec2::254.
+                || v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
         }
     }
 }
@@ -269,30 +263,28 @@ fn local_nat64_v4_candidates(v6: Ipv6Addr) -> Option<[Ipv4Addr; 4]> {
     })
 }
 
-/// The IPv4 address an IPv6 address reaches, for the mapped, compat, 6to4 and
-/// NAT64 (`64:ff9b::/96`) forms, so the v4 checks apply to
-/// `::ffff:169.254.169.254` and friends.
-fn v6_embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return Some(v4);
-    }
-    let segs = v6.segments();
-    if segs[0..6].iter().all(|&s| s == 0) {
-        if let Some(v4) = v6.to_ipv4() {
-            if !v4.is_unspecified() {
-                return Some(v4);
-            }
+/// The IPv4 addresses a packet to `v6` can end up at, so the v4 checks apply
+/// to `::ffff:169.254.169.254` and friends: mapped, compatible, 6to4, NAT64
+/// (`64:ff9b::/96`, and every layout of `64:ff9b:1::/48`) and Teredo (server,
+/// and the bit-inverted client). Mirrors the cortex-side `ssrf::embedded_v4s`.
+fn embedded_v4s(v6: Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> {
+    let pair = |hi: u16, lo: u16| Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
+    let found = match v6.segments() {
+        [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo]
+        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => [Some(pair(hi, lo)), None, None, None],
+        [0x64, 0xff9b, 1, ..] => {
+            local_nat64_v4_candidates(v6).map_or([None; 4], |v4s| v4s.map(Some))
         }
-    }
-    if segs[0] == 0x2002 {
-        let b = (u32::from(segs[1]) << 16) | u32::from(segs[2]);
-        return Some(Ipv4Addr::from(b));
-    }
-    if segs[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-        let b = (u32::from(segs[6]) << 16) | u32::from(segs[7]);
-        return Some(Ipv4Addr::from(b));
-    }
-    None
+        [0x2001, 0, server_hi, server_lo, _, _, client_hi, client_lo] => [
+            Some(pair(server_hi, server_lo)),
+            Some(pair(!client_hi, !client_lo)),
+            None,
+            None,
+        ],
+        _ => [None; 4],
+    };
+    found.into_iter().flatten()
 }
 
 fn ip_is_local(ip: IpAddr) -> bool {
@@ -318,7 +310,7 @@ fn ip_is_local(ip: IpAddr) -> bool {
                 || (seg[0] & 0xffc0) == 0xfe80
                 || is_local_nat64(v6)
             // `::ffff:127.0.0.1` is not `is_loopback()` as a v6 address.
-                || v6_embedded_v4(v6).is_some_and(|v4| ip_is_local(IpAddr::V4(v4)))
+                || embedded_v4s(v6).any(|v4| ip_is_local(IpAddr::V4(v4)))
         }
     }
 }
@@ -571,6 +563,41 @@ mod tests {
                 !ip_is_always_blocked(ip.parse().unwrap()),
                 "{ip} is public and must not be blocked"
             );
+        }
+    }
+
+    /// An IPv6 address that carries an IPv4 one reaches that v4 host, so it
+    /// takes the v4 verdict. The metadata forms are refused at any setting,
+    /// the local ones only by default, and a public v4 behind the well-known
+    /// NAT64 prefix stays reachable: that is every v4-only host on an
+    /// IPv6-only network.
+    #[test]
+    fn embedded_ipv4_takes_the_verdict_of_the_v4_address() {
+        // (address, always blocked, local)
+        let cases = [
+            ("::ffff:169.254.169.254", true, true),
+            ("64:ff9b::a9fe:a9fe", true, true),
+            ("64:ff9b:1::a9fe:a9fe", true, true),
+            ("64:ff9b:1:a9fe:a9:fe00::", true, true),
+            ("64:ff9b:1:a9fe:a9:fe00:808:808", true, true),
+            // The local-use prefix leads wherever that network's gateway
+            // sends it, so it is local whatever it carries.
+            ("64:ff9b:1:1::808:808", false, true),
+            ("64:ff9b:1:808:8:800::", false, true),
+            ("2002:a9fe:a9fe::1", true, true),
+            // Teredo: metadata address as the server, then as the client.
+            ("2001:0:a9fe:a9fe::", true, true),
+            ("2001:0:808:808:0:0:5601:5601", true, true),
+            ("::ffff:10.0.0.1", false, true),
+            ("::127.0.0.1", false, true),
+            ("64:ff9b::7f00:1", false, true),
+            ("64:ff9b::808:808", false, false),
+            ("2606:4700::1111", false, false),
+        ];
+        for (ip, blocked, local) in cases {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert_eq!(ip_is_always_blocked(addr), blocked, "always blocked: {ip}");
+            assert_eq!(ip_is_local(addr), local, "local: {ip}");
         }
     }
 
