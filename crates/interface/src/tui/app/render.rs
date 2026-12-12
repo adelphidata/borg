@@ -303,9 +303,17 @@ impl<'a> App<'a> {
         }
         let line = match &self.state {
             AppState::Streaming { .. } => unreachable!("handled above"),
-            AppState::AwaitingApproval { .. } => Line::from(vec![Span::styled(
-                format!(" {} Approval needed — press y or n", theme::BULLET),
-                theme::error_style(),
+            AppState::AwaitingApproval { offers_session, .. } => Line::from(vec![Span::styled(
+                format!(
+                    " {} Borg is waiting for your answer — press {}",
+                    theme::BULLET,
+                    if *offers_session {
+                        "y, a or n"
+                    } else {
+                        "y or n"
+                    }
+                ),
+                theme::tool_style(),
             )]),
             AppState::PlanReview => Line::from(vec![Span::styled(
                 format!(" {} Plan ready — choose an action", theme::BULLET),
@@ -458,16 +466,23 @@ impl<'a> App<'a> {
                     ]
                 }
             }
-            AppState::AwaitingApproval { .. } => vec![
-                FooterHint {
-                    text: "y to approve".into(),
+            AppState::AwaitingApproval { offers_session, .. } => {
+                let mut hints = vec![FooterHint {
+                    text: "y to allow".into(),
                     priority: 100,
-                },
-                FooterHint {
+                }];
+                if *offers_session {
+                    hints.push(FooterHint {
+                        text: "a to allow for this chat".into(),
+                        priority: 90,
+                    });
+                }
+                hints.push(FooterHint {
                     text: "n to deny".into(),
                     priority: 100,
-                },
-            ],
+                });
+                hints
+            }
             AppState::PlanReview => vec![
                 FooterHint {
                     text: "shift+tab: cycle".into(),
@@ -794,10 +809,10 @@ impl<'a> App<'a> {
     fn is_cell_stable(&self, idx: usize) -> bool {
         use super::super::history::{ApprovalStatus, HistoryCell};
         match &self.cells[idx] {
-            // A pending ShellApproval is resolved in place (via `last_mut`)
+            // A pending Approval is resolved in place (via `last_mut`)
             // by the approval key handler; flushing it early would freeze
             // "[y/N]" in scrollback with the resolution never shown.
-            HistoryCell::ShellApproval { status, .. } => !matches!(status, ApprovalStatus::Pending),
+            HistoryCell::Approval { status, .. } => !matches!(status, ApprovalStatus::Pending),
             // Thinking cells accept further deltas until the response they
             // belong to asks for a tool: after that, deltas go to the next
             // response's own cells (`handle_event_thinking_delta` only looks
@@ -1184,13 +1199,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_shell_approval_blocks_flush() {
+    fn pending_approval_blocks_flush() {
         // A pending approval cell is resolved in place via `last_mut`;
         // flushing it (or letting later cells leapfrog it) would freeze
         // "[y/N]" in scrollback with the resolution never rendered.
         let mut app = make_app();
-        app.cells.push(HistoryCell::ShellApproval {
-            command: "ls".into(),
+        app.cells.push(HistoryCell::Approval {
+            request: cortex::approval::ApprovalRequest {
+                tool: "run_shell".into(),
+                title: "Borg wants to run a command".into(),
+                detail: "touch x".into(),
+                session_scope: None,
+                destructive: false,
+            },
             status: super::super::super::history::ApprovalStatus::Pending,
         });
         app.cells.push(HistoryCell::Heartbeat { text: "hb".into() });

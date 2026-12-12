@@ -195,8 +195,8 @@ impl<'a> App<'a> {
             AgentEvent::ToolResult { name, result, .. } => {
                 self.handle_event_tool_result(name, result)
             }
-            AgentEvent::ShellConfirmation { command, respond } => {
-                self.handle_event_shell_confirmation(command, respond)
+            AgentEvent::ApprovalRequest { request, respond } => {
+                self.handle_event_approval_request(request, respond)
             }
             AgentEvent::Usage(usage) => self.handle_event_usage(usage),
             // Liveness marker for the sub-agent stall watchdog — nothing to
@@ -478,13 +478,19 @@ impl<'a> App<'a> {
         self.refresh_ambient_status();
     }
 
-    fn handle_event_shell_confirmation(&mut self, command: String, respond: oneshot::Sender<bool>) {
-        self.cells.push(HistoryCell::ShellApproval {
-            command,
+    fn handle_event_approval_request(
+        &mut self,
+        request: cortex::approval::ApprovalRequest,
+        respond: oneshot::Sender<cortex::approval::ApprovalDecision>,
+    ) {
+        let offers_session = request.session_scope.is_some();
+        self.cells.push(HistoryCell::Approval {
+            request,
             status: ApprovalStatus::Pending,
         });
         self.state = AppState::AwaitingApproval {
             respond: Some(respond),
+            offers_session,
         };
     }
 

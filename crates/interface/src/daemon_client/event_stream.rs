@@ -1,7 +1,7 @@
 //! Convert a gRPC `pb::AgentEvent` stream back into the in-process
 //! `cortex::agent::AgentEvent` enum used by the TUI/REPL render layer.
 //!
-//! The two prompt variants (`ShellConfirmation`, `UserInputRequest`) carry
+//! The two prompt variants (`ApprovalRequest`, `UserInputRequest`) carry
 //! `oneshot::Sender` channels in the core enum; on the wire they're a
 //! `prompt_id`. We bridge by creating a local oneshot, handing the receiver
 //! end to a background task that forwards the answer back to the daemon via
@@ -232,16 +232,22 @@ pub(crate) fn convert_pb_event(
                 })
                 .collect(),
         },
-        Kind::ShellConfirmation(s) => {
-            let (respond_tx, respond_rx) = oneshot::channel::<bool>();
-            spawn_shell_responder(
+        Kind::ApprovalRequest(a) => {
+            let (respond_tx, respond_rx) = oneshot::channel();
+            spawn_approval_responder(
                 client.clone(),
                 session_id.to_string(),
-                s.prompt_id,
+                a.prompt_id,
                 respond_rx,
             );
-            CoreEvent::ShellConfirmation {
-                command: s.command,
+            CoreEvent::ApprovalRequest {
+                request: cortex::approval::ApprovalRequest {
+                    tool: a.tool,
+                    title: a.title,
+                    detail: a.detail,
+                    session_scope: Some(a.session_scope).filter(|s| !s.is_empty()),
+                    destructive: a.destructive,
+                },
                 respond: respond_tx,
             }
         }
@@ -334,38 +340,39 @@ fn parse_plan_status(s: &str) -> PlanStepStatus {
     }
 }
 
-fn spawn_shell_responder(
+/// The wire spelling of an approval answer (`PromptResponse.value`).
+fn approval_wire_value(decision: cortex::approval::ApprovalDecision) -> &'static str {
+    use cortex::approval::ApprovalDecision;
+    match decision {
+        ApprovalDecision::Allow => "true",
+        ApprovalDecision::AllowForSession => "always",
+        ApprovalDecision::Deny => "false",
+        ApprovalDecision::Unavailable => "unavailable",
+    }
+}
+
+fn spawn_approval_responder(
     mut client: DaemonClient,
     session_id: String,
     prompt_id: String,
-    rx: oneshot::Receiver<bool>,
+    rx: oneshot::Receiver<cortex::approval::ApprovalDecision>,
 ) {
     tokio::spawn(async move {
-        match rx.await {
-            Ok(approved) => {
-                let value = if approved { "true" } else { "false" };
-                if let Err(e) = client
-                    .respond_to_prompt(&session_id, &prompt_id, value)
-                    .await
-                {
-                    tracing::warn!(
-                        session = %session_id,
-                        prompt = %prompt_id,
-                        error = %e,
-                        "shell-confirmation reply failed",
-                    );
-                }
-            }
-            Err(_) => {
-                // Renderer dropped without answering — daemon still has a
-                // pending prompt; reply false so the agent doesn't hang.
-                if let Err(e) = client
-                    .respond_to_prompt(&session_id, &prompt_id, "false")
-                    .await
-                {
-                    tracing::warn!(error = %e, "fallback shell-deny failed");
-                }
-            }
+        // A renderer that dropped without answering leaves the daemon with a
+        // pending prompt; say nobody is there so the agent doesn't hang.
+        let decision = rx
+            .await
+            .unwrap_or(cortex::approval::ApprovalDecision::Unavailable);
+        if let Err(e) = client
+            .respond_to_prompt(&session_id, &prompt_id, approval_wire_value(decision))
+            .await
+        {
+            tracing::warn!(
+                session = %session_id,
+                prompt = %prompt_id,
+                error = %e,
+                "approval reply failed",
+            );
         }
     });
 }

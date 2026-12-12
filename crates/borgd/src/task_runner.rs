@@ -1813,7 +1813,7 @@ async fn collect_task_turn(
     timeout: std::time::Duration,
     watched: impl Fn() -> bool,
 ) -> Result<String, String> {
-    use crate::session::convert::{PROMPT_REQUEST_SHELL, PROMPT_REQUEST_USER_INPUT};
+    use crate::session::convert::{PROMPT_REQUEST_APPROVAL, PROMPT_REQUEST_USER_INPUT};
     use cortex::agent::AgentEvent;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut reply = String::new();
@@ -1835,15 +1835,20 @@ async fn collect_task_turn(
                 cortex::agent::retract_text_tail(&mut reply, bytes)
             }
             AgentEvent::SystemNotice { category, text }
-                if (category == PROMPT_REQUEST_USER_INPUT || category == PROMPT_REQUEST_SHELL)
+                if (category == PROMPT_REQUEST_USER_INPUT
+                    || category == PROMPT_REQUEST_APPROVAL)
                     && !watched() =>
             {
                 cancel.cancel();
                 crate::heartbeat::drain_briefly(&mut event_rx).await;
                 let snippet: String = text.chars().take(200).collect();
-                return Err(format!(
-                    "stopped to ask for input with nobody there to answer: {snippet}"
-                ));
+                return Err(if category == PROMPT_REQUEST_APPROVAL {
+                    format!(
+                        "stopped for approval with nobody there to give it: {snippet}. Run it from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own."
+                    )
+                } else {
+                    format!("stopped to ask for input with nobody there to answer: {snippet}")
+                });
             }
             AgentEvent::Error(message) => error = Some(message),
             _ => {}
@@ -4336,7 +4341,7 @@ mod task_session_tests {
 
     fn prompt() -> AgentEvent {
         AgentEvent::SystemNotice {
-            category: crate::session::convert::PROMPT_REQUEST_SHELL.to_string(),
+            category: crate::session::convert::PROMPT_REQUEST_APPROVAL.to_string(),
             text: "rm -rf build".to_string(),
         }
     }

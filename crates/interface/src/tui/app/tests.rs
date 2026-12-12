@@ -3404,3 +3404,112 @@ fn mode_usage_lists_only_modes_that_mode_accepts() {
         );
     }
 }
+
+// Approval questions: the card, the keys that answer it, and what the turn
+// is told.
+
+fn approval_request(scope: Option<&str>, destructive: bool) -> cortex::approval::ApprovalRequest {
+    cortex::approval::ApprovalRequest {
+        tool: "run_shell".into(),
+        title: "Borg wants to run a command".into(),
+        detail: "cargo test -p cortex".into(),
+        session_scope: scope.map(str::to_string),
+        destructive,
+    }
+}
+
+/// Put a question on screen and return the end the turn is waiting on.
+fn ask_for_approval(
+    app: &mut App<'static>,
+    scope: Option<&str>,
+) -> oneshot::Receiver<cortex::approval::ApprovalDecision> {
+    let (respond, answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: approval_request(scope, false),
+        respond,
+    });
+    answer
+}
+
+fn last_cell_text(app: &App<'static>) -> String {
+    flatten(&app.cells.last().expect("a cell").render(80, None))
+}
+
+#[test]
+fn an_approval_question_shows_the_action_and_the_keys_that_answer_it() {
+    let mut app = make_app();
+    let _answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    let text = last_cell_text(&app);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("cargo test -p cortex"), "{text}");
+    assert!(text.contains("y allow"), "{text}");
+    assert!(
+        text.contains("a allow cargo test commands in this chat"),
+        "{text}"
+    );
+    assert!(text.contains("n deny"), "{text}");
+}
+
+#[test]
+fn each_answer_key_tells_the_turn_and_the_card_what_was_decided() {
+    use cortex::approval::ApprovalDecision;
+    for (code, decision, shown) in [
+        (KeyCode::Char('y'), ApprovalDecision::Allow, "Allowed"),
+        (
+            KeyCode::Char('a'),
+            ApprovalDecision::AllowForSession,
+            "Allowed, and cargo test commands for the rest of this chat",
+        ),
+        (KeyCode::Char('n'), ApprovalDecision::Deny, "Denied"),
+        (KeyCode::Esc, ApprovalDecision::Deny, "Denied"),
+    ] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+        app.handle_key(key(code)).unwrap();
+        assert_eq!(answer.try_recv().ok(), Some(decision), "{code:?}");
+        // The turn is still running on the other side.
+        assert!(matches!(app.state, AppState::Streaming { .. }), "{code:?}");
+        let text = last_cell_text(&app);
+        assert!(text.contains(shown), "{code:?}: {text}");
+        assert!(
+            !text.contains("n deny"),
+            "{code:?}: keys still shown: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_action_asked_about_every_time_offers_no_standing_answer() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    assert!(!last_cell_text(&app).contains("in this chat"));
+    // `a` and stray keys neither answer nor leave the question.
+    for code in [KeyCode::Char('a'), KeyCode::Char('x'), KeyCode::Enter] {
+        app.handle_key(key(code)).unwrap();
+        assert!(answer.try_recv().is_err(), "{code:?} answered");
+        assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    }
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+}
+
+#[test]
+fn a_long_action_is_cut_to_a_readable_card() {
+    let mut request = approval_request(None, true);
+    request.detail = (1..=30)
+        .map(|n| format!("Delete file{n}.txt"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cell = HistoryCell::Approval {
+        request,
+        status: crate::tui::history::ApprovalStatus::Pending,
+    };
+    let text = flatten(&cell.render(80, None));
+    assert!(text.contains("Delete file12.txt"), "{text}");
+    assert!(!text.contains("Delete file13.txt"), "{text}");
+    assert!(text.contains("… 18 more lines"), "{text}");
+}

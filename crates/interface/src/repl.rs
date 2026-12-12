@@ -223,13 +223,24 @@ async fn drain_one_shot(
                     out.print(format_args!("\n"));
                 }
             }
-            AgentEvent::ShellConfirmation { respond, command } => {
-                tracing::warn!("unexpected shell confirmation in one-shot mode: {command}");
-                if respond.send(false).is_err() {
-                    tracing::warn!("shell-deny channel closed before reply");
+            AgentEvent::ApprovalRequest { respond, request } => {
+                // A one-shot run has nobody to ask mid-turn. The action is
+                // skipped and the reply says so; the line here tells the
+                // person at the terminal how to let it through.
+                if respond
+                    .send(cortex::approval::ApprovalDecision::Unavailable)
+                    .is_err()
+                {
+                    tracing::warn!("approval channel closed before reply");
                 }
                 if !json_output {
-                    note(err, format_args!("Shell command denied by daemon policy."));
+                    note(
+                        err,
+                        format_args!(
+                            "Not run, needs your approval: {}\nApprove it in a chat (`borg`), or run `borg settings set security.ask_before_changes false` to stop asking.",
+                            request.detail.lines().next().unwrap_or_default()
+                        ),
+                    );
                 }
             }
             AgentEvent::Error(e) => {

@@ -3,9 +3,11 @@ import { awaitingInput, mergeQueued, retirePrompts } from "./queuedTurn";
 import type { Cell } from "./useConversation";
 
 const shellConfirm = (answered: boolean): Cell => ({
-  kind: "shell-confirm",
+  kind: "approval",
   promptId: "p1",
-  command: "rm build/",
+  title: "Borg wants to run a command",
+  detail: "rm build/",
+  destructive: true,
   answered,
 });
 const inputRequest = (answered: boolean): Cell => ({

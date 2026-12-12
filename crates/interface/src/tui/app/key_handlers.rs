@@ -222,30 +222,35 @@ impl<'a> App<'a> {
         &mut self,
         key: crossterm::event::KeyEvent,
     ) -> Result<AppAction> {
+        use cortex::approval::ApprovalDecision;
         use crossterm::event::KeyCode;
-        if let AppState::AwaitingApproval { respond } = &mut self.state {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if let Some(tx) = respond.take() {
-                        let _ = tx.send(true);
-                    }
-                    if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
-                        *status = ApprovalStatus::Approved;
-                    }
-                    self.resume_streaming();
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    if let Some(tx) = respond.take() {
-                        let _ = tx.send(false);
-                    }
-                    if let Some(HistoryCell::ShellApproval { status, .. }) = self.cells.last_mut() {
-                        *status = ApprovalStatus::Denied;
-                    }
-                    self.resume_streaming();
-                }
-                _ => {}
+        let AppState::AwaitingApproval {
+            respond,
+            offers_session,
+        } = &mut self.state
+        else {
+            return Ok(AppAction::Continue);
+        };
+        let (decision, shown) = match key.code {
+            KeyCode::Char('y' | 'Y') => (ApprovalDecision::Allow, ApprovalStatus::Approved),
+            KeyCode::Char('a' | 'A') if *offers_session => (
+                ApprovalDecision::AllowForSession,
+                ApprovalStatus::ApprovedForSession,
+            ),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                (ApprovalDecision::Deny, ApprovalStatus::Denied)
             }
+            _ => return Ok(AppAction::Continue),
+        };
+        if let Some(tx) = respond.take() {
+            // The turn was cancelled while the question was up: nothing is
+            // waiting for the answer.
+            let _ = tx.send(decision);
         }
+        if let Some(HistoryCell::Approval { status, .. }) = self.cells.last_mut() {
+            *status = shown;
+        }
+        self.resume_streaming();
         Ok(AppAction::Continue)
     }
 

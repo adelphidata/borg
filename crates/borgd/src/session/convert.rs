@@ -1,7 +1,7 @@
 //! Convert `cortex::agent::AgentEvent` → wire `protocols::session::AgentEvent`.
 //!
 //! Two variants carry an `oneshot::Sender` for the user's reply
-//! (`ShellConfirmation`, `UserInputRequest`). On the wire we replace the
+//! (`ApprovalRequest`, `UserInputRequest`). On the wire we replace the
 //! sender with a `prompt_id` and stash the sender in the per-session
 //! [`PromptRegistry`]; the client later calls
 //! `RespondToPrompt(prompt_id, value)` to deliver the reply.
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 /// `SystemNotice.category` emitted by [`from_proto`] when the wire event was a
 /// `UserInputRequest`. The two prompt-bearing variants (`UserInputRequest`,
-/// `ShellConfirmation`) carry an `oneshot::Sender` on the core side that the
+/// `ApprovalRequest`) carry an `oneshot::Sender` on the core side that the
 /// wire path has already lowered to a `prompt_id` in the per-session
 /// [`PromptRegistry`]. Reverse-mapping back into the original `CoreEvent`
 /// variant would require fabricating a sender, so for in-process consumers
@@ -24,8 +24,10 @@ use std::sync::Arc;
 /// the 5-minute oneshot timeout in `request_user_input`.
 pub const PROMPT_REQUEST_USER_INPUT: &str = "prompt_request:user_input";
 
-/// Companion to [`PROMPT_REQUEST_USER_INPUT`] for `ShellConfirmation`.
-pub const PROMPT_REQUEST_SHELL: &str = "prompt_request:shell";
+/// Companion to [`PROMPT_REQUEST_USER_INPUT`] for `ApprovalRequest`: the
+/// agent stopped before an action that changes something. The notice text is
+/// the action.
+pub const PROMPT_REQUEST_APPROVAL: &str = "prompt_request:approval";
 
 /// `SystemNotice.category` for a dropped provider connection the client is
 /// waiting to retry. Remote surfaces can style it as a transient status
@@ -96,9 +98,16 @@ pub fn to_proto(event: CoreEvent, prompts: &Arc<PromptRegistry>) -> Option<pb::A
                 })
                 .collect(),
         }),
-        CoreEvent::ShellConfirmation { command, respond } => {
-            let prompt_id = prompts.register(PendingPrompt::Shell(respond));
-            Kind::ShellConfirmation(pb::ShellConfirmation { command, prompt_id })
+        CoreEvent::ApprovalRequest { request, respond } => {
+            let prompt_id = prompts.register(PendingPrompt::Approval(respond));
+            Kind::ApprovalRequest(pb::ApprovalRequest {
+                detail: request.detail,
+                prompt_id,
+                tool: request.tool,
+                title: request.title,
+                session_scope: request.session_scope.unwrap_or_default(),
+                destructive: request.destructive,
+            })
         }
         CoreEvent::ToolOutputDelta {
             tool_call_id,
@@ -263,9 +272,9 @@ pub fn from_proto(event: pb::AgentEvent) -> Option<CoreEvent> {
             category: s.category,
             text: s.text,
         },
-        Kind::ShellConfirmation(sc) => CoreEvent::SystemNotice {
-            category: PROMPT_REQUEST_SHELL.into(),
-            text: sc.command,
+        Kind::ApprovalRequest(request) => CoreEvent::SystemNotice {
+            category: PROMPT_REQUEST_APPROVAL.into(),
+            text: request.detail,
         },
         Kind::UserInputRequest(ui) => CoreEvent::SystemNotice {
             category: PROMPT_REQUEST_USER_INPUT.into(),
@@ -326,23 +335,40 @@ mod tests {
     }
 
     #[test]
-    fn shell_confirmation_extracts_sender_and_assigns_prompt_id() {
+    fn approval_request_extracts_sender_and_carries_what_a_surface_shows() {
         // Real failure mode: forgetting to register the sender would mean the
         // client's RespondToPrompt could never resolve, and the agent would
         // hang forever on `respond.await`.
         let prompts = Arc::new(PromptRegistry::default());
-        let (tx, _rx) = oneshot::channel::<bool>();
-        let event = CoreEvent::ShellConfirmation {
-            command: "ls".into(),
+        let (tx, mut rx) = oneshot::channel();
+        let event = CoreEvent::ApprovalRequest {
+            request: cortex::approval::ApprovalRequest {
+                tool: "run_shell".into(),
+                title: "Borg wants to run a command".into(),
+                detail: "cargo test".into(),
+                session_scope: Some("cargo test commands".into()),
+                destructive: false,
+            },
             respond: tx,
         };
-        let proto = to_proto(event, &prompts).expect("ShellConfirmation has a wire form");
-        let pb::agent_event::Kind::ShellConfirmation(sc) = proto.kind.expect("kind") else {
-            panic!("expected ShellConfirmation");
+        let proto = to_proto(event, &prompts).expect("ApprovalRequest has a wire form");
+        let pb::agent_event::Kind::ApprovalRequest(request) = proto.kind.expect("kind") else {
+            panic!("expected ApprovalRequest");
         };
-        assert!(!sc.prompt_id.is_empty(), "prompt_id must be allocated");
+        assert!(!request.prompt_id.is_empty(), "prompt_id must be allocated");
+        assert_eq!(request.tool, "run_shell");
+        assert_eq!(request.title, "Borg wants to run a command");
+        assert_eq!(request.detail, "cargo test");
+        assert_eq!(request.session_scope, "cargo test commands");
+        assert!(!request.destructive);
         // And the registry can route a reply back through it.
-        prompts.respond(&sc.prompt_id, "true").expect("respond ok");
+        prompts
+            .respond(&request.prompt_id, "always")
+            .expect("respond ok");
+        assert_eq!(
+            rx.try_recv().expect("delivered"),
+            cortex::approval::ApprovalDecision::AllowForSession
+        );
     }
 
     #[test]
@@ -423,23 +449,24 @@ mod tests {
     }
 
     #[test]
-    fn from_proto_shell_confirmation_translates_to_system_notice() {
-        // Symmetric guard for ShellConfirmation — the same silent-drop bug
+    fn from_proto_approval_request_translates_to_system_notice() {
+        // Symmetric guard for ApprovalRequest — the same silent-drop bug
         // class. Heartbeat / hook in-process consumers must observe the
         // event in some form so they can decide to cancel the turn.
         let proto = pb::AgentEvent {
             event_seq: 11,
-            kind: Some(pb::agent_event::Kind::ShellConfirmation(
-                pb::ShellConfirmation {
+            kind: Some(pb::agent_event::Kind::ApprovalRequest(
+                pb::ApprovalRequest {
                     prompt_id: "p-2".into(),
-                    command: "rm -rf /tmp/foo".into(),
+                    detail: "rm -rf /tmp/foo".into(),
+                    ..Default::default()
                 },
             )),
         };
         let core = from_proto(proto).expect("must not be dropped");
         match core {
             CoreEvent::SystemNotice { category, text } => {
-                assert_eq!(category, PROMPT_REQUEST_SHELL);
+                assert_eq!(category, PROMPT_REQUEST_APPROVAL);
                 assert_eq!(text, "rm -rf /tmp/foo");
             }
             _ => panic!("expected SystemNotice"),
@@ -486,10 +513,11 @@ mod tests {
                 }),
             ),
             (
-                "ShellConfirmation",
-                Kind::ShellConfirmation(pb::ShellConfirmation {
+                "ApprovalRequest",
+                Kind::ApprovalRequest(pb::ApprovalRequest {
                     prompt_id: "p".into(),
-                    command: "ls".into(),
+                    detail: "ls".into(),
+                    ..Default::default()
                 }),
             ),
             (

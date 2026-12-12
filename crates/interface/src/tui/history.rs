@@ -396,6 +396,9 @@ fn strip_reply_directive_prefix(text: &str) -> &str {
 pub enum ApprovalStatus {
     Pending,
     Approved,
+    /// Approved, and the same kind of action will not be asked about again
+    /// in this conversation.
+    ApprovedForSession,
     Denied,
 }
 
@@ -432,8 +435,9 @@ pub enum HistoryCell {
         /// by Ctrl+E in the App event handler.
         collapsed: bool,
     },
-    ShellApproval {
-        command: String,
+    /// The agent stopped before an action that changes something.
+    Approval {
+        request: cortex::approval::ApprovalRequest,
         status: ApprovalStatus,
     },
     Heartbeat {
@@ -965,9 +969,7 @@ impl HistoryCell {
                     )
                 }
             }
-            HistoryCell::ShellApproval { command, status } => {
-                render_shell_approval(command, status)
-            }
+            HistoryCell::Approval { request, status } => render_approval(request, status),
             HistoryCell::Heartbeat { text } => {
                 let mut spans = vec![Span::styled("[heartbeat] ", theme::code_style())];
                 spans.extend(style_inline_backticks(
@@ -1407,28 +1409,63 @@ fn render_tool_result_ok(
     lines
 }
 
-/// Render the shell-approval prompt card with its current status.
-fn render_shell_approval(command: &str, status: &ApprovalStatus) -> Vec<Line<'static>> {
-    let status_text = match status {
-        ApprovalStatus::Pending => "[y/N]",
-        ApprovalStatus::Approved => "[approved]",
-        ApprovalStatus::Denied => "[denied]",
+/// Most lines of an action shown in the approval card. A long patch or
+/// script still shows its head; the person is deciding on what they can see.
+const APPROVAL_DETAIL_LINES: usize = 12;
+
+/// Render the approval card: what the agent wants to do, the action itself,
+/// and either the keys that answer it or the answer that was given.
+fn render_approval(
+    request: &cortex::approval::ApprovalRequest,
+    status: &ApprovalStatus,
+) -> Vec<Line<'static>> {
+    // Only a destructive action borrows the error colour; an ordinary
+    // question should not look like something went wrong.
+    let title_style = if request.destructive {
+        theme::error_style()
+    } else {
+        theme::tool_style()
     };
-    let status_style = match status {
-        ApprovalStatus::Pending => theme::error_style(),
-        ApprovalStatus::Approved => theme::success_style(),
-        ApprovalStatus::Denied => theme::dim(),
-    };
-    vec![
-        Line::from(vec![
-            Span::styled("  [run_shell] ", theme::error_style()),
-            Span::styled(command.to_string(), theme::error_style()),
-        ]),
-        Line::from(vec![
-            Span::raw("  Allow? "),
-            Span::styled(status_text.to_string(), status_style),
-        ]),
-    ]
+    let mut lines = vec![Line::from(Span::styled(
+        format!("  {}", request.title),
+        title_style,
+    ))];
+    let detail: Vec<&str> = request.detail.lines().collect();
+    for line in detail.iter().take(APPROVAL_DETAIL_LINES) {
+        lines.push(Line::from(Span::raw(format!("    {line}"))));
+    }
+    if detail.len() > APPROVAL_DETAIL_LINES {
+        lines.push(Line::from(Span::styled(
+            format!("    … {} more lines", detail.len() - APPROVAL_DETAIL_LINES),
+            theme::dim(),
+        )));
+    }
+    lines.push(match status {
+        ApprovalStatus::Pending => {
+            let mut spans = vec![
+                Span::raw("  "),
+                Span::styled("y", theme::success_style()),
+                Span::raw(" allow"),
+            ];
+            if let Some(scope) = &request.session_scope {
+                spans.push(Span::styled("  a", theme::success_style()));
+                spans.push(Span::raw(format!(" allow {scope} in this chat")));
+            }
+            spans.push(Span::styled("  n", theme::error_style()));
+            spans.push(Span::raw(" deny"));
+            Line::from(spans)
+        }
+        ApprovalStatus::Approved => Line::from(Span::styled("  Allowed", theme::success_style())),
+        ApprovalStatus::ApprovedForSession => Line::from(Span::styled(
+            match &request.session_scope {
+                Some(scope) => format!("  Allowed, and {scope} for the rest of this chat"),
+                None => "  Allowed".to_string(),
+            },
+            theme::success_style(),
+        )),
+        ApprovalStatus::Denied => Line::from(Span::styled("  Denied", theme::dim())),
+    });
+    lines
 }
 
 /// The last `max_chars` characters of a growing thought, redacted as the

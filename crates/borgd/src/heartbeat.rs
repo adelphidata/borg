@@ -8,7 +8,7 @@
 //! prompt builder moves inside the daemon's session machinery, this
 //! module routes through `DaemonSessionExecutor` instead.
 
-use crate::session::convert::{PROMPT_REQUEST_SHELL, PROMPT_REQUEST_USER_INPUT};
+use crate::session::convert::{PROMPT_REQUEST_APPROVAL, PROMPT_REQUEST_USER_INPUT};
 use crate::session::DaemonSessionExecutor;
 use crate::supervisor::{spawn_supervised, SupervisorConfig};
 use anyhow::Result;
@@ -49,7 +49,7 @@ pub(crate) enum CollectOutcome {
     /// The agent emitted a `SystemNotice` whose category matches one of the
     /// `prompt_request:*` constants (the new wire shape produced by
     /// [`crate::session::convert::from_proto`] for `UserInputRequest` /
-    /// `ShellConfirmation`). Heartbeats are non-interactive — there is no
+    /// `ApprovalRequest`). Heartbeats are non-interactive — there is no
     /// client to call `RespondToPrompt`, so the underlying tool would park
     /// for its 5-minute oneshot timeout. We cancel the turn and report
     /// immediately so the bus sees a terminal event inside the
@@ -116,7 +116,7 @@ pub(crate) async fn collect_heartbeat_response(
                 cortex::agent::retract_text_tail(&mut response, bytes);
             }
             Ok(Some(AgentEvent::SystemNotice { category, text }))
-                if category == PROMPT_REQUEST_USER_INPUT || category == PROMPT_REQUEST_SHELL =>
+                if category == PROMPT_REQUEST_USER_INPUT || category == PROMPT_REQUEST_APPROVAL =>
             {
                 cancel.cancel();
                 drain_briefly(&mut event_rx).await;
@@ -1524,11 +1524,11 @@ mod tests {
 
     #[tokio::test]
     async fn collect_heartbeat_response_short_circuits_on_shell_prompt_request() {
-        // Symmetric guard for ShellConfirmation. Same hang shape as the
+        // Symmetric guard for ApprovalRequest. Same hang shape as the
         // user-input case before from_proto stopped silently dropping it.
         let (tx, rx) = mpsc::channel::<AgentEvent>(8);
         tx.send(AgentEvent::SystemNotice {
-            category: PROMPT_REQUEST_SHELL.into(),
+            category: PROMPT_REQUEST_APPROVAL.into(),
             text: "rm -rf /tmp/foo".into(),
         })
         .await
@@ -1537,7 +1537,7 @@ mod tests {
         let outcome = collect_heartbeat_response(rx, cancel.clone(), Duration::from_secs(30)).await;
         match outcome {
             CollectOutcome::InteractivePromptRequested(detail) => {
-                assert!(detail.contains(PROMPT_REQUEST_SHELL));
+                assert!(detail.contains(PROMPT_REQUEST_APPROVAL));
                 assert!(detail.contains("rm -rf"));
             }
             other => panic!("expected InteractivePromptRequested, got {other:?}"),

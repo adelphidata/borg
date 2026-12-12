@@ -500,24 +500,30 @@ async fn stream_resume_after_disconnect_replays_missed_events_with_no_dupes() {
 }
 
 #[tokio::test]
-async fn shell_confirmation_round_trips_via_respond_to_prompt() {
+async fn approval_request_round_trips_via_respond_to_prompt() {
     // Real failure mode: the prompt_id wire translation drops the oneshot
     // sender (so the agent hangs forever) or routes the response to the
-    // wrong session/prompt. End-to-end: agent emits ShellConfirmation, client
+    // wrong session/prompt. End-to-end: agent emits ApprovalRequest, client
     // calls RespondToPrompt, agent's `respond.await` resolves with the value.
     let tmp = tempfile::tempdir().expect("tempdir");
     let backend = ScriptedBackend::new("s4", |_text, tx, _cancel| {
         tokio::spawn(async move {
-            let (otx, orx) = oneshot::channel::<bool>();
+            let (otx, orx) = oneshot::channel();
             let _ = tx
-                .send(CoreEvent::ShellConfirmation {
-                    command: "rm -rf /".into(),
+                .send(CoreEvent::ApprovalRequest {
+                    request: cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "rm -rf build".into(),
+                        session_scope: None,
+                        destructive: true,
+                    },
                     respond: otx,
                 })
                 .await;
             // Wait for the user's reply.
             let approved = match tokio::time::timeout(Duration::from_secs(2), orx).await {
-                Ok(Ok(b)) => b,
+                Ok(Ok(decision)) => decision == cortex::approval::ApprovalDecision::Allow,
                 _ => {
                     let _ = tx.send(CoreEvent::Error("no reply".into())).await;
                     return;
@@ -568,7 +574,9 @@ async fn shell_confirmation_round_trips_via_respond_to_prompt() {
     while let Some(item) = stream.next().await {
         let evt = item.expect("evt");
         match evt.kind {
-            Some(Kind::ShellConfirmation(sc)) => {
+            Some(Kind::ApprovalRequest(sc)) => {
+                assert_eq!(sc.detail, "rm -rf build");
+                assert!(sc.destructive);
                 prompt_id = Some(sc.prompt_id.clone());
                 // Reply "false" → rejected.
                 client
@@ -585,10 +593,7 @@ async fn shell_confirmation_round_trips_via_respond_to_prompt() {
             _ => {}
         }
     }
-    assert!(
-        prompt_id.is_some(),
-        "must have received a ShellConfirmation"
-    );
+    assert!(prompt_id.is_some(), "must have received an ApprovalRequest");
     assert_eq!(tool_result.as_deref(), Some("rejected"));
 }
 

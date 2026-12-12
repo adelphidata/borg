@@ -56,6 +56,7 @@ use system_prompt_cache::SystemPromptCache;
 
 pub use btw::{parse_btw_command, run_btw};
 pub use prompt_assembly::{ContextBreakdown, ContextComponent};
+pub(crate) use tool_classification::is_mutating_tool_call;
 pub use tool_classification::{conditionally_mutating_tool_names, mutating_tool_names};
 
 /// Spawn a background task that logs panics instead of silently swallowing them.
@@ -171,10 +172,12 @@ pub enum AgentEvent {
         /// are capped so the per-session event ring stays small.
         images: Vec<ToolResultImage>,
     },
-    /// Request confirmation from the user for a shell command. Send `true` to approve.
-    ShellConfirmation {
-        command: String,
-        respond: oneshot::Sender<bool>,
+    /// The agent wants to do something that changes the user's system and
+    /// waits for an answer. Dropping `respond` unanswered reads as
+    /// [`ApprovalDecision::Unavailable`](crate::approval::ApprovalDecision).
+    ApprovalRequest {
+        request: crate::approval::ApprovalRequest,
+        respond: oneshot::Sender<crate::approval::ApprovalDecision>,
     },
     /// Real-time output line from a running tool.
     ToolOutputDelta {
@@ -436,6 +439,9 @@ pub struct Agent {
     /// spawns) whose distinct-argument volume the identical-call guard
     /// cannot bound. Reset at turn start.
     pub(super) expensive_tool_budget: ExpensiveToolBudget,
+    /// What the person has allowed for the rest of this conversation, so the
+    /// same kind of action is not asked about twice.
+    pub(super) approval_grants: crate::approval::SessionGrants,
     /// Per-turn count of attempts on each hallucinated tool name. The first
     /// `unknown_tool_max_per_name - 1` attempts surface the soft
     /// `"Unknown tool"` error so a typo can be corrected; the next strikes
@@ -684,6 +690,7 @@ impl Agent {
             ),
             tool_call_repeat,
             expensive_tool_budget,
+            approval_grants: crate::approval::SessionGrants::default(),
             unknown_tool_tracker,
             turn_reasoning: String::new(),
             turn_reasoning_blocks: Vec::new(),
@@ -1377,6 +1384,10 @@ impl Agent {
                 .execution_context
                 .clone()
                 .with_session_id(Some(self.session.meta.id.clone()));
+        }
+        // Children spawned from here on ask for approval through this turn.
+        if let Some(control) = self.agent_control.as_ref() {
+            control.approval_relay().point_at(&event_tx);
         }
         // A resumed turn keeps the opening it had: a steer may have landed
         // since. The agent may have been rebuilt in between and have none.

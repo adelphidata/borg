@@ -682,8 +682,8 @@ rpc_wrappers! {
             session_id: session_id.to_string(),
         });
 
-    /// Reply to a `ShellConfirmation` or `UserInputRequest`. The `value` is
-    /// `"true"`/`"false"` (or `"yes"`/`"no"`) for confirmations, free-form
+    /// Reply to an `ApprovalRequest` or `UserInputRequest`. The `value` is
+    /// `"true"`, `"always"` or `"false"` for approvals, free-form
     /// text for user-input requests.
     session fn respond_to_prompt(session_id: &str, prompt_id: &str, value: &str) =
         respond_to_prompt("Session.RespondToPrompt", PromptResponse {

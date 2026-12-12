@@ -1,8 +1,8 @@
-//! Tracks oneshot::Sender handles for in-flight ShellConfirmation /
+//! Tracks oneshot::Sender handles for in-flight ApprovalRequest /
 //! UserInputRequest events so the gRPC `RespondToPrompt` RPC can route a
 //! client reply back to the waiting agent.
 //!
-//! `core::AgentEvent::{ShellConfirmation, UserInputRequest}` carry an
+//! `core::AgentEvent::{ApprovalRequest, UserInputRequest}` carry an
 //! `oneshot::Sender` directly (cheap when the agent runs in-process). On the
 //! wire we strip that channel and substitute a `prompt_id`; the daemon parks
 //! the sender here keyed by `(session_id, prompt_id)` and resolves it when
@@ -13,12 +13,13 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use cortex::approval::ApprovalDecision;
 use cortex::tool_handlers::user_input::Answer;
 
 /// Awaiting reply for a single prompt.
 pub enum PendingPrompt {
-    /// ShellConfirmation expects "true"/"false".
-    Shell(oneshot::Sender<bool>),
+    /// ApprovalRequest expects "true", "always" or "false".
+    Approval(oneshot::Sender<ApprovalDecision>),
     /// UserInputRequest expects a JSON-encoded `{ "<qid>": { "answers": [...] } }`
     /// map matching the question batch the UI rendered.
     UserInput(oneshot::Sender<HashMap<String, Answer>>),
@@ -57,14 +58,12 @@ impl PromptRegistry {
                 .ok_or_else(|| format!("unknown prompt_id `{prompt_id}`"))?
         };
         match pending {
-            PendingPrompt::Shell(tx) => {
-                let approved = match value.trim().to_ascii_lowercase().as_str() {
-                    "true" | "yes" | "y" | "1" => true,
-                    "false" | "no" | "n" | "0" => false,
-                    other => return Err(format!("expected boolean, got `{other}`")),
-                };
-                tx.send(approved)
-                    .map_err(|_| "agent dropped shell-confirmation receiver".to_string())
+            PendingPrompt::Approval(tx) => {
+                let decision = ApprovalDecision::parse(value).ok_or_else(|| {
+                    format!("expected true, always or false, got `{}`", value.trim())
+                })?;
+                tx.send(decision)
+                    .map_err(|_| "agent dropped approval receiver".to_string())
             }
             PendingPrompt::UserInput(tx) => {
                 let map: HashMap<String, Answer> =
@@ -96,15 +95,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn shell_confirmation_round_trips_through_registry() {
+    async fn approval_round_trips_through_registry() {
         // Real failure mode: a regression to `value.parse::<bool>()` would
         // accept "true"/"false" but silently reject the natural "yes"/"no" the
         // gateway and CLI both send today.
         let reg = PromptRegistry::default();
         let (tx, rx) = oneshot::channel();
-        let id = reg.register(PendingPrompt::Shell(tx));
+        let id = reg.register(PendingPrompt::Approval(tx));
         reg.respond(&id, "yes").expect("respond ok");
-        assert!(rx.await.expect("receive"));
+        assert_eq!(rx.await.expect("receive"), ApprovalDecision::Allow);
     }
 
     #[tokio::test]
@@ -147,12 +146,12 @@ mod tests {
     }
 
     #[test]
-    fn shell_confirmation_rejects_non_boolean_strings() {
+    fn approval_rejects_a_reply_that_is_not_an_answer() {
         let reg = PromptRegistry::default();
         let (tx, _rx) = oneshot::channel();
-        let id = reg.register(PendingPrompt::Shell(tx));
+        let id = reg.register(PendingPrompt::Approval(tx));
         let err = reg.respond(&id, "maybe").expect_err("must fail");
-        assert!(err.contains("expected boolean"));
+        assert!(err.contains("expected true, always or false"));
     }
 
     #[tokio::test]
@@ -161,8 +160,8 @@ mod tests {
         // oneshot sender, leaving the agent hanging on `respond.await` and
         // its turn never completing.
         let reg = PromptRegistry::default();
-        let (tx, rx) = oneshot::channel::<bool>();
-        let _id = reg.register(PendingPrompt::Shell(tx));
+        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+        let _id = reg.register(PendingPrompt::Approval(tx));
         reg.clear();
         assert!(rx.await.is_err(), "sender should be dropped, recv errors");
     }

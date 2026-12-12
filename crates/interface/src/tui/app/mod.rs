@@ -110,7 +110,9 @@ pub enum AppState {
         start: Instant,
     },
     AwaitingApproval {
-        respond: Option<oneshot::Sender<bool>>,
+        respond: Option<oneshot::Sender<cortex::approval::ApprovalDecision>>,
+        /// The request offers "allow for this chat", so `a` is a valid key.
+        offers_session: bool,
     },
     PlanReview,
     /// Full-screen transcript pager open (Ctrl+T). All keys route to the pager.

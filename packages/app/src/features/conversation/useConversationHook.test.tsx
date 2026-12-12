@@ -433,7 +433,7 @@ describe("useConversation side channels", () => {
     const conv = mount(daemon);
     await ready(conv);
     emit(daemon, {
-      shellConfirmation: { promptId: "p1", command: "rm -rf build" } as never,
+      approvalRequest: { promptId: "p1", detail: "rm -rf build" } as never,
     });
     expect(conv.current.awaitingInput).toBe(true);
 
@@ -446,15 +446,31 @@ describe("useConversation side channels", () => {
     const daemon = fakeDaemon({ ...OPEN, RespondToPrompt: {} });
     const conv = mount(daemon);
     await ready(conv);
-    emit(daemon, { shellConfirmation: { promptId: "p1", command: "ls" } as never });
+    emit(daemon, {
+      approvalRequest: {
+        promptId: "p1",
+        title: "Borg wants to run a command",
+        detail: "cargo test",
+        sessionScope: "cargo test commands",
+        destructive: false,
+      } as never,
+    });
+    expect(conv.current.cells.at(-1)).toMatchObject({
+      kind: "approval",
+      title: "Borg wants to run a command",
+      detail: "cargo test",
+      sessionScope: "cargo test commands",
+      answered: false,
+    });
 
-    act(() => conv.current.respond("p1", "allow"));
-    expect(conv.current.cells.at(-1)).toMatchObject({ answered: true });
+    act(() => conv.current.respond("p1", "always"));
+    // The reply is kept so the card can say what was decided.
+    expect(conv.current.cells.at(-1)).toMatchObject({ answered: true, answer: "always" });
     await waitFor(() =>
       expect(daemon.calls.find((c) => c.method === "RespondToPrompt")?.request).toEqual({
         sessionId: "live-1",
         promptId: "p1",
-        value: "allow",
+        value: "always",
       }),
     );
   });
@@ -463,7 +479,7 @@ describe("useConversation side channels", () => {
     const daemon = fakeDaemon(OPEN);
     const conv = mount(daemon);
     await ready(conv);
-    emit(daemon, { shellConfirmation: { promptId: "p1", command: "ls" } as never });
+    emit(daemon, { approvalRequest: { promptId: "p1", detail: "touch x" } as never });
     emit(daemon, { turnComplete: {} as never });
     expect(conv.current.awaitingInput).toBe(false);
   });

@@ -135,10 +135,20 @@ type CellBody =
     }
   | { kind: "error"; text: string }
   | {
-      kind: "shell-confirm";
+      /** The agent stopped before an action that changes something. */
+      kind: "approval";
       promptId: string;
-      command: string;
+      /** One sentence naming the action: "Borg wants to run a command". */
+      title: string;
+      /** The action itself: the command, or one line per file changed. */
+      detail: string;
+      /** What "allow in this chat" would cover; absent when it is not offered. */
+      sessionScope?: string;
+      /** The action can delete data or is otherwise hard to take back. */
+      destructive: boolean;
       answered: boolean;
+      /** The reply this surface sent; absent when the prompt was retired unanswered. */
+      answer?: string;
     }
   | {
       kind: "input-request";
@@ -363,13 +373,18 @@ export function reduceEvent(
     }
     return [...base, { kind: "sub-agent", agentId, nickname, status }];
   }
-  if (event.shellConfirmation) {
+  if (event.approvalRequest) {
+    const { promptId, title, detail, sessionScope, destructive } = event.approvalRequest;
     return [
       ...base,
       {
-        kind: "shell-confirm",
-        promptId: event.shellConfirmation.promptId,
-        command: event.shellConfirmation.command,
+        kind: "approval",
+        promptId,
+        // A daemon older than the title field still names the action.
+        title: title || "Borg wants to make a change",
+        detail,
+        sessionScope: sessionScope || undefined,
+        destructive,
         answered: false,
       },
     ];
@@ -1364,11 +1379,13 @@ export function useConversation(target: string | undefined): Conversation {
   const respond = useCallback(
     (promptId: string, value: string) => {
       setCells((prev) =>
-        prev.map((c) =>
-          (c.kind === "shell-confirm" || c.kind === "input-request") && c.promptId === promptId
-            ? { ...c, answered: true }
-            : c,
-        ),
+        prev.map((c) => {
+          if (c.kind === "approval" && c.promptId === promptId)
+            return { ...c, answered: true, answer: value };
+          if (c.kind === "input-request" && c.promptId === promptId)
+            return { ...c, answered: true };
+          return c;
+        }),
       );
       void respondMutation.run({ promptId, value });
     },

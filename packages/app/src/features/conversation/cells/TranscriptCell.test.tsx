@@ -196,29 +196,46 @@ describe("TranscriptCell — other kinds", () => {
     expect(screen.getByText("done").tagName).toBe("STRONG");
   });
 
-  it("asks before running a command, and answers either way", () => {
-    const { respond } = renderCell({
-      kind: "shell-confirm",
-      promptId: "p1",
-      command: "rm -rf build",
-      answered: false,
-    });
-    expect(screen.getByText("rm -rf build")).toBeTruthy();
+  const approval = (over: Partial<Cell & { kind: "approval" }> = {}): Cell => ({
+    kind: "approval",
+    promptId: "p1",
+    title: "Borg wants to run a command",
+    detail: "cargo test -p cortex",
+    sessionScope: "cargo test commands",
+    destructive: false,
+    answered: false,
+    ...over,
+  });
+
+  it("asks before a change, naming the action, and sends each answer", () => {
+    const { respond } = renderCell(approval());
+    expect(screen.getByText("Borg wants to run a command")).toBeTruthy();
+    expect(screen.getByText("cargo test -p cortex")).toBeTruthy();
 
     fireEvent.click(screen.getByText("Allow"));
     expect(respond).toHaveBeenCalledWith("p1", "true");
+
+    fireEvent.click(screen.getByText("Allow cargo test commands in this chat"));
+    expect(respond).toHaveBeenCalledWith("p1", "always");
 
     fireEvent.click(screen.getByText("Deny"));
     expect(respond).toHaveBeenCalledWith("p1", "false");
   });
 
-  it("hands focus back to the composer once a command is allowed or denied", () => {
+  it("offers no standing answer for an action that is asked about every time", () => {
+    renderCell(approval({ detail: "rm -rf build", sessionScope: undefined, destructive: true }));
+    expect(screen.queryByText(/in this chat/)).toBeNull();
+    // The warning is what separates this card from an ordinary question.
+    expect(screen.getByText(/hard to undo/)).toBeTruthy();
+  });
+
+  it("hands focus back to the composer after either answer", () => {
     for (const choice of ["Allow", "Deny"]) {
       const composer = document.createElement("textarea");
       document.body.appendChild(composer);
       const unregister = registerComposer(() => composer);
       try {
-        renderCell({ kind: "shell-confirm", promptId: "p1", command: "ls", answered: false });
+        renderCell(approval());
         fireEvent.click(screen.getByText(choice));
         expect(document.activeElement).toBe(composer);
       } finally {
@@ -229,14 +246,21 @@ describe("TranscriptCell — other kinds", () => {
     }
   });
 
-  it("drops the answer controls once the prompt is answered", () => {
-    renderCell({
-      kind: "shell-confirm",
-      promptId: "p1",
-      command: "ls",
-      answered: true,
-    });
+  it.each([
+    { answer: "true", want: "Allowed" },
+    { answer: "always", want: "Allowed, and cargo test commands for this chat" },
+    { answer: "false", want: "Denied" },
+  ])("replaces the buttons with the answer given: $want", ({ answer, want }) => {
+    renderCell(approval({ answered: true, answer }));
     expect(screen.queryByText("Allow")).toBeNull();
+    expect(screen.queryByText("Deny")).toBeNull();
+    expect(screen.getByText(want)).toBeTruthy();
+  });
+
+  it("shows no verdict for a prompt that was retired without an answer from here", () => {
+    renderCell(approval({ answered: true }));
+    expect(screen.queryByText("Allow")).toBeNull();
+    expect(screen.queryByText(/Allowed|Denied/)).toBeNull();
   });
 
   it("keeps a usage cell out of the transcript when its numbers sit on a reply", () => {
