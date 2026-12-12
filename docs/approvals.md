@@ -31,7 +31,20 @@ for something else cannot approve it. Stopping the turn while a card is open
 also ends the wait, and nothing runs; the card then reads "Not answered".
 A card that is waiting shows in every window that has the conversation open,
 including one opened or reloaded after Borg asked, and an answer given in one
-settles it in all of them.
+settles it in all of them. If two windows answer at once, the first answer
+counts and both cards show it.
+
+In the terminal:
+
+- Questions are answered one at a time. When helper agents ask at the same
+  moment, the next card opens once you answer the one on screen.
+- An action too long for the window scrolls with `↑` and `↓`.
+- While you have a message typed, your keys go to the message, so the `a` in
+  "wait" is not an answer. Send or clear the message, then answer. `Esc`
+  still denies.
+
+In an editor connected through `borg acp`, the question is the editor's own
+permission prompt, with the same three choices.
 
 "Allow in this chat" says what it covers: `cargo test commands`, `file
 changes`, `browser actions`. It is remembered in memory only, for that
@@ -49,6 +62,8 @@ Some actions are asked about every time and never offer it:
   read with confidence: command substitution, here-documents, subshells.
 - Shells, interpreters and remote commands (`bash -c`, `python`, `node`,
   `ssh`), where the first words say nothing about what will happen.
+- Commands that set a variable first (`PATH=… make`, `export …`) or pass
+  their input to another command (`xargs`): what runs is not what is written.
 - Phone calls, new channels and changes to skills.
 
 ## What asks and what does not
@@ -65,6 +80,8 @@ Some actions are asked about every time and never offer it:
 
 A command made of several parts (`cd app && npm test`) asks if any part does.
 A `#` comment is not a part: it is skipped, and what follows it is judged.
+A read-only program asks when it is told to write or run something:
+`sed -i`, `sort -o out.txt`, `awk -f script`, `git grep -O`.
 Helper agents ask through the conversation that started them, so their
 questions arrive in the same place.
 
@@ -84,7 +101,9 @@ does not run:
   run is recorded as failed, with the reason.
 - **Messaging channels, webhooks and the HTTP API** have no buttons. Borg
   skips the action and says in its reply which one needed approval.
-- **`borg ask`** prints the action it did not run and how to approve it.
+- **`borg ask` and `borg send`** print the action that was not run and how
+  to approve it. They are run by scripts as much as by people, so they never
+  wait for an answer.
 
 If a window has that conversation open when the question comes up, for
 example a scheduled task's conversation in the desktop app, the card appears
@@ -100,7 +119,21 @@ over gRPC, as `AgentEvent.approval_request`; the answer comes back through
 `Session.RespondToPrompt` as `true`, `always` or `false`, and every subscriber
 then gets `AgentEvent.prompt_resolved`. `Session.Stream` sends a request that
 still waits again to a client whose cursor is already past it, so clients
-match on `prompt_id`.
+match on `prompt_id`. A reply to a question that is already settled is
+refused with `FAILED_PRECONDITION`; the `prompt_resolved` value is the answer
+that was applied, and a client shows that one.
+
+The terminal client keeps the questions it is showing in `OpenPrompts`
+(`crates/interface/src/daemon_client/event_stream.rs`): a question is handed
+to the renderer once however many streams carry it, and another window's
+answer closes the renderer's end of it. `borg acp` turns the request into
+`session/request_permission` (`ask_permission` in
+`crates/interface/src/commands/acp/transport.rs`); an editor that cannot ask
+counts as nobody being there.
+
+A question does not outlive the turn that carried it: when the turn ends, the
+daemon closes any still open, which is what settles a helper agent's question
+that its parent's turn did not wait for.
 
 Turns started inside the daemon (channels, webhooks, scheduled runs) reach
 their caller through `bridge_turn` in `crates/borgd/src/session/executor.rs`.
