@@ -264,7 +264,25 @@ pub(super) async fn handle_request<D: AcpDaemon>(
             let mut stop_reason = "end_turn";
             let mut termination = StreamTermination::Disconnected;
             let mut tool_streams = ToolCallStreams::default();
+            // Ends the wait of any permission prompt still open when the
+            // turn is over.
+            let turn_over = tokio_util::sync::CancellationToken::new();
+            let _end_prompts = turn_over.clone().drop_guard();
             while let Some(event) = events.recv().await {
+                let event = match event {
+                    AgentEvent::ApprovalRequest { request, respond } => {
+                        // Asked off this loop: helper agents working at the
+                        // same time keep streaming while the person decides.
+                        tokio::spawn(callback_client.clone().ask_permission(
+                            params.session_id.clone(),
+                            request,
+                            respond,
+                            turn_over.clone(),
+                        ));
+                        continue;
+                    }
+                    other => other,
+                };
                 match &event {
                     AgentEvent::TurnComplete => {
                         termination = StreamTermination::Complete;

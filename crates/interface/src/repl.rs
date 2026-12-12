@@ -171,6 +171,20 @@ impl<W: Write> ResponseOut<'_, W> {
     }
 }
 
+/// What a command with nobody to ask says about an action it skipped, and
+/// how the person can let it through.
+pub(crate) fn not_run_note(request: &cortex::approval::ApprovalRequest) -> String {
+    let what = request
+        .detail
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .unwrap_or(&request.title);
+    format!(
+        "Not run, needs your approval: {what}\nApprove it in a chat (`borg`), or run `borg settings set security.ask_before_changes false` to stop asking."
+    )
+}
+
 /// Print one turn's events and return the process exit code.
 ///
 /// The exit code is the contract for scripts: `0` only when the turn
@@ -223,19 +237,28 @@ async fn drain_one_shot(
                     out.print(format_args!("\n"));
                 }
             }
-            AgentEvent::ShellConfirmation { respond, command } => {
-                tracing::warn!("unexpected shell confirmation in one-shot mode: {command}");
-                if respond.send(false).is_err() {
-                    tracing::warn!("shell-deny channel closed before reply");
+            AgentEvent::ApprovalRequest { respond, request } => {
+                // A one-shot run has nobody to ask mid-turn. The action is
+                // skipped and the reply says so; the line here tells the
+                // person at the terminal how to let it through.
+                if respond
+                    .send(cortex::approval::ApprovalDecision::Unavailable)
+                    .is_err()
+                {
+                    tracing::warn!("approval channel closed before reply");
                 }
                 if !json_output {
-                    note(err, format_args!("Shell command denied by daemon policy."));
+                    note(err, format_args!("{}", not_run_note(&request)));
                 }
             }
             AgentEvent::Error(e) => {
                 note(err, format_args!("Error: {e}"));
                 saw_error = true;
             }
+            // This run answers its questions on the spot. That a window got
+            // to one first is not something to print.
+            AgentEvent::SystemNotice { category, .. }
+                if category == crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE => {}
             // A notice (budget warning, posture change) is not a failure.
             AgentEvent::SystemNotice { text, .. } => {
                 note(err, format_args!("{text}"));
@@ -482,6 +505,27 @@ mod drain_one_shot_tests {
                 "case {name}"
             );
         }
+    }
+
+    /// A window can answer a question a moment before this run declines it.
+    /// The word the answer travels as is not a line for the terminal.
+    #[tokio::test]
+    async fn an_answer_given_in_a_window_is_not_printed_as_a_notice() {
+        let answered = AgentEvent::SystemNotice {
+            category: crate::daemon_client::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+            text: "true".to_string(),
+        };
+        let mut out = Vec::new();
+        let events = vec![
+            answered,
+            budget_notice(),
+            text("ok"),
+            AgentEvent::TurnComplete,
+        ];
+        let (code, err) = drain_into(events, false, &mut out).await;
+        assert_eq!(code, 0);
+        assert!(!err.contains("true"), "{err}");
+        assert!(err.contains("90% of monthly token budget"), "{err}");
     }
 
     #[tokio::test]

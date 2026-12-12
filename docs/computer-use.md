@@ -143,11 +143,14 @@ only), but `Tool::allowed_in_plan_mode` discriminates per-action against
 and `wait` reach the driver; every mutating action surfaces a plan-mode
 block at dispatch time.
 
-## Why no approval prompts
+## Approval
 
-Borg's "agent just executes" invariant (`AGENTS.md` → UX — No Approval
-Prompts) applies here. `computer_use` has no UI dialog — including for
-mutating actions. Safety comes from:
+`computer_use` raises no dialog of its own. Like every other tool it goes
+through the one approval gate (`AGENTS.md` → UX — Ask Before Changes,
+[approvals](approvals.md)): with `security.ask_before_changes` on, a mutating
+action asks in the conversation and `capture`, `list_apps`, `list_windows`
+and `wait` do not. "Allow control of this computer in this chat" covers the
+rest of the conversation. These safeguards apply whether Borg asks or not:
 
 1. The static denylist (logout/lock/force-quit/fork-bomb/security-surface
    refusal before driver dispatch).

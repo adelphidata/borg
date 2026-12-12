@@ -150,7 +150,12 @@ export interface AcpServerMessage {
 
 export interface StreamRequest {
   sessionId: string;
-  /** Resume cursor. Zero replays from start of in-memory ring buffer. */
+  /**
+   * Resume cursor. Zero replays from start of in-memory ring buffer. A
+   * request that still waits for its answer is sent again even when it is
+   * older than the cursor, so a client that attaches late can answer it;
+   * match on prompt_id to tell a repeat from a new one.
+   */
   sinceEventSeq: number;
 }
 
@@ -171,7 +176,11 @@ export interface CloseResponse {
 export interface PromptResponse {
   sessionId: string;
   promptId: string;
-  /** For ShellConfirmation: "true" or "false". For UserInputRequest: the chosen text. */
+  /**
+   * For ApprovalRequest: "true" (run it), "always" (run it and stop asking
+   * about this kind of action for the rest of the conversation) or "false".
+   * For UserInputRequest: the chosen text.
+   */
   value: string;
 }
 
@@ -185,7 +194,7 @@ export interface AgentEvent {
   thinkingDelta?: ThinkingDelta | undefined;
   toolExecuting?: ToolExecuting | undefined;
   toolResult?: ToolResult | undefined;
-  shellConfirmation?: ShellConfirmation | undefined;
+  approvalRequest?: ApprovalRequest | undefined;
   toolOutputDelta?: ToolOutputDelta | undefined;
   usage?: Usage | undefined;
   subAgentUpdate?: SubAgentUpdate | undefined;
@@ -198,6 +207,7 @@ export interface AgentEvent {
   error?: ErrorEvent | undefined;
   systemNotice?: SystemNotice | undefined;
   textRetracted?: TextRetracted | undefined;
+  promptResolved?: PromptResolved | undefined;
 }
 
 export interface TextDelta {
@@ -242,10 +252,42 @@ export interface ToolResultImage {
   dataBase64: string;
 }
 
-export interface ShellConfirmation {
-  command: string;
+/**
+ * The agent wants to do something that changes the user's system and waits
+ * for an answer. Sent when security.ask_before_changes is on.
+ */
+export interface ApprovalRequest {
+  /**
+   * The action itself, ready to show: the shell command, or one line per
+   * file a patch touches.
+   */
+  detail: string;
   /** Client must reply via RespondToPrompt with this id. */
   promptId: string;
+  /** Name of the tool the call is for. */
+  tool: string;
+  /** One sentence naming the action: "Borg wants to run a command". */
+  title: string;
+  /**
+   * What an "always" reply would cover, as a phrase that completes
+   * "Allow … in this chat". Empty when the action is asked about every time.
+   */
+  sessionScope: string;
+  /** The action can delete data or is otherwise hard to take back. */
+  destructive: boolean;
+}
+
+/**
+ * A waiting ApprovalRequest or UserInputRequest got its answer. Every
+ * subscriber hears it, so a second window stops offering the buttons.
+ */
+export interface PromptResolved {
+  promptId: string;
+  /**
+   * For an ApprovalRequest: the answer given, "true", "always" or "false".
+   * Empty for a UserInputRequest, whose answers are in the transcript.
+   */
+  value: string;
 }
 
 export interface ToolOutputDelta {
@@ -2760,7 +2802,7 @@ function createBaseAgentEvent(): AgentEvent {
     thinkingDelta: undefined,
     toolExecuting: undefined,
     toolResult: undefined,
-    shellConfirmation: undefined,
+    approvalRequest: undefined,
     toolOutputDelta: undefined,
     usage: undefined,
     subAgentUpdate: undefined,
@@ -2773,6 +2815,7 @@ function createBaseAgentEvent(): AgentEvent {
     error: undefined,
     systemNotice: undefined,
     textRetracted: undefined,
+    promptResolved: undefined,
   };
 }
 
@@ -2793,8 +2836,8 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     if (message.toolResult !== undefined) {
       ToolResult.encode(message.toolResult, writer.uint32(106).fork()).join();
     }
-    if (message.shellConfirmation !== undefined) {
-      ShellConfirmation.encode(message.shellConfirmation, writer.uint32(114).fork()).join();
+    if (message.approvalRequest !== undefined) {
+      ApprovalRequest.encode(message.approvalRequest, writer.uint32(114).fork()).join();
     }
     if (message.toolOutputDelta !== undefined) {
       ToolOutputDelta.encode(message.toolOutputDelta, writer.uint32(122).fork()).join();
@@ -2831,6 +2874,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     }
     if (message.textRetracted !== undefined) {
       TextRetracted.encode(message.textRetracted, writer.uint32(210).fork()).join();
+    }
+    if (message.promptResolved !== undefined) {
+      PromptResolved.encode(message.promptResolved, writer.uint32(218).fork()).join();
     }
     return writer;
   },
@@ -2893,7 +2939,7 @@ export const AgentEvent: MessageFns<AgentEvent> = {
               break;
             }
 
-            message.shellConfirmation = ShellConfirmation.decode(reader, reader.uint32());
+            message.approvalRequest = ApprovalRequest.decode(reader, reader.uint32());
             continue;
           }
           case 15: {
@@ -2992,6 +3038,14 @@ export const AgentEvent: MessageFns<AgentEvent> = {
             message.textRetracted = TextRetracted.decode(reader, reader.uint32());
             continue;
           }
+          case 27: {
+            if (tag !== 218) {
+              break;
+            }
+
+            message.promptResolved = PromptResolved.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -3031,10 +3085,10 @@ export const AgentEvent: MessageFns<AgentEvent> = {
         : isSet(object.tool_result)
         ? ToolResult.fromJSON(object.tool_result)
         : undefined,
-      shellConfirmation: isSet(object.shellConfirmation)
-        ? ShellConfirmation.fromJSON(object.shellConfirmation)
-        : isSet(object.shell_confirmation)
-        ? ShellConfirmation.fromJSON(object.shell_confirmation)
+      approvalRequest: isSet(object.approvalRequest)
+        ? ApprovalRequest.fromJSON(object.approvalRequest)
+        : isSet(object.approval_request)
+        ? ApprovalRequest.fromJSON(object.approval_request)
         : undefined,
       toolOutputDelta: isSet(object.toolOutputDelta)
         ? ToolOutputDelta.fromJSON(object.toolOutputDelta)
@@ -3084,6 +3138,11 @@ export const AgentEvent: MessageFns<AgentEvent> = {
         : isSet(object.text_retracted)
         ? TextRetracted.fromJSON(object.text_retracted)
         : undefined,
+      promptResolved: isSet(object.promptResolved)
+        ? PromptResolved.fromJSON(object.promptResolved)
+        : isSet(object.prompt_resolved)
+        ? PromptResolved.fromJSON(object.prompt_resolved)
+        : undefined,
     };
   },
 
@@ -3104,8 +3163,8 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     if (message.toolResult !== undefined) {
       obj.toolResult = ToolResult.toJSON(message.toolResult);
     }
-    if (message.shellConfirmation !== undefined) {
-      obj.shellConfirmation = ShellConfirmation.toJSON(message.shellConfirmation);
+    if (message.approvalRequest !== undefined) {
+      obj.approvalRequest = ApprovalRequest.toJSON(message.approvalRequest);
     }
     if (message.toolOutputDelta !== undefined) {
       obj.toolOutputDelta = ToolOutputDelta.toJSON(message.toolOutputDelta);
@@ -3143,6 +3202,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     if (message.textRetracted !== undefined) {
       obj.textRetracted = TextRetracted.toJSON(message.textRetracted);
     }
+    if (message.promptResolved !== undefined) {
+      obj.promptResolved = PromptResolved.toJSON(message.promptResolved);
+    }
     return obj;
   },
 
@@ -3164,8 +3226,8 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     message.toolResult = (object.toolResult !== undefined && object.toolResult !== null)
       ? ToolResult.fromPartial(object.toolResult)
       : undefined;
-    message.shellConfirmation = (object.shellConfirmation !== undefined && object.shellConfirmation !== null)
-      ? ShellConfirmation.fromPartial(object.shellConfirmation)
+    message.approvalRequest = (object.approvalRequest !== undefined && object.approvalRequest !== null)
+      ? ApprovalRequest.fromPartial(object.approvalRequest)
       : undefined;
     message.toolOutputDelta = (object.toolOutputDelta !== undefined && object.toolOutputDelta !== null)
       ? ToolOutputDelta.fromPartial(object.toolOutputDelta)
@@ -3200,6 +3262,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
       : undefined;
     message.textRetracted = (object.textRetracted !== undefined && object.textRetracted !== null)
       ? TextRetracted.fromPartial(object.textRetracted)
+      : undefined;
+    message.promptResolved = (object.promptResolved !== undefined && object.promptResolved !== null)
+      ? PromptResolved.fromPartial(object.promptResolved)
       : undefined;
     return message;
   },
@@ -3731,22 +3796,34 @@ export const ToolResultImage: MessageFns<ToolResultImage> = {
   },
 };
 
-function createBaseShellConfirmation(): ShellConfirmation {
-  return { command: "", promptId: "" };
+function createBaseApprovalRequest(): ApprovalRequest {
+  return { detail: "", promptId: "", tool: "", title: "", sessionScope: "", destructive: false };
 }
 
-export const ShellConfirmation: MessageFns<ShellConfirmation> = {
-  encode(message: ShellConfirmation, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.command !== "") {
-      writer.uint32(10).string(message.command);
+export const ApprovalRequest: MessageFns<ApprovalRequest> = {
+  encode(message: ApprovalRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.detail !== "") {
+      writer.uint32(10).string(message.detail);
     }
     if (message.promptId !== "") {
       writer.uint32(18).string(message.promptId);
     }
+    if (message.tool !== "") {
+      writer.uint32(26).string(message.tool);
+    }
+    if (message.title !== "") {
+      writer.uint32(34).string(message.title);
+    }
+    if (message.sessionScope !== "") {
+      writer.uint32(42).string(message.sessionScope);
+    }
+    if (message.destructive !== false) {
+      writer.uint32(48).bool(message.destructive);
+    }
     return writer;
   },
 
-  decode(input: BinaryReader | Uint8Array, length?: number): ShellConfirmation {
+  decode(input: BinaryReader | Uint8Array, length?: number): ApprovalRequest {
     const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
     const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
     if (previousRecursionDepth >= 100) {
@@ -3755,7 +3832,7 @@ export const ShellConfirmation: MessageFns<ShellConfirmation> = {
     (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
     try {
       const end = length === undefined ? reader.len : reader.pos + length;
-      const message = createBaseShellConfirmation();
+      const message = createBaseApprovalRequest();
       while (reader.pos < end) {
         const tag = reader.uint32();
         switch (tag >>> 3) {
@@ -3764,7 +3841,7 @@ export const ShellConfirmation: MessageFns<ShellConfirmation> = {
               break;
             }
 
-            message.command = reader.string();
+            message.detail = reader.string();
             continue;
           }
           case 2: {
@@ -3773,6 +3850,38 @@ export const ShellConfirmation: MessageFns<ShellConfirmation> = {
             }
 
             message.promptId = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.tool = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.title = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.sessionScope = reader.string();
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.destructive = reader.bool();
             continue;
           }
         }
@@ -3787,35 +3896,148 @@ export const ShellConfirmation: MessageFns<ShellConfirmation> = {
     }
   },
 
-  fromJSON(object: any): ShellConfirmation {
+  fromJSON(object: any): ApprovalRequest {
     return {
-      command: isSet(object.command) ? globalThis.String(object.command) : "",
+      detail: isSet(object.detail) ? globalThis.String(object.detail) : "",
       promptId: isSet(object.promptId)
         ? globalThis.String(object.promptId)
         : isSet(object.prompt_id)
         ? globalThis.String(object.prompt_id)
         : "",
+      tool: isSet(object.tool) ? globalThis.String(object.tool) : "",
+      title: isSet(object.title) ? globalThis.String(object.title) : "",
+      sessionScope: isSet(object.sessionScope)
+        ? globalThis.String(object.sessionScope)
+        : isSet(object.session_scope)
+        ? globalThis.String(object.session_scope)
+        : "",
+      destructive: isSet(object.destructive) ? globalThis.Boolean(object.destructive) : false,
     };
   },
 
-  toJSON(message: ShellConfirmation): unknown {
+  toJSON(message: ApprovalRequest): unknown {
     const obj: any = {};
-    if (message.command !== "") {
-      obj.command = message.command;
+    if (message.detail !== "") {
+      obj.detail = message.detail;
     }
     if (message.promptId !== "") {
       obj.promptId = message.promptId;
     }
+    if (message.tool !== "") {
+      obj.tool = message.tool;
+    }
+    if (message.title !== "") {
+      obj.title = message.title;
+    }
+    if (message.sessionScope !== "") {
+      obj.sessionScope = message.sessionScope;
+    }
+    if (message.destructive !== false) {
+      obj.destructive = message.destructive;
+    }
     return obj;
   },
 
-  create<I extends Exact<DeepPartial<ShellConfirmation>, I>>(base?: I): ShellConfirmation {
-    return ShellConfirmation.fromPartial(base ?? ({} as any));
+  create<I extends Exact<DeepPartial<ApprovalRequest>, I>>(base?: I): ApprovalRequest {
+    return ApprovalRequest.fromPartial(base ?? ({} as any));
   },
-  fromPartial<I extends Exact<DeepPartial<ShellConfirmation>, I>>(object: I): ShellConfirmation {
-    const message = createBaseShellConfirmation();
-    message.command = object.command ?? "";
+  fromPartial<I extends Exact<DeepPartial<ApprovalRequest>, I>>(object: I): ApprovalRequest {
+    const message = createBaseApprovalRequest();
+    message.detail = object.detail ?? "";
     message.promptId = object.promptId ?? "";
+    message.tool = object.tool ?? "";
+    message.title = object.title ?? "";
+    message.sessionScope = object.sessionScope ?? "";
+    message.destructive = object.destructive ?? false;
+    return message;
+  },
+};
+
+function createBasePromptResolved(): PromptResolved {
+  return { promptId: "", value: "" };
+}
+
+export const PromptResolved: MessageFns<PromptResolved> = {
+  encode(message: PromptResolved, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.promptId !== "") {
+      writer.uint32(10).string(message.promptId);
+    }
+    if (message.value !== "") {
+      writer.uint32(18).string(message.value);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PromptResolved {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBasePromptResolved();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.promptId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.value = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): PromptResolved {
+    return {
+      promptId: isSet(object.promptId)
+        ? globalThis.String(object.promptId)
+        : isSet(object.prompt_id)
+        ? globalThis.String(object.prompt_id)
+        : "",
+      value: isSet(object.value) ? globalThis.String(object.value) : "",
+    };
+  },
+
+  toJSON(message: PromptResolved): unknown {
+    const obj: any = {};
+    if (message.promptId !== "") {
+      obj.promptId = message.promptId;
+    }
+    if (message.value !== "") {
+      obj.value = message.value;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PromptResolved>, I>>(base?: I): PromptResolved {
+    return PromptResolved.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PromptResolved>, I>>(object: I): PromptResolved {
+    const message = createBasePromptResolved();
+    message.promptId = object.promptId ?? "";
+    message.value = object.value ?? "";
     return message;
   },
 };
@@ -7865,7 +8087,7 @@ export const SessionDefinition = {
       responseStream: false,
       options: {},
     },
-    /** Reply to a ShellConfirmation or UserInputRequest, identified by prompt_id. */
+    /** Reply to an ApprovalRequest or UserInputRequest, identified by prompt_id. */
     respondToPrompt: {
       name: "RespondToPrompt",
       requestType: PromptResponse as typeof PromptResponse,

@@ -500,24 +500,30 @@ async fn stream_resume_after_disconnect_replays_missed_events_with_no_dupes() {
 }
 
 #[tokio::test]
-async fn shell_confirmation_round_trips_via_respond_to_prompt() {
+async fn approval_request_round_trips_via_respond_to_prompt() {
     // Real failure mode: the prompt_id wire translation drops the oneshot
     // sender (so the agent hangs forever) or routes the response to the
-    // wrong session/prompt. End-to-end: agent emits ShellConfirmation, client
+    // wrong session/prompt. End-to-end: agent emits ApprovalRequest, client
     // calls RespondToPrompt, agent's `respond.await` resolves with the value.
     let tmp = tempfile::tempdir().expect("tempdir");
     let backend = ScriptedBackend::new("s4", |_text, tx, _cancel| {
         tokio::spawn(async move {
-            let (otx, orx) = oneshot::channel::<bool>();
+            let (otx, orx) = oneshot::channel();
             let _ = tx
-                .send(CoreEvent::ShellConfirmation {
-                    command: "rm -rf /".into(),
+                .send(CoreEvent::ApprovalRequest {
+                    request: cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "rm -rf build".into(),
+                        session_scope: None,
+                        destructive: true,
+                    },
                     respond: otx,
                 })
                 .await;
             // Wait for the user's reply.
             let approved = match tokio::time::timeout(Duration::from_secs(2), orx).await {
-                Ok(Ok(b)) => b,
+                Ok(Ok(decision)) => decision == cortex::approval::ApprovalDecision::Allow,
                 _ => {
                     let _ = tx.send(CoreEvent::Error("no reply".into())).await;
                     return;
@@ -568,7 +574,9 @@ async fn shell_confirmation_round_trips_via_respond_to_prompt() {
     while let Some(item) = stream.next().await {
         let evt = item.expect("evt");
         match evt.kind {
-            Some(Kind::ShellConfirmation(sc)) => {
+            Some(Kind::ApprovalRequest(sc)) => {
+                assert_eq!(sc.detail, "rm -rf build");
+                assert!(sc.destructive);
                 prompt_id = Some(sc.prompt_id.clone());
                 // Reply "false" → rejected.
                 client
@@ -585,11 +593,124 @@ async fn shell_confirmation_round_trips_via_respond_to_prompt() {
             _ => {}
         }
     }
-    assert!(
-        prompt_id.is_some(),
-        "must have received a ShellConfirmation"
-    );
+    assert!(prompt_id.is_some(), "must have received an ApprovalRequest");
     assert_eq!(tool_result.as_deref(), Some("rejected"));
+}
+
+#[tokio::test]
+async fn a_window_opened_late_gets_the_open_question_and_hears_the_answer() {
+    // Real failure mode: a page reload opens the conversation with its cursor
+    // already past the ApprovalRequest. Without a repeat the turn is parked
+    // on buttons no window shows, and the only way out is to stop it.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = ScriptedBackend::new("s-late", |_text, tx, _cancel| {
+        tokio::spawn(async move {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx
+                .send(CoreEvent::ApprovalRequest {
+                    request: cortex::approval::ApprovalRequest {
+                        tool: "run_shell".into(),
+                        title: "Borg wants to run a command".into(),
+                        detail: "mkdir notes".into(),
+                        session_scope: Some("mkdir commands".into()),
+                        destructive: false,
+                    },
+                    respond: otx,
+                })
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), orx).await;
+            let _ = tx.send(CoreEvent::TurnComplete).await;
+        })
+    });
+    let factory = StubFactory::new(backend);
+    let (socket, _shutdown) = spawn_session_service(tmp.path(), factory).await;
+
+    let mut first = SessionClient::new(uds_channel(socket.clone()).await);
+    let opened = first
+        .open(OpenRequest {
+            resume_id: String::new(),
+            workspace_cwd: String::new(),
+            workspace_root: String::new(),
+            enforce_workspace_root: false,
+            working_dir: String::new(),
+        })
+        .await
+        .expect("open ok")
+        .into_inner();
+    let session_id = opened.session_id.clone();
+    let mut turn = first
+        .send(SendRequest {
+            session_id: session_id.clone(),
+            text: "make a folder".into(),
+            images: Vec::new(),
+            documents: Vec::new(),
+            resume_interrupted: false,
+        })
+        .await
+        .expect("send ok")
+        .into_inner();
+    let asked = loop {
+        let evt = turn.next().await.expect("stream open").expect("evt");
+        if let Some(Kind::ApprovalRequest(request)) = evt.kind {
+            break (evt.event_seq, request.prompt_id);
+        }
+    };
+
+    // A second window attaches with its cursor past the question.
+    let attach = |since| StreamRequest {
+        session_id: session_id.clone(),
+        since_event_seq: since,
+    };
+    let mut second = SessionClient::new(uds_channel(socket).await);
+    let mut late = second
+        .stream(attach(asked.0))
+        .await
+        .expect("stream ok")
+        .into_inner();
+    let repeat = tokio::time::timeout(Duration::from_secs(2), late.next())
+        .await
+        .expect("the open question is sent again")
+        .expect("stream open")
+        .expect("evt");
+    assert_eq!(repeat.event_seq, asked.0, "the same event, not a new one");
+    match repeat.kind {
+        Some(Kind::ApprovalRequest(request)) => {
+            assert_eq!(request.prompt_id, asked.1);
+            assert_eq!(request.detail, "mkdir notes");
+        }
+        other => panic!("expected the approval request, got {other:?}"),
+    }
+
+    // It answers; the window that asked first hears the answer too.
+    second
+        .respond_to_prompt(PromptResponse {
+            session_id: session_id.clone(),
+            prompt_id: asked.1.clone(),
+            value: "always".into(),
+        })
+        .await
+        .expect("respond ok");
+    let mut resolved = None;
+    while let Some(item) = turn.next().await {
+        match item.expect("evt").kind {
+            Some(Kind::PromptResolved(r)) => resolved = Some((r.prompt_id, r.value)),
+            Some(Kind::TurnComplete(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(resolved, Some((asked.1.clone(), "always".to_string())));
+
+    // Answered, it is not offered to the next window.
+    let mut after = second
+        .stream(attach(u64::MAX))
+        .await
+        .expect("stream ok")
+        .into_inner();
+    let nothing = tokio::time::timeout(Duration::from_millis(200), after.next()).await;
+    assert!(
+        nothing.is_err(),
+        "an answered question was sent again: {nothing:?}"
+    );
 }
 
 #[tokio::test]

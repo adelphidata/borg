@@ -57,6 +57,94 @@ fn raw_input_value(args: &str) -> Value {
     serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.to_string()))
 }
 
+const ALLOW_OPTION: &str = "allow";
+const ALLOW_FOR_CHAT_OPTION: &str = "allow_for_chat";
+const DENY_OPTION: &str = "deny";
+
+/// The `session/request_permission` params for an action Borg will not
+/// take without the person's say. The action is shown as a tool call of its
+/// own: the question comes before the tool starts, so the editor has not
+/// seen the call it is about yet.
+pub(super) fn permission_request(
+    session_id: &str,
+    tool_call_id: &str,
+    request: &cortex::approval::ApprovalRequest,
+) -> Value {
+    let mut options = vec![json!({
+        "optionId": ALLOW_OPTION,
+        "name": "Allow",
+        "kind": "allow_once",
+    })];
+    if let Some(scope) = &request.session_scope {
+        options.push(json!({
+            "optionId": ALLOW_FOR_CHAT_OPTION,
+            "name": format!("Allow {scope} in this chat"),
+            "kind": "allow_always",
+        }));
+    }
+    options.push(json!({
+        "optionId": DENY_OPTION,
+        "name": "Deny",
+        "kind": "reject_once",
+    }));
+    let mut shown = request.detail.clone();
+    if request.destructive {
+        if !shown.is_empty() {
+            shown.push_str("\n\n");
+        }
+        shown.push_str("This may be hard to undo.");
+    }
+    json!({
+        "sessionId": session_id,
+        "toolCall": {
+            "toolCallId": tool_call_id,
+            "title": request.title,
+            "kind": tool_kind_for(&request.tool),
+            "status": "pending",
+            "content": tool_text_content(&shown),
+        },
+        "options": options,
+    })
+}
+
+/// What the editor's answer to a permission request decides. A prompt the
+/// editor closed without a choice, or a choice this side never offered,
+/// allows nothing.
+pub(super) fn permission_decision(response: &Value) -> cortex::approval::ApprovalDecision {
+    use cortex::approval::ApprovalDecision;
+    let outcome = &response["outcome"];
+    if outcome["outcome"] != json!("selected") {
+        return ApprovalDecision::Deny;
+    }
+    match outcome["optionId"].as_str() {
+        Some(ALLOW_OPTION) => ApprovalDecision::Allow,
+        Some(ALLOW_FOR_CHAT_OPTION) => ApprovalDecision::AllowForSession,
+        _ => ApprovalDecision::Deny,
+    }
+}
+
+/// Close the tool call a permission request opened, so it does not sit in
+/// the editor as running after the person has answered.
+pub(super) fn permission_settled(
+    session_id: &str,
+    tool_call_id: &str,
+    decision: cortex::approval::ApprovalDecision,
+) -> Value {
+    use cortex::approval::ApprovalDecision;
+    let allowed = matches!(
+        decision,
+        ApprovalDecision::Allow | ApprovalDecision::AllowForSession
+    );
+    json!({
+        "sessionId": session_id,
+        "update": {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tool_call_id,
+            "status": if allowed { "completed" } else { "failed" },
+        }
+    })
+}
+
 pub(super) fn event_to_update(event: &AgentEvent, session_id: &str) -> Option<Value> {
     match event {
         AgentEvent::TextDelta(text) => Some(json!({

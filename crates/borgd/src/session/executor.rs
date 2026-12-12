@@ -277,7 +277,7 @@ impl DaemonSessionExecutor {
             host.pin_next_turn(pin);
         }
         // Subscribe BEFORE start_turn so we can't miss the first event.
-        let mut sub = host.subscribe();
+        let sub = host.subscribe();
         let (cancel, baseline) = host.start_turn(turn.text, turn.images, None, None).await;
         let (tx, rx) = mpsc::channel::<AgentEvent>(64);
 
@@ -295,31 +295,7 @@ impl DaemonSessionExecutor {
         // `collect_agent_response` loop can wind down cleanly. Watching
         // `cancel` ourselves would race against that final event and
         // deliver an empty / partial response.
-        tokio::spawn(async move {
-            loop {
-                match sub.recv().await {
-                    Ok(pb) => {
-                        if pb.event_seq <= baseline {
-                            continue;
-                        }
-                        let is_terminal = convert::is_terminal(&pb);
-                        if let Some(core_evt) = convert::from_proto(pb) {
-                            if tx.send(core_evt).await.is_err() {
-                                break;
-                            }
-                        }
-                        if is_terminal {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "executor bridge lagged on broadcast channel");
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        tokio::spawn(bridge_turn(host, sub, baseline, tx));
 
         Ok((rx, cancel))
     }
@@ -330,6 +306,66 @@ impl DaemonSessionExecutor {
         self.registry
             .peek(session_key)
             .map_or(0, |host| host.subscriber_count())
+    }
+}
+
+/// Forwards one turn's events from `host` to the surface that started it,
+/// until the turn ends or that surface stops listening.
+pub(super) async fn bridge_turn(
+    host: SessionHost,
+    mut sub: broadcast::Receiver<protocols::session::AgentEvent>,
+    baseline: u64,
+    tx: mpsc::Sender<AgentEvent>,
+) {
+    loop {
+        match sub.recv().await {
+            Ok(pb) => {
+                if pb.event_seq <= baseline {
+                    continue;
+                }
+                answer_approval_nobody_can_see(&host, &pb);
+                let is_terminal = convert::is_terminal(&pb);
+                if let Some(core_evt) = convert::from_proto(pb) {
+                    if tx.send(core_evt).await.is_err() {
+                        break;
+                    }
+                }
+                if is_terminal {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!(skipped = n, "executor bridge lagged on broadcast channel");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// The surfaces that start a turn here cannot show an approval card: a
+/// channel has no buttons and a scheduled run has no reader. When no window
+/// has the conversation open either, the question is answered "nobody here"
+/// at once. The agent skips that one action and says so in its reply; left
+/// open, the turn would sit until a timeout ended it with no reply at all.
+///
+/// The bridge's own subscription is the one watcher that is always there.
+fn answer_approval_nobody_can_see(host: &SessionHost, event: &protocols::session::AgentEvent) {
+    use protocols::session::agent_event::Kind;
+    let Some(Kind::ApprovalRequest(request)) = &event.kind else {
+        return;
+    };
+    if host.subscriber_count() > 1 {
+        return;
+    }
+    let nobody = cortex::approval::ApprovalDecision::Unavailable.as_wire();
+    match host.respond_to_prompt(&request.prompt_id, nobody) {
+        Ok(()) => tracing::info!(
+            tool = %request.tool,
+            "approval unavailable: no window has this conversation open"
+        ),
+        // Answered or retired in the meantime; the turn is not waiting on it.
+        Err(e) => tracing::debug!("approval not answered for an unwatched turn: {e:#}"),
     }
 }
 

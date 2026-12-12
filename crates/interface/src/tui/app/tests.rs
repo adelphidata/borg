@@ -3404,3 +3404,621 @@ fn mode_usage_lists_only_modes_that_mode_accepts() {
         );
     }
 }
+
+// Approval questions: the card, the keys that answer it, and what the turn
+// is told.
+
+fn approval_request(scope: Option<&str>, destructive: bool) -> cortex::approval::ApprovalRequest {
+    cortex::approval::ApprovalRequest {
+        tool: "run_shell".into(),
+        title: "Borg wants to run a command".into(),
+        detail: "cargo test -p cortex".into(),
+        session_scope: scope.map(str::to_string),
+        destructive,
+    }
+}
+
+/// Put a question on screen and return the end the turn is waiting on.
+fn ask_for_approval(
+    app: &mut App<'static>,
+    scope: Option<&str>,
+) -> oneshot::Receiver<cortex::approval::ApprovalDecision> {
+    let (respond, answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: approval_request(scope, false),
+        respond,
+    });
+    answer
+}
+
+/// Let the pause before a question takes keys run out.
+fn read_the_question(app: &mut App<'static>) {
+    if let AppState::AwaitingApproval { answerable_at, .. } = &mut app.state {
+        *answerable_at = Instant::now();
+    }
+}
+
+/// Let a pressed answer key stand: no second letter followed it.
+fn let_the_answer_stand(app: &mut App<'static>) {
+    if let AppState::AwaitingApproval {
+        choice: Some(choice),
+        ..
+    } = &mut app.state
+    {
+        choice.settles_at = Instant::now();
+    }
+    app.tick_approval();
+}
+
+/// Press one key at an open question and let it stand.
+fn answer_with(app: &mut App<'static>, code: KeyCode) {
+    app.handle_key(key(code)).unwrap();
+    let_the_answer_stand(app);
+}
+
+/// Type the way a person does: too slowly to be taken for a paste.
+fn type_slowly(app: &mut App<'static>, text: &str) {
+    for c in text.chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    app.tick_paste_burst();
+}
+
+#[test]
+fn a_key_that_arrives_with_the_question_does_not_answer_it() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    // The second `y` of a double press meant for the question before.
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    assert!(
+        answer.try_recv().is_err(),
+        "an unread question was answered"
+    );
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    read_the_question(&mut app);
+    answer_with(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+}
+
+fn last_cell_text(app: &App<'static>) -> String {
+    flatten(&app.cells.last().expect("a cell").render(80, None))
+}
+
+/// What the terminal shows below its scrollback, drawn the way the event
+/// loop draws it: settled cells leave first, then the viewport is sized.
+fn screen(app: &mut App<'static>, width: u16, height: u16) -> String {
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::{Rect, Size};
+    app.flush_stable_cells(width);
+    let rows = app.compute_viewport_height(Size::new(width, height));
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, rows));
+    {
+        let mut frame = crate::tui::custom_terminal::Frame::__test_new(&mut buffer);
+        app.render_viewport(&mut frame);
+    }
+    (0..rows)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn an_approval_question_shows_the_action_and_the_keys_that_answer_it() {
+    let mut app = make_app();
+    let _answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("cargo test -p cortex"), "{text}");
+    assert!(text.contains("y allow"), "{text}");
+    assert!(
+        text.contains("a allow cargo test commands in this chat"),
+        "{text}"
+    );
+    assert!(text.contains("n deny"), "{text}");
+}
+
+#[test]
+fn what_the_reply_said_before_asking_does_not_push_the_question_off_screen() {
+    let mut app = make_app();
+    app.process_agent_event(AgentEvent::ThinkingDelta("weighing it\n".repeat(8)));
+    app.process_agent_event(AgentEvent::TextDelta(
+        "First I will say what I am about to do.\n".repeat(8),
+    ));
+    let _answer = ask_for_approval(&mut app, Some("cargo test commands"));
+
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("cargo test -p cortex"), "{text}");
+    assert!(
+        text.contains("a allow cargo test commands in this chat"),
+        "{text}"
+    );
+    // The reply is above, in the terminal's own scrollback.
+    assert!(!text.contains("First I will say"), "{text}");
+    assert!(!text.contains("weighing it"), "{text}");
+}
+
+#[test]
+fn a_question_with_a_long_action_gets_the_rows_to_show_it() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    let detail: Vec<String> = (1..=20).map(|n| format!("Edit src/file{n}.rs")).collect();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.join("\n"),
+            ..approval_request(Some("file changes"), false)
+        },
+        respond,
+    });
+
+    let text = screen(&mut app, 80, 30);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("Edit src/file1.rs"), "{text}");
+    assert!(text.contains("Edit src/file20.rs"), "{text}");
+    assert!(!text.contains("more lines"), "{text}");
+    assert!(text.contains("a allow file changes in this chat"), "{text}");
+}
+
+#[test]
+fn a_question_on_a_short_terminal_keeps_the_composer_and_the_keys_row() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    let detail: Vec<String> = (1..=20).map(|n| format!("Edit src/file{n}.rs")).collect();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.join("\n"),
+            ..approval_request(None, false)
+        },
+        respond,
+    });
+
+    // Too short for the whole card. The rows under it still say a question
+    // is waiting, which keys answer it, and that there is more to read.
+    let text = screen(&mut app, 80, 10);
+    assert_eq!(text.lines().count(), 10, "{text}");
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+    assert!(text.contains("Edit src/file1.rs"), "{text}");
+    assert!(!text.contains("Edit src/file20.rs"), "{text}");
+    assert!(
+        text.contains("↓ to read the rest, then press y or n"),
+        "{text}"
+    );
+    assert!(text.contains("y to allow"), "{text}");
+
+    // Scrolling brings the end of the action, and the card's last line, up.
+    read_the_question(&mut app);
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::PageDown)).unwrap();
+        screen(&mut app, 80, 10);
+    }
+    let text = screen(&mut app, 80, 10);
+    assert!(text.contains("Edit src/file20.rs"), "{text}");
+    assert!(text.contains("y allow"), "{text}");
+    assert!(text.contains("— press y or n"), "{text}");
+    assert!(
+        matches!(app.state, AppState::AwaitingApproval { .. }),
+        "scrolling answers nothing"
+    );
+
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_key(key(KeyCode::PageUp)).unwrap();
+    let text = screen(&mut app, 80, 10);
+    assert!(text.contains("Borg wants to run a command"), "{text}");
+}
+
+#[test]
+fn a_question_about_something_destructive_says_so_until_it_is_answered() {
+    let mut app = make_app();
+    let (respond, _answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: approval_request(None, true),
+        respond,
+    });
+    assert!(
+        last_cell_text(&app).contains("This may be hard to undo."),
+        "{}",
+        last_cell_text(&app)
+    );
+
+    read_the_question(&mut app);
+    answer_with(&mut app, KeyCode::Char('n'));
+    assert!(
+        !last_cell_text(&app).contains("hard to undo"),
+        "{}",
+        last_cell_text(&app)
+    );
+}
+
+#[test]
+fn each_answer_key_tells_the_turn_and_the_card_what_was_decided() {
+    use cortex::approval::ApprovalDecision;
+    for (code, decision, shown) in [
+        (KeyCode::Char('y'), ApprovalDecision::Allow, "Allowed"),
+        (
+            KeyCode::Char('a'),
+            ApprovalDecision::AllowForSession,
+            "Allowed, and cargo test commands for the rest of this chat",
+        ),
+        (KeyCode::Char('n'), ApprovalDecision::Deny, "Denied"),
+        (KeyCode::Esc, ApprovalDecision::Deny, "Denied"),
+    ] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+        read_the_question(&mut app);
+        answer_with(&mut app, code);
+        assert_eq!(answer.try_recv().ok(), Some(decision), "{code:?}");
+        // The turn is still running on the other side.
+        assert!(matches!(app.state, AppState::Streaming { .. }), "{code:?}");
+        let text = last_cell_text(&app);
+        assert!(text.contains(shown), "{code:?}: {text}");
+        assert!(
+            !text.contains("n deny"),
+            "{code:?}: keys still shown: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_action_asked_about_every_time_offers_no_standing_answer() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    read_the_question(&mut app);
+    assert!(!last_cell_text(&app).contains("in this chat"));
+    // `a` is no answer here. It is a letter, and starts a message.
+    answer_with(&mut app, KeyCode::Char('a'));
+    assert!(answer.try_recv().is_err(), "`a` answered");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert_eq!(app.composer.text(), "a");
+    app.handle_key(key(KeyCode::Backspace)).unwrap();
+    // Enter on its own answers nothing.
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    assert!(answer.try_recv().is_err(), "Enter answered");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    answer_with(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+}
+
+#[test]
+fn an_open_question_shows_its_whole_action_and_an_answered_one_keeps_the_head() {
+    let mut request = approval_request(None, true);
+    request.detail = (1..=30)
+        .map(|n| format!("Delete file{n}.txt"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let open = HistoryCell::Approval {
+        request: request.clone(),
+        status: crate::tui::history::ApprovalStatus::Pending,
+    };
+    let text = flatten(&open.render(80, None));
+    assert!(text.contains("Delete file30.txt"), "{text}");
+    assert!(!text.contains("more lines"), "{text}");
+
+    let answered = HistoryCell::Approval {
+        request,
+        status: crate::tui::history::ApprovalStatus::Denied,
+    };
+    let text = flatten(&answered.render(80, None));
+    assert!(text.contains("Delete file12.txt"), "{text}");
+    assert!(!text.contains("Delete file13.txt"), "{text}");
+    assert!(text.contains("… 18 more lines"), "{text}");
+}
+
+/// Every approval card still in the view, as (action, what it says below).
+fn cards(app: &App<'static>) -> Vec<(String, String)> {
+    app.cells
+        .iter()
+        .filter_map(|cell| match cell {
+            HistoryCell::Approval { request, .. } => {
+                let text = flatten(&cell.render(80, None));
+                let last = text.lines().last().unwrap_or_default().trim().to_string();
+                Some((request.detail.clone(), last))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn ask_about(
+    app: &mut App<'static>,
+    detail: &str,
+) -> oneshot::Receiver<cortex::approval::ApprovalDecision> {
+    let (respond, answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::ApprovalRequest {
+        request: cortex::approval::ApprovalRequest {
+            detail: detail.to_string(),
+            ..approval_request(None, false)
+        },
+        respond,
+    });
+    answer
+}
+
+#[test]
+fn a_second_question_waits_its_turn_instead_of_replacing_the_first() {
+    use cortex::approval::ApprovalDecision;
+    let mut app = make_app();
+    let mut first = ask_about(&mut app, "touch one");
+    let mut second = ask_about(&mut app, "touch two");
+    // Replaced, the first's answer channel would be dropped, which the
+    // daemon reads as "nobody is here".
+    assert!(matches!(
+        first.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(screen(&mut app, 100, 24).contains("(1 more waiting)"));
+
+    read_the_question(&mut app);
+    answer_with(&mut app, KeyCode::Char('y'));
+    assert_eq!(first.try_recv().ok(), Some(ApprovalDecision::Allow));
+    assert!(
+        matches!(app.state, AppState::AwaitingApproval { .. }),
+        "the second question is now the one on screen"
+    );
+    // The `y` that answered the first cannot also answer the second.
+    answer_with(&mut app, KeyCode::Char('y'));
+    assert!(second.try_recv().is_err());
+
+    read_the_question(&mut app);
+    answer_with(&mut app, KeyCode::Char('n'));
+    assert_eq!(second.try_recv().ok(), Some(ApprovalDecision::Deny));
+    assert!(matches!(app.state, AppState::Streaming { .. }));
+    assert_eq!(
+        cards(&app),
+        [
+            ("touch one".to_string(), "Allowed".to_string()),
+            ("touch two".to_string(), "Denied".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn an_answer_given_in_another_window_settles_the_card_here() {
+    let mut app = make_app();
+    let answer = ask_about(&mut app, "touch one");
+    // The other window's answer reaches the daemon, which retires this
+    // window's end of the question and then says how it was answered.
+    drop(answer);
+    app.process_agent_event(AgentEvent::SystemNotice {
+        category: super::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+        text: "always".to_string(),
+    });
+
+    assert!(
+        matches!(app.state, AppState::Streaming { .. }),
+        "the keys are the composer's again"
+    );
+    assert_eq!(
+        cards(&app),
+        [("touch one".to_string(), "Allowed".to_string())]
+    );
+    assert!(
+        !app.cells
+            .iter()
+            .any(|c| matches!(c, HistoryCell::System { .. })),
+        "the notice is not shown as a message"
+    );
+}
+
+#[test]
+fn an_answer_elsewhere_to_a_waiting_question_leaves_the_one_on_screen() {
+    let mut app = make_app();
+    let mut first = ask_about(&mut app, "touch one");
+    let second = ask_about(&mut app, "touch two");
+    drop(second);
+    app.process_agent_event(AgentEvent::SystemNotice {
+        category: super::PROMPT_ANSWERED_ELSEWHERE.to_string(),
+        text: "false".to_string(),
+    });
+
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert!(app.queued_approvals.is_empty());
+    let shown = cards(&app);
+    assert_eq!(shown[1], ("touch two".to_string(), "Denied".to_string()));
+    assert!(shown[0].1.contains("y allow"), "{shown:?}");
+
+    read_the_question(&mut app);
+    answer_with(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        first.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+    assert!(matches!(app.state, AppState::Streaming { .. }));
+}
+
+#[test]
+fn a_turn_that_ends_with_a_question_open_retires_the_card() {
+    for end in [
+        AgentEvent::TurnComplete,
+        AgentEvent::Error("cancelled".into()),
+    ] {
+        let mut app = make_app();
+        let _first = ask_about(&mut app, "touch one");
+        let _second = ask_about(&mut app, "touch two");
+        app.process_agent_event(end);
+
+        assert!(!matches!(app.state, AppState::AwaitingApproval { .. }));
+        assert!(app.queued_approvals.is_empty());
+        for (action, says) in cards(&app) {
+            assert_eq!(says, "Not answered", "{action}");
+        }
+    }
+}
+
+#[test]
+fn letters_of_a_message_being_typed_do_not_answer_the_question() {
+    let mut app = make_app();
+    app.enter_streaming();
+    // Typing a steer when the card comes up.
+    for c in "wai".chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    read_the_question(&mut app);
+    for c in "t, any".chars() {
+        app.handle_key(key(KeyCode::Char(c))).unwrap();
+    }
+    assert!(answer.try_recv().is_err(), "the draft's letters answered");
+    // Keys this close together are held as a possible paste until they stop.
+    std::thread::sleep(std::time::Duration::from_millis(70));
+    app.tick_paste_burst();
+    assert_eq!(app.composer.text(), "wait, any");
+    assert!(
+        screen(&mut app, 100, 24).contains("send or clear your message, then press y, a or n"),
+        "{}",
+        screen(&mut app, 100, 24)
+    );
+
+    // Esc is the one key that is the question's even with a draft: it refuses.
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Deny)
+    );
+}
+
+#[test]
+fn keys_typed_as_the_question_appears_keep_it_unanswerable_until_a_pause() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    let AppState::AwaitingApproval { answerable_at, .. } = &app.state else {
+        panic!("asking");
+    };
+    let first_deadline = *answerable_at;
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    app.handle_key(key(KeyCode::Char('a'))).unwrap();
+    assert!(answer.try_recv().is_err());
+    let AppState::AwaitingApproval { answerable_at, .. } = &app.state else {
+        panic!("still asking");
+    };
+    assert!(*answerable_at > first_deadline, "the wait starts again");
+}
+
+#[test]
+fn editing_chords_are_not_answers() {
+    use crossterm::event::KeyModifiers;
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    read_the_question(&mut app);
+    for c in ['a', 'y', 'n'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT))
+            .unwrap();
+    }
+    assert!(answer.try_recv().is_err());
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT))
+        .unwrap();
+    let_the_answer_stand(&mut app);
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(cortex::approval::ApprovalDecision::Allow)
+    );
+}
+
+/// Found by typing at a live question: "wait any" dropped its `w` and took
+/// its `a` as "allow touch commands in this chat", and the command ran.
+#[test]
+fn a_sentence_started_at_an_open_question_is_a_message_not_an_answer() {
+    for sentence in ["wait any", "actually no", "you should not", "no, use mv"] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, Some("touch commands"));
+        read_the_question(&mut app);
+        type_slowly(&mut app, sentence);
+        let_the_answer_stand(&mut app);
+        assert!(answer.try_recv().is_err(), "{sentence:?} answered");
+        assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+        assert_eq!(app.composer.text(), sentence);
+    }
+}
+
+#[test]
+fn an_answer_key_counts_once_no_second_letter_follows_it() {
+    use cortex::approval::ApprovalDecision;
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("touch commands"));
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('a'))).unwrap();
+    app.tick_approval();
+    assert!(
+        answer.try_recv().is_err(),
+        "answered before the wait was over"
+    );
+    assert!(app.composer.text().is_empty());
+
+    let_the_answer_stand(&mut app);
+    assert_eq!(
+        answer.try_recv().ok(),
+        Some(ApprovalDecision::AllowForSession)
+    );
+}
+
+#[test]
+fn enter_or_the_same_key_again_answers_without_the_wait() {
+    use cortex::approval::ApprovalDecision;
+    for (second, decision) in [
+        (KeyCode::Enter, ApprovalDecision::Allow),
+        (KeyCode::Char('y'), ApprovalDecision::Allow),
+    ] {
+        let mut app = make_app();
+        let mut answer = ask_for_approval(&mut app, None);
+        read_the_question(&mut app);
+        app.handle_key(key(KeyCode::Char('y'))).unwrap();
+        app.handle_key(key(second)).unwrap();
+        assert_eq!(answer.try_recv().ok(), Some(decision), "{second:?}");
+        assert!(app.composer.text().is_empty(), "{second:?}");
+    }
+    // Esc refuses even after an allow key was pressed.
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, None);
+    read_the_question(&mut app);
+    app.handle_key(key(KeyCode::Char('y'))).unwrap();
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    assert_eq!(answer.try_recv().ok(), Some(ApprovalDecision::Deny));
+}
+
+#[test]
+fn an_answer_typed_as_a_word_and_sent_answers_the_question() {
+    use cortex::approval::ApprovalDecision;
+    for (word, scope, decision) in [
+        ("yes", None, Some(ApprovalDecision::Allow)),
+        ("No", None, Some(ApprovalDecision::Deny)),
+        (
+            "always",
+            Some("touch commands"),
+            Some(ApprovalDecision::AllowForSession),
+        ),
+        // Not offered for this action, so it is not an answer to it.
+        ("always", None, None),
+    ] {
+        let mut app = make_app();
+        app.enter_streaming();
+        let mut answer = ask_for_approval(&mut app, scope);
+        read_the_question(&mut app);
+        type_slowly(&mut app, word);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(answer.try_recv().ok(), decision, "{word:?} {scope:?}");
+        if decision.is_some() {
+            assert!(
+                app.composer.text().is_empty(),
+                "{word:?} was left in the box"
+            );
+        }
+    }
+}

@@ -1982,8 +1982,8 @@ mod tests {
 
         while let Ok(event) = event_rx.try_recv() {
             assert!(
-                !matches!(event, AgentEvent::ShellConfirmation { .. }),
-                "run_shell must not emit shell confirmations"
+                !matches!(event, AgentEvent::ApprovalRequest { .. }),
+                "the handler runs what it is given; asking is the agent loop's job"
             );
         }
     }

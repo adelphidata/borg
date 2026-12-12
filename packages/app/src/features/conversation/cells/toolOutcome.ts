@@ -10,6 +10,8 @@
  * The cancel marker only reaches a row from history, and only for a call that
  * never ran: the daemon stores it but sends no live result for it. Live, the
  * "Stopped" notice comes from the conversation's cancel flag, not from this text.
+ * The same goes for a call that was not approved: live, its card says how it
+ * was answered; reloaded, the stored result is all that is left of it.
  *
  * Output on stderr is deliberately not the signal. Plenty of healthy commands
  * write progress there, and a transcript of red rows that all succeeded teaches
@@ -45,9 +47,31 @@ const FAILURE_PREFIXES = [
   "[tool call failed — worker panicked]",
 ];
 
-/** True for a call the user stopped before it produced a result. */
+/**
+ * How the daemon's results for a call that needed approval and did not get it
+ * open (`DENIED_BY_USER` and `APPROVAL_UNAVAILABLE` in cortex's `approval.rs`),
+ * and what the row says in their place. The rest of each is advice to the
+ * model.
+ */
+const NOT_APPROVED: [opening: string, label: string][] = [
+  ["The user declined this action", "Denied"],
+  ["This action needs the user's approval and nobody can give it here", "Needed approval"],
+];
+
+/**
+ * What to show for a call that never ran, in place of the record the daemon
+ * keeps for the model. `undefined` for a call that ran, or is still running.
+ */
+export function notRunLabel(cell: ToolOutcomeInput): string | undefined {
+  if (!cell.done) return undefined;
+  const output = cell.output.trim();
+  if (output === TOOL_CANCELLED_MARKER) return "Stopped";
+  return NOT_APPROVED.find(([opening]) => output.startsWith(opening))?.[1];
+}
+
+/** True for a call that never ran: stopped, declined, or with nobody to approve it. */
 export function toolStopped(cell: ToolOutcomeInput): boolean {
-  return cell.done && cell.output.trim() === TOOL_CANCELLED_MARKER;
+  return notRunLabel(cell) !== undefined;
 }
 
 /**
