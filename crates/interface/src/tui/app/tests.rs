@@ -1974,10 +1974,15 @@ fn uninstall_shows_warning_and_enters_confirming_state() {
     let action = app.handle_submit("/uninstall").unwrap();
     assert!(matches!(action, AppAction::Continue));
     assert!(matches!(app.state, AppState::ConfirmingUninstall));
-    assert!(app
-        .cells
-        .iter()
-        .any(|c| matches!(c, HistoryCell::System { text } if text.contains("WARNING"))));
+    // It names the folder that will really be deleted, which BORG_HOME moves.
+    let dir = cortex::config::Config::data_dir()
+        .unwrap()
+        .display()
+        .to_string();
+    assert!(app.cells.iter().any(|c| matches!(
+        c,
+        HistoryCell::System { text } if text.contains("WARNING") && text.contains(&dir)
+    )));
 }
 
 #[test]
