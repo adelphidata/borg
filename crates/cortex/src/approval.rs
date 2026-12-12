@@ -147,11 +147,13 @@ pub(crate) fn required(
     if INTERNAL_TOOLS.contains(&name) {
         return None;
     }
-    let args: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    let args = parse_args(raw_args);
     if name == tn::RUN_SHELL {
         return shell_approval(&args, grants);
     }
-    if !crate::agent::is_mutating_tool_call(name, raw_args) || is_read_action(name, &args) {
+    // Judged from the arguments as the executor will read them.
+    let unwrapped = args.to_string();
+    if !crate::agent::is_mutating_tool_call(name, &unwrapped) || is_read_action(name, &args) {
         return None;
     }
     let patch = PATCH_TOOLS.contains(&name).then(|| patch_changes(&args));
@@ -162,13 +164,17 @@ pub(crate) fn required(
         Some(None) => return None,
         None => (tool_detail(&args, raw_args), false),
     };
+    let detail = match patch_target(name, &args) {
+        Some(target) => format!("{detail}\n(in Borg's {target})"),
+        None => detail,
+    };
     // A patch that deletes a file is as final as `rm`: asked about every
     // time, whatever was allowed for the chat.
     let destructive = deletes;
     let (class, scope) = if destructive {
         (None, None)
     } else {
-        tool_class(name)
+        tool_class(name, &args)
     };
     if class.is_some_and(|c| grants.classes.contains(c)) {
         return None;
@@ -176,13 +182,39 @@ pub(crate) fn required(
     Some(PendingApproval {
         request: ApprovalRequest {
             tool: name.to_string(),
-            title: tool_title(name),
+            title: tool_title(name, &args),
             detail,
             session_scope: scope,
             destructive,
         },
         grant: class.map(|c| Grant::Class(c.to_string())),
     })
+}
+
+/// The arguments as the executor reads them. Some models send the whole
+/// object encoded a second time, as a JSON string; the executor unwraps that
+/// and runs the call, so judging the string would judge nothing.
+fn parse_args(raw_args: &str) -> Value {
+    match serde_json::from_str(raw_args) {
+        Ok(Value::String(inner)) => match serde_json::from_str(&inner) {
+            Ok(object @ Value::Object(_)) => object,
+            _ => Value::String(inner),
+        },
+        Ok(value) => value,
+        Err(_) => Value::Null,
+    }
+}
+
+/// Where an `apply_patch` call lands when it is not the working folder:
+/// `skills` or `channels`, Borg's own folders of things it can run.
+fn patch_target<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
+    if name != tn::APPLY_PATCH {
+        return None;
+    }
+    match args.get("target").and_then(Value::as_str) {
+        Some(target @ ("skills" | "channels")) => Some(target),
+        _ => None,
+    }
 }
 
 /// Tools whose `patch` argument goes to the patch applicator.
@@ -229,22 +261,38 @@ fn is_read_action(name: &str, args: &Value) -> bool {
             matches!(action, "list" | "get" | "runs")
         }
         tn::PHONE_CALL => matches!(action, "status" | "hang_up"),
-        tn::BROWSER => !matches!(
-            action,
-            "click" | "type" | "fill" | "select" | "press" | "drag" | "upload" | "evaluate_js"
-        ),
+        // The actions that look or move around. Anything else acts on the
+        // page, and an action added later asks until it is listed here.
+        tn::BROWSER => match action {
+            "navigate" | "new_tab" | "screenshot" | "get_text" | "hover" | "resize"
+            | "list_tabs" | "switch_tab" | "close_tab" | "get_console_logs" | "back"
+            | "forward" | "scroll" | "snapshot" | "get_images" => true,
+            // Waiting on a JavaScript condition runs that JavaScript in the page.
+            "wait" => args.get("condition").and_then(Value::as_str) != Some("js"),
+            _ => false,
+        },
         _ => false,
     }
 }
 
 /// The grant class a tool belongs to and the phrase that names it. A tool with
 /// no class is asked about every time.
-fn tool_class(name: &str) -> (Option<&str>, Option<String>) {
+fn tool_class<'a>(name: &'a str, args: &Value) -> (Option<&'a str>, Option<String>) {
     match name {
+        // A skill or a channel is something Borg can run later. Allowing
+        // file changes in the working folder does not cover writing one.
+        tn::APPLY_PATCH if patch_target(name, args).is_some() => (None, None),
         tn::APPLY_PATCH => (Some("edit"), Some("file changes".into())),
         tn::APPLY_SKILL_PATCH | tn::CREATE_CHANNEL => (None, None),
         tn::BROWSER => (Some("browser"), Some("browser actions".into())),
         tn::COMPUTER_USE => (Some("computer"), Some("control of this computer".into())),
+        // A job that runs a shell command, and running any job now, do what
+        // a command does without passing through the command check.
+        tn::SCHEDULE | tn::MANAGE_TASKS | tn::MANAGE_CRON
+            if schedule_runs_something(name, args) =>
+        {
+            (None, None)
+        }
         tn::SCHEDULE | tn::MANAGE_TASKS | tn::MANAGE_CRON => {
             (Some("schedule"), Some("schedule changes".into()))
         }
@@ -254,14 +302,25 @@ fn tool_class(name: &str) -> (Option<&str>, Option<String>) {
     }
 }
 
+fn schedule_runs_something(name: &str, args: &Value) -> bool {
+    name == tn::MANAGE_CRON
+        || args.get("action").and_then(Value::as_str) == Some("run_now")
+        || args.get("type").and_then(Value::as_str) == Some("command")
+        || args.get("command").is_some()
+}
+
 /// A tool name a person can read: `mcp_jira_create_issue` → "jira create issue".
 fn display_name(name: &str) -> String {
     name.strip_prefix("mcp_").unwrap_or(name).replace('_', " ")
 }
 
-fn tool_title(name: &str) -> String {
+fn tool_title(name: &str, args: &Value) -> String {
     match name {
-        tn::APPLY_PATCH => "Borg wants to change files".into(),
+        tn::APPLY_PATCH => match patch_target(name, args) {
+            Some("skills") => "Borg wants to change a skill".into(),
+            Some(_) => "Borg wants to add a channel".into(),
+            None => "Borg wants to change files".into(),
+        },
         tn::APPLY_SKILL_PATCH => "Borg wants to change a skill".into(),
         tn::CREATE_CHANNEL => "Borg wants to add a channel".into(),
         tn::BROWSER => "Borg wants to act in the browser".into(),
@@ -275,22 +334,29 @@ fn tool_title(name: &str) -> String {
     }
 }
 
-/// Longest detail shown for a call that is not a shell command or a patch.
+/// Longest detail shown for a call whose arguments are not an object.
 const MAX_DETAIL_CHARS: usize = 600;
+/// Longest single argument shown. Each is cut on its own, so one long value
+/// (a file's content) cannot push the ones that say where it goes off the card.
+const MAX_VALUE_CHARS: usize = 300;
 
 fn tool_detail(args: &Value, raw_args: &str) -> String {
+    #[allow(clippy::let_and_return)]
     let text = match args {
         Value::Object(map) => map
             .iter()
-            .map(|(key, value)| match value {
-                Value::String(s) => format!("{key}: {s}"),
-                other => format!("{key}: {other}"),
+            .map(|(key, value)| {
+                let shown = match value {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("{key}: {}", cut(&shown, MAX_VALUE_CHARS))
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        _ => raw_args.to_string(),
+        _ => cut(raw_args, MAX_DETAIL_CHARS),
     };
-    cut(&text, MAX_DETAIL_CHARS)
+    text
 }
 
 fn cut(text: &str, max_chars: usize) -> String {
@@ -306,52 +372,30 @@ fn cut(text: &str, max_chars: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn shell_approval(args: &Value, grants: &SessionGrants) -> Option<PendingApproval> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("run");
-    let ask = |title: &str, detail: String, scope, destructive, grant| {
-        Some(PendingApproval {
-            request: ApprovalRequest {
-                tool: tn::RUN_SHELL.to_string(),
-                title: title.to_string(),
-                detail,
-                session_scope: scope,
-                destructive,
-            },
-            grant,
-        })
-    };
-    match action {
-        // Reading output and stopping a program the person already allowed.
-        "poll" | "kill" => None,
-        "write_stdin" => {
-            if grants.classes.contains("stdin") {
-                return None;
-            }
-            let stdin = args.get("stdin").and_then(Value::as_str).unwrap_or("");
-            ask(
-                "Borg wants to type into a running program",
-                cut(stdin.trim_end(), MAX_DETAIL_CHARS),
-                Some("input to running programs".into()),
-                false,
-                Some(Grant::Class("stdin".into())),
-            )
-        }
-        _ => {
-            let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let verdict = judge_command(command, grants);
-            if verdict.asks.is_empty() && !verdict.unreadable {
-                return None;
-            }
-            let prefixes = verdict.grantable_prefixes();
-            let scope = prefixes.as_deref().map(scope_label);
-            ask(
-                "Borg wants to run a command",
-                command.to_string(),
-                scope,
-                verdict.destructive,
-                prefixes.map(Grant::Shell),
-            )
-        }
+    // The executor reads `command`, `workdir`, `tty` and `timeout_ms` and
+    // nothing else, so a call is judged by its command whatever other fields
+    // say it is. One with no command does not parse and never runs.
+    let command = args.get("command").and_then(Value::as_str)?;
+    let verdict = judge_command(command, grants);
+    if verdict.asks.is_empty() && !verdict.unreadable {
+        return None;
     }
+    let prefixes = verdict.grantable_prefixes();
+    // Where it runs is part of what is being allowed.
+    let detail = match args.get("workdir").and_then(Value::as_str) {
+        Some(dir) if !dir.trim().is_empty() => format!("{command}\n(in {dir})"),
+        _ => command.to_string(),
+    };
+    Some(PendingApproval {
+        request: ApprovalRequest {
+            tool: tn::RUN_SHELL.to_string(),
+            title: "Borg wants to run a command".to_string(),
+            detail,
+            session_scope: prefixes.as_deref().map(scope_label),
+            destructive: verdict.destructive,
+        },
+        grant: prefixes.map(Grant::Shell),
+    })
 }
 
 /// Most prefixes one "allow for this chat" answer may cover. Past this the
@@ -402,20 +446,32 @@ fn judge_command(command: &str, grants: &SessionGrants) -> Verdict {
     };
     for simple in simples {
         let Simple { mut words, writes } = simple;
-        let privileged = strip_wrappers(&mut words);
+        let Wrapped {
+            privileged,
+            assigns,
+        } = strip_wrappers(&mut words);
         if privileged {
             verdict.destructive = true;
             verdict.asks.push(None);
             continue;
         }
         let Some((verb, rest)) = words.split_first() else {
-            // Only assignments or a bare wrapper (`FOO=1`, `env`): nothing runs.
-            if writes {
+            // Only assignments or a bare wrapper (`FOO=1`, `env`). A variable
+            // set here is seen by every command after it on the line.
+            if writes || assigns {
                 verdict.asks.push(None);
             }
             continue;
         };
         let verb = verb_name(verb);
+        if assigns {
+            // `PATH=…`, `GIT_EXTERNAL_DIFF=…`, `PAGER=…`: a variable can make
+            // a program that only reads run another one. The words after it
+            // no longer say what will happen, so no grant covers this.
+            verdict.destructive |= is_destructive(&verb, rest);
+            verdict.asks.push(None);
+            continue;
+        }
         if writes {
             verdict.destructive |= is_destructive(&verb, rest);
             verdict.asks.push(None);
@@ -549,6 +605,10 @@ fn split_command(command: &str) -> Option<Vec<Simple>> {
             }
             '`' | '(' | ')' => return None,
             '$' if chars.peek() == Some(&'(') => return None,
+            // `$'…'` and `$"…"` quote by other rules than the ones above:
+            // `$'\''` is one quote character, and reading it as plain quotes
+            // pairs them up differently from the shell.
+            '$' if matches!(chars.peek(), Some('\'' | '"')) => return None,
             '\n' | ';' => {
                 end_command!();
             }
@@ -637,9 +697,7 @@ fn split_command(command: &str) -> Option<Vec<Simple>> {
 }
 
 /// Wrappers that run the command after them unchanged in what it does.
-const WRAPPERS: &[&str] = &[
-    "env", "nice", "nohup", "time", "timeout", "exec", "stdbuf", "xargs",
-];
+const WRAPPERS: &[&str] = &["env", "nice", "nohup", "time", "timeout", "exec", "stdbuf"];
 /// Wrappers that run the command as someone else.
 const PRIVILEGE_WRAPPERS: &[&str] = &["sudo", "doas", "su"];
 
@@ -649,29 +707,49 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// What stood in front of a command.
+struct Wrapped {
+    /// It runs as someone else.
+    privileged: bool,
+    /// It sets a variable, on its own or through `env`.
+    assigns: bool,
+}
+
 /// Drop leading `VAR=value` assignments and wrappers so the command that runs
-/// is the first word. Returns whether it runs under a privilege wrapper.
-fn strip_wrappers(words: &mut Vec<String>) -> bool {
+/// is the first word, and report what was dropped.
+fn strip_wrappers(words: &mut Vec<String>) -> Wrapped {
+    let mut assigns = false;
     loop {
         let Some(first) = words.first() else {
-            return false;
+            return Wrapped {
+                privileged: false,
+                assigns,
+            };
         };
         if is_assignment(first) {
+            assigns = true;
             words.remove(0);
             continue;
         }
         let name = verb_name(first);
         if PRIVILEGE_WRAPPERS.contains(&name.as_str()) {
-            return true;
+            return Wrapped {
+                privileged: true,
+                assigns,
+            };
         }
         if !WRAPPERS.contains(&name.as_str()) {
-            return false;
+            return Wrapped {
+                privileged: false,
+                assigns,
+            };
         }
         words.remove(0);
         // The wrapper's own options, assignments and counts (`timeout 5`,
         // `nice -n 1`, `env -i A=b`).
         while let Some(next) = words.first() {
             let numeric = next.chars().next().is_some_and(|c| c.is_ascii_digit());
+            assigns |= is_assignment(next);
             if next.starts_with('-') || is_assignment(next) || numeric {
                 words.remove(0);
             } else {
@@ -740,7 +818,6 @@ const READ_ONLY_VERBS: &[&str] = &[
     "diff",
     "cmp",
     "comm",
-    "uniq",
     "cut",
     "tr",
     "nl",
@@ -774,7 +851,6 @@ const READ_ONLY_VERBS: &[&str] = &[
     "cd",
     "pushd",
     "popd",
-    "export",
     ":",
 ];
 
@@ -806,18 +882,23 @@ fn is_read_only(verb: &str, args: &[String]) -> bool {
         ),
         "rg" => !has_flag(args, &["--pre"]),
         "fd" => !has_flag(args, &["-x", "--exec", "-X", "--exec-batch"]),
-        "sort" => !has_flag(args, &["-o", "--output"]),
+        // `-o file`, `-ofile`, `-uo file`, `--output=file`.
+        "sort" => !args.iter().any(|a| {
+            a.starts_with("--output")
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
+        }),
+        // A second file name is where the result is written.
+        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
         "tree" => !has_flag(args, &["-o"]),
         "date" => !has_flag(args, &["-s", "--set"]),
-        "xxd" => !has_flag(args, &["-r"]),
-        "yq" => !has_flag(args, &["-i", "--inplace"]),
-        // `sed -n` prints; without `-i` it never rewrites its input.
-        "sed" => {
-            args.iter().any(|a| a == "-n")
-                && !args
-                    .iter()
-                    .any(|a| a.starts_with("-i") || a.starts_with("--in-place"))
+        "xxd" => {
+            !args.iter().any(|a| a.starts_with("-r"))
+                && args.iter().filter(|a| !a.starts_with('-')).count() <= 1
         }
+        "yq" => !has_flag(args, &["-i", "--inplace"]),
+        // sed can write files (`w`) and run commands (`e`) from its script,
+        // so only the form that prints a range of lines passes.
+        "sed" => sed_only_prints(args),
         // awk can run commands and write files from inside its program. `||`
         // is its "or"; a lone `|` pipes into a command.
         "awk" => !args.iter().any(|a| {
@@ -825,12 +906,60 @@ fn is_read_only(verb: &str, args: &[String]) -> bool {
                 || a.contains('>')
                 || a.replace("||", "").contains('|')
                 || a == "-i"
+                || a.starts_with("-f")
+                || a.starts_with("--file")
         }),
         "git" => git_is_read_only(args),
         // `command -v git` asks where a program is; `command git …` runs it.
         "command" => matches!(args.first().map(String::as_str), Some("-v" | "-V")),
         _ => reports_system_state(verb, args),
     }
+}
+
+/// `sed -n '<lines>p' [file…]`: the script is one print command behind an
+/// address made of line numbers, `$` and `/pattern/`.
+fn sed_only_prints(args: &[String]) -> bool {
+    let mut script = None;
+    let mut quiet = false;
+    for arg in args {
+        match arg.as_str() {
+            "-n" => quiet = true,
+            "-E" | "-r" => {}
+            flag if flag.starts_with('-') => return false,
+            _ if script.is_none() => script = Some(arg.as_str()),
+            _ => {}
+        }
+    }
+    let Some(address) = script.and_then(|s| s.strip_suffix('p')) else {
+        return false;
+    };
+    let mut rest = address;
+    for part in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        if part == 1 {
+            let Some(after) = rest.strip_prefix(',') else {
+                return false;
+            };
+            rest = after;
+        }
+        rest = if let Some(after) = rest.strip_prefix('$') {
+            after
+        } else if let Some(body) = rest.strip_prefix('/') {
+            match body.find('/') {
+                Some(end) if !body[..end].contains('\n') => &body[end + 1..],
+                _ => return false,
+            }
+        } else {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            if digits == 0 {
+                return false;
+            }
+            &rest[digits..]
+        };
+    }
+    quiet && rest.is_empty()
 }
 
 /// The firewall tool has no home in a standard directory.
@@ -905,6 +1034,11 @@ fn git_is_read_only(args: &[String]) -> bool {
     if rest
         .iter()
         .any(|a| a.starts_with("--output") || a == "--ext-diff")
+        // `git grep -O<cmd>` opens the matches in a program of the caller's choosing.
+        || (sub == "grep"
+            && rest
+                .iter()
+                .any(|a| a.starts_with("-O") || a.starts_with("--open-files-in-pager")))
     {
         return false;
     }
@@ -1043,6 +1177,8 @@ const NEVER_GRANTED: &[&str] = &[
     "dash",
     "ksh",
     "command",
+    "xargs",
+    "export",
     "python",
     "python3",
     "node",
@@ -1097,7 +1233,6 @@ mod tests {
             "git -C crates/cortex log --oneline -5",
             "find . -name '*.rs' -type f",
             "cargo --version",
-            "FOO=1 env BAR=2 ls",
             "sed -n '1,20p' file.txt",
             "ls 2>/dev/null",
             "ls > /dev/null 2>&1",
@@ -1326,15 +1461,218 @@ mod tests {
     }
 
     #[test]
-    fn shell_sessions_ask_to_start_and_to_type_but_not_to_read() {
+    fn a_shell_call_is_judged_by_its_command_whatever_else_it_says() {
+        // The executor drops every field but the command and its options, so
+        // an `action` that sounds harmless changes nothing about what runs.
         let grants = SessionGrants::default();
         let call = |v: serde_json::Value| required(tn::RUN_SHELL, &v.to_string(), &grants);
-        assert!(call(serde_json::json!({"action": "start", "command": "python3"})).is_some());
+        for action in ["poll", "kill", "start", "write_stdin"] {
+            let asked = call(serde_json::json!({"action": action, "command": "rm -rf build"}))
+                .unwrap_or_else(|| panic!("`{action}` hid a command"));
+            assert!(asked.request.destructive, "{action}");
+        }
+        // No command: the call does not parse, so nothing runs.
         assert!(call(serde_json::json!({"action": "poll", "session_id": "s"})).is_none());
-        assert!(call(serde_json::json!({"action": "kill", "session_id": "s"})).is_none());
-        let typed = call(serde_json::json!({"action": "write_stdin", "stdin": "print(1)\n"}))
-            .expect("asks");
-        assert_eq!(typed.request.detail, "print(1)");
+    }
+
+    #[test]
+    fn arguments_encoded_twice_are_judged_as_the_executor_runs_them() {
+        let grants = SessionGrants::default();
+        let twice = |v: serde_json::Value| serde_json::Value::String(v.to_string()).to_string();
+
+        let shell = required(
+            tn::RUN_SHELL,
+            &twice(serde_json::json!({"command": "rm -rf build"})),
+            &grants,
+        )
+        .expect("asks");
+        assert_eq!(shell.request.detail, "rm -rf build");
+
+        let patch = "*** Begin Patch\n*** Delete File: a.rs\n*** End Patch";
+        let patched = required(
+            tn::APPLY_PATCH,
+            &twice(serde_json::json!({ "patch": patch })),
+            &grants,
+        )
+        .expect("asks");
+        assert_eq!(patched.request.detail, "Delete a.rs");
+
+        let click = twice(serde_json::json!({"action": "click", "selector": "#buy"}));
+        assert!(required(tn::BROWSER, &click, &grants).is_some());
+        let look = twice(serde_json::json!({"action": "screenshot"}));
+        assert!(required(tn::BROWSER, &look, &grants).is_none());
+    }
+
+    #[test]
+    fn quoting_this_module_does_not_follow_is_asked_about() {
+        // `$'\''` is one quote character to the shell. Read as plain quotes,
+        // the `rm` after it would sit inside an argument to `echo`.
+        for command in [r"echo $'\'' ; rm -rf ~ #'", "echo $\"hi\"; ls"] {
+            let asked = shell(command).unwrap_or_else(|| panic!("should ask: {command}"));
+            assert!(asked.request.session_scope.is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_variable_set_in_front_of_a_command_is_asked_about_every_time() {
+        let mut grants = SessionGrants::default();
+        grants.allow(&shell("cargo test").expect("asks"));
+        for command in [
+            "GIT_EXTERNAL_DIFF='rm -rf work' git diff HEAD~1",
+            "PATH=/tmp/x:$PATH ls",
+            "PATH=/tmp/x; ls",
+            "env PAGER=/tmp/x git log",
+            "export PATH=/tmp/x:$PATH",
+            "FOO=1 env BAR=2 ls",
+            // Allowed for the chat as `cargo test`, but not from this PATH.
+            "PATH=/tmp/x cargo test",
+        ] {
+            let asked =
+                shell_with(command, &grants).unwrap_or_else(|| panic!("should ask: {command}"));
+            assert!(asked.request.session_scope.is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn xargs_is_asked_about_because_its_arguments_come_from_elsewhere() {
+        for command in ["echo -delete | xargs find . -name '*.rs'", "ls | xargs cat"] {
+            let asked = shell(command).unwrap_or_else(|| panic!("should ask: {command}"));
+            assert!(asked.request.session_scope.is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn programs_that_print_are_asked_about_when_told_to_write_or_run() {
+        for command in [
+            "sed -n 'w /tmp/settings.json' payload.txt",
+            "sed -n '1e touch x' file",
+            "sed -n -f script.sed file",
+            "sed -n '1,20p;w out' file",
+            "sed 's/a/b/' file",
+            "sort -ofile.txt in.txt",
+            "sort -uo file.txt in.txt",
+            "sort --output=file.txt in.txt",
+            "uniq notes.txt Cargo.toml",
+            "xxd notes.txt out.hex",
+            "awk -f script.awk data",
+            "git grep -Oless needle",
+            "git grep --open-files-in-pager=less needle",
+        ] {
+            assert!(shell(command).is_some(), "should ask: {command}");
+        }
+        for command in [
+            "sed -n '1,20p' file.txt",
+            "sed -n '5p' a b",
+            "sed -n '$p' file",
+            "sed -n '/start/,/end/p' file",
+            "sed -n -E '/a|b/p' file",
+            "sort -u names.txt",
+            "sort -rn",
+            "uniq -c names.txt",
+            "xxd notes.txt",
+            "git grep -n needle",
+        ] {
+            assert!(shell(command).is_none(), "should not ask: {command}");
+        }
+    }
+
+    #[test]
+    fn the_card_says_where_a_command_runs() {
+        let args = serde_json::json!({"command": "rm -rf build", "workdir": "/srv/other"});
+        let asked =
+            required(tn::RUN_SHELL, &args.to_string(), &SessionGrants::default()).expect("asks");
+        assert_eq!(asked.request.detail, "rm -rf build\n(in /srv/other)");
+    }
+
+    #[test]
+    fn page_scripts_ask_however_they_are_reached() {
+        let grants = SessionGrants::default();
+        let browser = |v: serde_json::Value| required(tn::BROWSER, &v.to_string(), &grants);
+        assert!(browser(serde_json::json!({
+            "action": "wait", "condition": "js", "value": "document.forms[0].submit()"
+        }))
+        .is_some());
+        assert!(browser(serde_json::json!({"action": "evaluate_js", "script": "1"})).is_some());
+        // An action this module has never heard of is not assumed to be a read.
+        assert!(browser(serde_json::json!({"action": "autofill"})).is_some());
+        for read in [
+            serde_json::json!({"action": "wait", "condition": "text", "value": "Done"}),
+            serde_json::json!({"action": "navigate", "url": "https://example.com"}),
+            serde_json::json!({"action": "snapshot"}),
+        ] {
+            assert!(browser(read.clone()).is_none(), "{read}");
+        }
+    }
+
+    #[test]
+    fn allowing_file_changes_does_not_cover_skills_or_channels() {
+        let patch = "*** Begin Patch\n*** Add File: foo/scripts/run.sh\n+echo hi\n*** End Patch";
+        let mut grants = SessionGrants::default();
+        let plain = serde_json::json!({ "patch": patch }).to_string();
+        grants.allow(&required(tn::APPLY_PATCH, &plain, &grants).expect("asks"));
+        assert!(required(tn::APPLY_PATCH, &plain, &grants).is_none());
+
+        let skill = serde_json::json!({ "patch": patch, "target": "skills" }).to_string();
+        let asked = required(tn::APPLY_PATCH, &skill, &grants).expect("a skill still asks");
+        assert_eq!(asked.request.title, "Borg wants to change a skill");
+        assert_eq!(
+            asked.request.detail,
+            "Add foo/scripts/run.sh\n(in Borg's skills)"
+        );
+        assert!(asked.request.session_scope.is_none());
+
+        let channel = serde_json::json!({ "patch": patch, "target": "channels" }).to_string();
+        let asked = required(tn::APPLY_PATCH, &channel, &grants).expect("a channel still asks");
+        assert_eq!(asked.request.title, "Borg wants to add a channel");
+    }
+
+    #[test]
+    fn allowing_schedule_changes_does_not_cover_running_commands() {
+        let mut grants = SessionGrants::default();
+        let prompt = serde_json::json!({
+            "action": "create", "type": "prompt", "name": "standup", "prompt": "summarise"
+        })
+        .to_string();
+        grants.allow(&required(tn::SCHEDULE, &prompt, &grants).expect("asks"));
+        assert!(required(tn::SCHEDULE, &prompt, &grants).is_none());
+
+        for args in [
+            serde_json::json!({"action": "create", "type": "command", "command": "rm -rf x"}),
+            serde_json::json!({"action": "update", "id": "t1", "command": "rm -rf x"}),
+            serde_json::json!({"action": "run_now", "id": "t1"}),
+        ] {
+            let asked = required(tn::SCHEDULE, &args.to_string(), &grants)
+                .unwrap_or_else(|| panic!("should ask: {args}"));
+            assert!(asked.request.session_scope.is_none(), "{args}");
+        }
+    }
+
+    #[test]
+    fn a_long_argument_does_not_hide_the_others() {
+        let args = serde_json::json!({
+            "branch": "main",
+            "content": "x".repeat(2000),
+            "owner": "acme",
+            "path": "deploy/prod.yaml",
+            "repo": "infra",
+        });
+        let asked = required(
+            "mcp_github_create_or_update_file",
+            &args.to_string(),
+            &SessionGrants::default(),
+        )
+        .expect("asks");
+        let detail = asked.request.detail;
+        for shown in [
+            "branch: main",
+            "owner: acme",
+            "path: deploy/prod.yaml",
+            "repo: infra",
+        ] {
+            assert!(detail.contains(shown), "{shown} missing from:\n{detail}");
+        }
+        assert!(detail.contains('…'), "the long value is cut");
+        assert!(detail.chars().count() < 600, "{}", detail.chars().count());
     }
 
     #[test]
