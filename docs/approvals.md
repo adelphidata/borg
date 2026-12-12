@@ -42,6 +42,7 @@ Some actions are asked about every time and never offer it:
   `dd`, `kill`, `chmod`, `find -delete`, `kubectl delete`,
   `terraform destroy`, `docker rm`, and anything run through `sudo`. The card
   marks these.
+- A file change that deletes a file.
 - Commands that write through a redirect (`> file`), and commands Borg cannot
   read with confidence: command substitution, here-documents, subshells.
 - Shells, interpreters and remote commands (`bash -c`, `python`, `node`,

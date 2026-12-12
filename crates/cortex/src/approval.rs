@@ -154,7 +154,22 @@ pub(crate) fn required(
     if !crate::agent::is_mutating_tool_call(name, raw_args) || is_read_action(name, &args) {
         return None;
     }
-    let (class, scope) = tool_class(name);
+    let patch = PATCH_TOOLS.contains(&name).then(|| patch_changes(&args));
+    let (detail, deletes) = match patch {
+        Some(Some(changes)) => changes,
+        // A patch the applicator cannot read writes nothing; the tool says
+        // what is wrong with it, and that is not a question for a person.
+        Some(None) => return None,
+        None => (tool_detail(&args, raw_args), false),
+    };
+    // A patch that deletes a file is as final as `rm`: asked about every
+    // time, whatever was allowed for the chat.
+    let destructive = deletes;
+    let (class, scope) = if destructive {
+        (None, None)
+    } else {
+        tool_class(name)
+    };
     if class.is_some_and(|c| grants.classes.contains(c)) {
         return None;
     }
@@ -162,12 +177,46 @@ pub(crate) fn required(
         request: ApprovalRequest {
             tool: name.to_string(),
             title: tool_title(name),
-            detail: tool_detail(name, &args, raw_args),
+            detail,
             session_scope: scope,
-            destructive: false,
+            destructive,
         },
         grant: class.map(|c| Grant::Class(c.to_string())),
     })
+}
+
+/// Tools whose `patch` argument goes to the patch applicator.
+const PATCH_TOOLS: &[&str] = &[tn::APPLY_PATCH, tn::APPLY_SKILL_PATCH, tn::CREATE_CHANNEL];
+
+/// One line per file a patch touches ("Add notes.md", "Edit src/main.rs",
+/// "Delete old.txt", "Move a.rs to b.rs"), and whether it deletes any.
+///
+/// Read with the applicator's own parser, which also takes unified diffs: a
+/// scan for the DSL's markers would report "touches nothing" for those.
+/// `None` when the patch does not parse.
+fn patch_changes(args: &Value) -> Option<(String, bool)> {
+    use coding::parser::PatchOperation;
+    let text = args.get("patch").and_then(Value::as_str)?;
+    let patch = coding::parser::parse_patch_with_mode(text, coding::ParseMode::Lenient).ok()?;
+    let mut deletes = false;
+    let lines: Vec<String> = patch
+        .operations
+        .iter()
+        .map(|op| match op {
+            PatchOperation::AddFile { path, .. } => format!("Add {path}"),
+            PatchOperation::UpdateFile {
+                path,
+                move_to: Some(to),
+                ..
+            } => format!("Move {path} to {to}"),
+            PatchOperation::UpdateFile { path, .. } => format!("Edit {path}"),
+            PatchOperation::DeleteFile { path } => {
+                deletes = true;
+                format!("Delete {path}")
+            }
+        })
+        .collect();
+    Some((lines.join("\n"), deletes))
 }
 
 /// Actions of otherwise-mutating tools that change nothing. The Plan-mode
@@ -229,20 +278,7 @@ fn tool_title(name: &str) -> String {
 /// Longest detail shown for a call that is not a shell command or a patch.
 const MAX_DETAIL_CHARS: usize = 600;
 
-fn tool_detail(name: &str, args: &Value, raw_args: &str) -> String {
-    if matches!(
-        name,
-        tn::APPLY_PATCH | tn::APPLY_SKILL_PATCH | tn::CREATE_CHANNEL
-    ) {
-        let patch = args
-            .get("patch")
-            .and_then(Value::as_str)
-            .unwrap_or(raw_args);
-        let files = patch_summary(patch);
-        if !files.is_empty() {
-            return files;
-        }
-    }
+fn tool_detail(args: &Value, raw_args: &str) -> String {
     let text = match args {
         Value::Object(map) => map
             .iter()
@@ -263,29 +299,6 @@ fn cut(text: &str, max_chars: usize) -> String {
     }
     let head: String = text.chars().take(max_chars).collect();
     format!("{head}…")
-}
-
-/// One line per file a patch touches: "Add notes.md", "Edit src/main.rs",
-/// "Delete old.txt", "Move a.rs to b.rs".
-fn patch_summary(patch: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for line in patch.lines() {
-        let line = line.trim();
-        if let Some(path) = line.strip_prefix("*** Add File:") {
-            lines.push(format!("Add {}", path.trim()));
-        } else if let Some(path) = line.strip_prefix("*** Update File:") {
-            lines.push(format!("Edit {}", path.trim()));
-        } else if let Some(path) = line.strip_prefix("*** Delete File:") {
-            lines.push(format!("Delete {}", path.trim()));
-        } else if let Some(path) = line.strip_prefix("*** Move to:") {
-            if let Some(last) = lines.last_mut() {
-                if let Some(from) = last.strip_prefix("Edit ") {
-                    *last = format!("Move {from} to {}", path.trim());
-                }
-            }
-        }
-    }
-    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,23 +1186,76 @@ mod tests {
 
     #[test]
     fn file_changes_list_each_file_and_can_be_allowed_for_the_chat() {
-        let patch = "*** Begin Patch\n*** Add File: notes.md\n+hi\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Update File: old.rs\n*** Move to: new.rs\n*** Delete File: gone.txt\n*** End Patch";
+        let patch = "*** Begin Patch\n*** Add File: notes.md\n+hi\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Update File: old.rs\n*** Move to: new.rs\n*** End Patch";
         let args = serde_json::json!({ "patch": patch }).to_string();
         let mut grants = SessionGrants::default();
         let pending = required(tn::APPLY_PATCH, &args, &grants).expect("asks");
         assert_eq!(pending.request.title, "Borg wants to change files");
         assert_eq!(
             pending.request.detail,
-            "Add notes.md\nEdit src/a.rs\nMove old.rs to new.rs\nDelete gone.txt"
+            "Add notes.md\nEdit src/a.rs\nMove old.rs to new.rs"
         );
         assert_eq!(
             pending.request.session_scope.as_deref(),
             Some("file changes")
         );
+        assert!(!pending.request.destructive);
         grants.allow(&pending);
         assert!(required(tn::APPLY_PATCH, &args, &grants).is_none());
         // Code Borg itself runs later is asked about every time.
         assert!(required(tn::APPLY_SKILL_PATCH, &args, &grants).is_some());
+    }
+
+    #[test]
+    fn a_patch_that_deletes_a_file_asks_even_after_file_changes_were_allowed() {
+        let patch = |body: &str| {
+            serde_json::json!({ "patch": format!("*** Begin Patch\n{body}\n*** End Patch") })
+                .to_string()
+        };
+        let mut grants = SessionGrants::default();
+        let edit = patch("*** Update File: a.rs\n@@\n-x\n+y");
+        grants.allow(&required(tn::APPLY_PATCH, &edit, &grants).expect("asks"));
+
+        let delete = patch("*** Add File: b.rs\n+x\n*** Delete File: gone.txt");
+        let pending = required(tn::APPLY_PATCH, &delete, &grants).expect("a deletion asks");
+        assert_eq!(pending.request.detail, "Add b.rs\nDelete gone.txt");
+        assert!(pending.request.destructive);
+        assert_eq!(pending.request.session_scope, None);
+        // Saying yes to this one is no standing answer for the next.
+        grants.allow(&pending);
+        assert!(required(tn::APPLY_PATCH, &delete, &grants).is_some());
+    }
+
+    #[test]
+    fn a_deletion_written_as_a_diff_is_still_a_deletion() {
+        // The applicator takes unified diffs too, and those carry none of the
+        // patch markers a text scan would look for.
+        let diff = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        let args = serde_json::json!({ "patch": diff }).to_string();
+        let pending = required(tn::APPLY_PATCH, &args, &SessionGrants::default()).expect("asks");
+        assert_eq!(pending.request.detail, "Delete old.txt");
+        assert!(pending.request.destructive);
+    }
+
+    #[test]
+    fn a_patch_the_applicator_cannot_read_is_not_put_to_a_person() {
+        // It writes nothing: the tool answers with what is wrong, the model
+        // sends a better one, and that one is asked about.
+        let grants = SessionGrants::default();
+        for patch in [
+            "*** Create File: notes/todo.md\n---\nbuy milk",
+            "*** Begin Patch\n*** Create File: notes/todo.md\nbuy milk\n*** End Patch",
+            "",
+        ] {
+            let args = serde_json::json!({ "patch": patch }).to_string();
+            for tool in [tn::APPLY_PATCH, tn::APPLY_SKILL_PATCH, tn::CREATE_CHANNEL] {
+                assert!(
+                    required(tool, &args, &grants).is_none(),
+                    "{tool}: {patch:?}"
+                );
+            }
+        }
+        assert!(required(tn::APPLY_PATCH, "{}", &grants).is_none());
     }
 
     #[test]
