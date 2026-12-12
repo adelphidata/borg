@@ -350,6 +350,55 @@ describe("reduceEvent — sub-agents", () => {
   });
 });
 
+describe("reduceEvent — questions", () => {
+  const asked = {
+    approvalRequest: {
+      promptId: "p1",
+      title: "Borg wants to run a command",
+      detail: "mkdir notes",
+      sessionScope: "mkdir commands",
+      destructive: false,
+      tool: "run_shell",
+    },
+  };
+
+  it("shows a question sent again on a redial once", () => {
+    const cells = fold([asked, { textDelta: { text: "…" } }, asked]);
+    expect(cells.filter((c) => c.kind === "approval")).toHaveLength(1);
+  });
+
+  it("shows an answer given in another window, and what it was", () => {
+    const cells = fold([asked, { promptResolved: { promptId: "p1", value: "always" } }]);
+    expect(cells).toMatchObject([{ kind: "approval", answered: true, answer: "always" }]);
+  });
+
+  it("keeps the answer this window gave when the daemon echoes it", () => {
+    const [card] = fold([asked]);
+    const mine = [{ ...card, answered: true, answer: "false" }] as Cell[];
+    const cells = reduceEvent(mine, event({ promptResolved: { promptId: "p1", value: "false" } }));
+    expect(cells).toEqual(mine);
+  });
+
+  it("settles a typed question from another window without inventing an answer", () => {
+    const question = { userInputRequest: { promptId: "q1", questions: [] } };
+    const cells = fold([question, question, { promptResolved: { promptId: "q1", value: "" } }]);
+    expect(cells).toEqual([
+      { kind: "input-request", promptId: "q1", questions: [], answered: true },
+    ]);
+  });
+
+  it("leaves a reply in progress alone when an answer for another card arrives", () => {
+    const cells = fold([
+      asked,
+      { thinkingDelta: { text: "hmm" } },
+      { promptResolved: { promptId: "other", value: "true" } },
+    ]);
+    // The reasoning block is still open: the answer did not seal it.
+    expect(cells.at(-1)).toMatchObject({ kind: "thinking", streaming: true });
+    expect(cells[0]).toMatchObject({ answered: false });
+  });
+});
+
 describe("reduceEvent — pass-through kinds", () => {
   it("adds nothing for progress-only events", () => {
     const cells = fold([

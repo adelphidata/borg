@@ -150,7 +150,12 @@ export interface AcpServerMessage {
 
 export interface StreamRequest {
   sessionId: string;
-  /** Resume cursor. Zero replays from start of in-memory ring buffer. */
+  /**
+   * Resume cursor. Zero replays from start of in-memory ring buffer. A
+   * request that still waits for its answer is sent again even when it is
+   * older than the cursor, so a client that attaches late can answer it;
+   * match on prompt_id to tell a repeat from a new one.
+   */
   sinceEventSeq: number;
 }
 
@@ -202,6 +207,7 @@ export interface AgentEvent {
   error?: ErrorEvent | undefined;
   systemNotice?: SystemNotice | undefined;
   textRetracted?: TextRetracted | undefined;
+  promptResolved?: PromptResolved | undefined;
 }
 
 export interface TextDelta {
@@ -269,6 +275,19 @@ export interface ApprovalRequest {
   sessionScope: string;
   /** The action can delete data or is otherwise hard to take back. */
   destructive: boolean;
+}
+
+/**
+ * A waiting ApprovalRequest or UserInputRequest got its answer. Every
+ * subscriber hears it, so a second window stops offering the buttons.
+ */
+export interface PromptResolved {
+  promptId: string;
+  /**
+   * For an ApprovalRequest: the answer given, "true", "always" or "false".
+   * Empty for a UserInputRequest, whose answers are in the transcript.
+   */
+  value: string;
 }
 
 export interface ToolOutputDelta {
@@ -2796,6 +2815,7 @@ function createBaseAgentEvent(): AgentEvent {
     error: undefined,
     systemNotice: undefined,
     textRetracted: undefined,
+    promptResolved: undefined,
   };
 }
 
@@ -2854,6 +2874,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     }
     if (message.textRetracted !== undefined) {
       TextRetracted.encode(message.textRetracted, writer.uint32(210).fork()).join();
+    }
+    if (message.promptResolved !== undefined) {
+      PromptResolved.encode(message.promptResolved, writer.uint32(218).fork()).join();
     }
     return writer;
   },
@@ -3015,6 +3038,14 @@ export const AgentEvent: MessageFns<AgentEvent> = {
             message.textRetracted = TextRetracted.decode(reader, reader.uint32());
             continue;
           }
+          case 27: {
+            if (tag !== 218) {
+              break;
+            }
+
+            message.promptResolved = PromptResolved.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -3107,6 +3138,11 @@ export const AgentEvent: MessageFns<AgentEvent> = {
         : isSet(object.text_retracted)
         ? TextRetracted.fromJSON(object.text_retracted)
         : undefined,
+      promptResolved: isSet(object.promptResolved)
+        ? PromptResolved.fromJSON(object.promptResolved)
+        : isSet(object.prompt_resolved)
+        ? PromptResolved.fromJSON(object.prompt_resolved)
+        : undefined,
     };
   },
 
@@ -3166,6 +3202,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
     if (message.textRetracted !== undefined) {
       obj.textRetracted = TextRetracted.toJSON(message.textRetracted);
     }
+    if (message.promptResolved !== undefined) {
+      obj.promptResolved = PromptResolved.toJSON(message.promptResolved);
+    }
     return obj;
   },
 
@@ -3223,6 +3262,9 @@ export const AgentEvent: MessageFns<AgentEvent> = {
       : undefined;
     message.textRetracted = (object.textRetracted !== undefined && object.textRetracted !== null)
       ? TextRetracted.fromPartial(object.textRetracted)
+      : undefined;
+    message.promptResolved = (object.promptResolved !== undefined && object.promptResolved !== null)
+      ? PromptResolved.fromPartial(object.promptResolved)
       : undefined;
     return message;
   },
@@ -3907,6 +3949,95 @@ export const ApprovalRequest: MessageFns<ApprovalRequest> = {
     message.title = object.title ?? "";
     message.sessionScope = object.sessionScope ?? "";
     message.destructive = object.destructive ?? false;
+    return message;
+  },
+};
+
+function createBasePromptResolved(): PromptResolved {
+  return { promptId: "", value: "" };
+}
+
+export const PromptResolved: MessageFns<PromptResolved> = {
+  encode(message: PromptResolved, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.promptId !== "") {
+      writer.uint32(10).string(message.promptId);
+    }
+    if (message.value !== "") {
+      writer.uint32(18).string(message.value);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PromptResolved {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBasePromptResolved();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.promptId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.value = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): PromptResolved {
+    return {
+      promptId: isSet(object.promptId)
+        ? globalThis.String(object.promptId)
+        : isSet(object.prompt_id)
+        ? globalThis.String(object.prompt_id)
+        : "",
+      value: isSet(object.value) ? globalThis.String(object.value) : "",
+    };
+  },
+
+  toJSON(message: PromptResolved): unknown {
+    const obj: any = {};
+    if (message.promptId !== "") {
+      obj.promptId = message.promptId;
+    }
+    if (message.value !== "") {
+      obj.value = message.value;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<PromptResolved>, I>>(base?: I): PromptResolved {
+    return PromptResolved.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<PromptResolved>, I>>(object: I): PromptResolved {
+    const message = createBasePromptResolved();
+    message.promptId = object.promptId ?? "";
+    message.value = object.value ?? "";
     return message;
   },
 };

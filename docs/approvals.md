@@ -27,6 +27,9 @@ as it will run, or one line per file a patch adds, edits, deletes or moves.
 | Deny | **Deny** | `n` or `Esc` | Does not run. Borg is told you said no and asks what you want instead. |
 
 Stopping the turn while a card is open also ends the wait, and nothing runs.
+A card that is waiting shows in every window that has the conversation open,
+including one opened or reloaded after Borg asked, and an answer given in one
+settles it in all of them.
 
 "Allow in this chat" says what it covers: `cargo test commands`, `file
 changes`, `browser actions`. It is remembered in memory only, for that
@@ -82,8 +85,11 @@ The classifier is `crates/cortex/src/approval.rs`; the agent loop asks from
 `approval_gate` in `crates/cortex/src/agent/tool_execution.rs`, after the
 hook, Plan-mode, repeat, budget and rate checks, on both the one-at-a-time and
 the parallel path. The request travels as `AgentEvent::ApprovalRequest` and,
-over gRPC, as `TurnEvent.approval_request`; the answer comes back through
-`Session.RespondToPrompt` as `true`, `always` or `false`.
+over gRPC, as `AgentEvent.approval_request`; the answer comes back through
+`Session.RespondToPrompt` as `true`, `always` or `false`, and every subscriber
+then gets `AgentEvent.prompt_resolved`. `Session.Stream` sends a request that
+still waits again to a client whose cursor is already past it, so clients
+match on `prompt_id`.
 
 A `PreToolUse` hook ([hooks](hooks.md)) runs before the question and can still
 refuse or rewrite a call on its own.

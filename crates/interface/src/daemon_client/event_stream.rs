@@ -329,6 +329,8 @@ pub(crate) fn convert_pb_event(
             category: n.category,
             text: n.text,
         },
+        // This client answers its own questions; the echo says nothing new.
+        Kind::PromptResolved(_) => return None,
     })
 }
 
@@ -337,17 +339,6 @@ fn parse_plan_status(s: &str) -> PlanStepStatus {
         "in_progress" => PlanStepStatus::InProgress,
         "completed" => PlanStepStatus::Completed,
         _ => PlanStepStatus::Pending,
-    }
-}
-
-/// The wire spelling of an approval answer (`PromptResponse.value`).
-fn approval_wire_value(decision: cortex::approval::ApprovalDecision) -> &'static str {
-    use cortex::approval::ApprovalDecision;
-    match decision {
-        ApprovalDecision::Allow => "true",
-        ApprovalDecision::AllowForSession => "always",
-        ApprovalDecision::Deny => "false",
-        ApprovalDecision::Unavailable => "unavailable",
     }
 }
 
@@ -364,7 +355,7 @@ fn spawn_approval_responder(
             .await
             .unwrap_or(cortex::approval::ApprovalDecision::Unavailable);
         if let Err(e) = client
-            .respond_to_prompt(&session_id, &prompt_id, approval_wire_value(decision))
+            .respond_to_prompt(&session_id, &prompt_id, decision.as_wire())
             .await
         {
             tracing::warn!(

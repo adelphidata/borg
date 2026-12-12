@@ -617,8 +617,11 @@ impl Session for SessionSvc {
         // Subscribe FIRST so events emitted between the replay snapshot and
         // the subscribe call aren't lost — we de-dupe on the consumer side.
         let mut rx = host.subscribe();
-        let backlog = host.replay_since(since);
-        let last_replayed = backlog.last().map(|e| e.event_seq).unwrap_or(since);
+        let replayed = host.replay_since(since);
+        let last_replayed = replayed.last().map(|e| e.event_seq).unwrap_or(since);
+        // Questions asked before the cursor and still unanswered go first.
+        let mut backlog = host.open_prompts_through(since);
+        backlog.extend(replayed);
 
         let (tx, out_rx) = mpsc::channel::<Result<AgentEvent, TStatus>>(64);
         tokio::spawn(async move {

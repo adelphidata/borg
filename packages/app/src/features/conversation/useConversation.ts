@@ -147,7 +147,7 @@ type CellBody =
       /** The action can delete data or is otherwise hard to take back. */
       destructive: boolean;
       answered: boolean;
-      /** The reply this surface sent; absent when the prompt was retired unanswered. */
+      /** The reply given, from any window; absent when the prompt was retired unanswered. */
       answer?: string;
     }
   | {
@@ -273,6 +273,20 @@ function endsReconnecting(event: sessionPb.AgentEvent): boolean {
   );
 }
 
+type PromptCell = Cell & { kind: "approval" | "input-request" };
+
+function isPrompt(cell: Cell): cell is PromptCell {
+  return cell.kind === "approval" || cell.kind === "input-request";
+}
+
+/**
+ * The daemon sends a question that still waits again to a client that
+ * attaches, so the one already on screen arrives a second time on a redial.
+ */
+function hasPrompt(cells: readonly Cell[], promptId: string): boolean {
+  return cells.some((c) => isPrompt(c) && c.promptId === promptId);
+}
+
 /**
  * Folds one streamed AgentEvent into the transcript. Exported for tests.
  *
@@ -283,6 +297,18 @@ export function reduceEvent(
   event: sessionPb.AgentEvent,
   now = Date.now(),
 ): Cell[] {
+  // An answer says nothing about the reply in progress, so it touches only
+  // the card it settles. This window's own reply marked the card already;
+  // another window's lands here.
+  if (event.promptResolved) {
+    const { promptId, value } = event.promptResolved;
+    return transcript.map((c) => {
+      if (!isPrompt(c) || c.promptId !== promptId || c.answered) return c;
+      return c.kind === "approval"
+        ? { ...c, answered: true, answer: value || undefined }
+        : { ...c, answered: true };
+    });
+  }
   // A retry notice describes a wait, so it lasts only as long as the wait does.
   const cells = endsReconnecting(event) ? dropReconnecting(transcript) : transcript;
   if (event.thinkingDelta) return appendThinking(cells, event.thinkingDelta.text, now);
@@ -375,6 +401,7 @@ export function reduceEvent(
   }
   if (event.approvalRequest) {
     const { promptId, title, detail, sessionScope, destructive } = event.approvalRequest;
+    if (hasPrompt(base, promptId)) return base;
     return [
       ...base,
       {
@@ -390,6 +417,7 @@ export function reduceEvent(
     ];
   }
   if (event.userInputRequest) {
+    if (hasPrompt(base, event.userInputRequest.promptId)) return base;
     return [
       ...base,
       {

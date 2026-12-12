@@ -280,7 +280,19 @@ pub fn from_proto(event: pb::AgentEvent) -> Option<CoreEvent> {
             category: PROMPT_REQUEST_USER_INPUT.into(),
             text: format!("{} pending", ui.questions.len()),
         },
+        // Nobody in-process shows buttons that would need retiring.
+        Kind::PromptResolved(_) => return None,
     })
+}
+
+/// The `prompt_id` of an event that asks the person something.
+pub fn prompt_id(event: &pb::AgentEvent) -> Option<&str> {
+    use pb::agent_event::Kind;
+    match event.kind.as_ref()? {
+        Kind::ApprovalRequest(request) => Some(&request.prompt_id),
+        Kind::UserInputRequest(request) => Some(&request.prompt_id),
+        _ => None,
+    }
 }
 
 /// Returns true if the event terminates a turn (TurnComplete or Error). Used

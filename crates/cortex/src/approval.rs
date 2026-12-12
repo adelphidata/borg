@@ -32,6 +32,16 @@ pub enum ApprovalDecision {
 }
 
 impl ApprovalDecision {
+    /// The spelling [`parse`](Self::parse) reads back, as sent over the wire.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Allow => "true",
+            Self::AllowForSession => "always",
+            Self::Deny => "false",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
     /// Parse a reply sent over the wire or typed at a prompt.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -106,7 +116,7 @@ impl SessionGrants {
 }
 
 /// Text the model sees when the person says no.
-pub const DENIED_BY_USER: &str = "The user declined this action, so it did not run. Do not retry it and do not look for another way to get the same result. Tell the user it was not done and ask what they want instead.";
+pub const DENIED_BY_USER: &str = "The user declined this action, so it did not run. Do not retry it and do not look for another way to get the same result. Carry on with any part of the request that does not depend on it, then tell the user it was not done.";
 
 /// Text the model sees when nobody can be asked.
 pub const APPROVAL_UNAVAILABLE: &str = "This action needs the user's approval and nobody can give it here, so it did not run. Do not retry it or work around it. Finish what you can without it, and say in your reply which action needed approval.";

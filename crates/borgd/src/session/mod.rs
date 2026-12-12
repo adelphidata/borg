@@ -250,12 +250,35 @@ impl SessionHost {
         self.inner.buffer.push(evt)
     }
 
-    /// Route a `RespondToPrompt` reply through the prompt registry.
+    /// Route a `RespondToPrompt` reply through the prompt registry, and tell
+    /// every subscriber the question is settled: the window that answered is
+    /// not the only one showing it.
     pub fn respond_to_prompt(&self, prompt_id: &str, value: &str) -> Result<()> {
-        self.inner
+        use protocols::session::{agent_event::Kind, AgentEvent, PromptResolved};
+        let answer = self
+            .inner
             .prompts
             .respond(prompt_id, value)
-            .map_err(|e| anyhow!(e))
+            .map_err(|e| anyhow!(e))?;
+        self.inner.buffer.push(AgentEvent {
+            event_seq: 0,
+            kind: Some(Kind::PromptResolved(PromptResolved {
+                prompt_id: prompt_id.to_string(),
+                value: answer.to_string(),
+            })),
+        });
+        Ok(())
+    }
+
+    /// The questions still waiting for an answer that a subscriber resuming
+    /// from `since` would not get from [`replay_since`](Self::replay_since).
+    /// A client that opens the conversation while the turn is parked on a
+    /// question starts its cursor past it, and without this the turn waits on
+    /// buttons nobody can see.
+    pub fn open_prompts_through(&self, since: u64) -> Vec<protocols::session::AgentEvent> {
+        self.inner.buffer.find_through(since, |event| {
+            convert::prompt_id(event).is_some_and(|id| self.inner.prompts.is_open(id))
+        })
     }
 
     /// Cancel the in-flight turn (if any). No-op when between turns.

@@ -56,7 +56,12 @@ export function ApprovalCell({
       )}
       {!cell.answered && (
         <div className="mt-3.5 flex flex-wrap gap-2">
-          <Pill variant="primary" square onClick={() => answer(APPROVAL.allow)}>
+          {/* The glowing button is the one a hurried click lands on. */}
+          <Pill
+            variant={cell.destructive ? "danger" : "primary"}
+            square
+            onClick={() => answer(APPROVAL.allow)}
+          >
             Allow
           </Pill>
           {cell.sessionScope && (

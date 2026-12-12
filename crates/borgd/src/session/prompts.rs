@@ -44,10 +44,26 @@ impl PromptRegistry {
         id
     }
 
-    /// Resolve a parked prompt with `value`. Returns `Ok(())` if delivered,
-    /// `Err(message)` if the id is unknown / the value couldn't be parsed for
-    /// the expected reply type / the agent already dropped the receiver.
-    pub fn respond(&self, prompt_id: &str, value: &str) -> Result<(), String> {
+    /// True while `prompt_id` is still waiting for its answer: registered,
+    /// not answered, and the turn that asked has not gone away.
+    pub fn is_open(&self, prompt_id: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(prompt_id) {
+            Some(PendingPrompt::Approval(tx)) => !tx.is_closed(),
+            Some(PendingPrompt::UserInput(tx)) => !tx.is_closed(),
+            None => false,
+        }
+    }
+
+    /// Resolve a parked prompt with `value`. Returns the answer to announce
+    /// to every subscriber (the decision, for an approval; empty for user
+    /// input), or `Err(message)` if the id is unknown / the value couldn't be
+    /// parsed for the expected reply type / the agent already dropped the
+    /// receiver.
+    pub fn respond(&self, prompt_id: &str, value: &str) -> Result<&'static str, String> {
         let pending = {
             let mut guard = self
                 .inner
@@ -63,7 +79,8 @@ impl PromptRegistry {
                     format!("expected true, always or false, got `{}`", value.trim())
                 })?;
                 tx.send(decision)
-                    .map_err(|_| "agent dropped approval receiver".to_string())
+                    .map_err(|_| "agent dropped approval receiver".to_string())?;
+                Ok(decision.as_wire())
             }
             PendingPrompt::UserInput(tx) => {
                 let map: HashMap<String, Answer> =
@@ -73,7 +90,8 @@ impl PromptRegistry {
                         )
                     })?;
                 tx.send(map)
-                    .map_err(|_| "agent dropped user-input receiver".to_string())
+                    .map_err(|_| "agent dropped user-input receiver".to_string())?;
+                Ok("")
             }
         }
     }
@@ -104,6 +122,33 @@ mod tests {
         let id = reg.register(PendingPrompt::Approval(tx));
         reg.respond(&id, "yes").expect("respond ok");
         assert_eq!(rx.await.expect("receive"), ApprovalDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_is_open_until_it_is_answered_or_its_turn_goes_away() {
+        let reg = PromptRegistry::default();
+        assert!(!reg.is_open("never-registered"));
+
+        let (tx, _rx) = oneshot::channel();
+        let answered = reg.register(PendingPrompt::Approval(tx));
+        assert!(reg.is_open(&answered));
+        // The answer announced to other windows is the decision, however the
+        // reply spelled it.
+        assert_eq!(reg.respond(&answered, "a"), Ok("always"));
+        assert!(!reg.is_open(&answered));
+
+        // A cancelled turn drops its end; the entry stays until the session
+        // clears, and must not be offered to a window that opens meanwhile.
+        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+        let abandoned = reg.register(PendingPrompt::Approval(tx));
+        drop(rx);
+        assert!(!reg.is_open(&abandoned));
+
+        let (tx, rx) = oneshot::channel::<HashMap<String, Answer>>();
+        let question = reg.register(PendingPrompt::UserInput(tx));
+        assert!(reg.is_open(&question));
+        assert_eq!(reg.respond(&question, "{}"), Ok(""));
+        assert!(rx.await.expect("receive").is_empty());
     }
 
     #[tokio::test]
