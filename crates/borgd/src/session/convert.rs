@@ -274,7 +274,13 @@ pub fn from_proto(event: pb::AgentEvent) -> Option<CoreEvent> {
         },
         Kind::ApprovalRequest(request) => CoreEvent::SystemNotice {
             category: PROMPT_REQUEST_APPROVAL.into(),
-            text: request.detail,
+            // A call with no arguments has no detail; the title still says
+            // what was asked.
+            text: if request.detail.trim().is_empty() {
+                request.title
+            } else {
+                request.detail
+            },
         },
         Kind::UserInputRequest(ui) => CoreEvent::SystemNotice {
             category: PROMPT_REQUEST_USER_INPUT.into(),

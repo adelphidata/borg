@@ -279,6 +279,7 @@ impl Agent {
         let pending = crate::approval::required(name, args, &self.approval_grants)?;
         let (respond, answer) = tokio::sync::oneshot::channel();
         let request = pending.request.clone();
+        tracing::info!(tool.name = %name, "approval requested");
         if event_tx
             .send(AgentEvent::ApprovalRequest { request, respond })
             .await

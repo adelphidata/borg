@@ -1801,12 +1801,59 @@ async fn name_task_session(session_key: &str, task_name: &str) {
     }
 }
 
+/// Most skipped actions a run's reply lists by name.
+const SKIPPED_ACTIONS_SHOWN: usize = 5;
+
+/// One skipped action as a line of the run's reply: its first line, cut short.
+fn skipped_action_line(detail: &str) -> String {
+    let first = detail.lines().next().unwrap_or_default().trim();
+    let mut line: String = first.chars().take(200).collect();
+    if line.len() < detail.trim().len() {
+        line.push('…');
+    }
+    line
+}
+
+/// The run's reply, followed by the actions it could not take. The agent is
+/// told to name them too, but what a run left undone should not depend on the
+/// model remembering to say so.
+fn with_skipped_actions(reply: String, skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return reply;
+    }
+    let mut note =
+        String::from("Not run, because these need approval and nobody was there to give it:");
+    for action in skipped.iter().take(SKIPPED_ACTIONS_SHOWN) {
+        note.push_str("\n- ");
+        note.push_str(action);
+    }
+    if skipped.len() > SKIPPED_ACTIONS_SHOWN {
+        note.push_str(&format!(
+            "\n- and {} more",
+            skipped.len() - SKIPPED_ACTIONS_SHOWN
+        ));
+    }
+    note.push_str(
+        "\nRun the task's steps from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own.",
+    );
+    let reply = reply.trim_end();
+    if reply.is_empty() {
+        note
+    } else {
+        format!("{reply}\n\n{note}")
+    }
+}
+
 /// Follows a task's turn to its end and returns the reply, or why there is
 /// none.
 ///
 /// A turn that asks the user something waits for an answer only while
-/// someone has the conversation open (`watched`); otherwise nobody could
-/// answer, so it stops there. Either way `timeout` bounds the whole turn.
+/// someone has the conversation open (`watched`). With nobody there, a
+/// question for input stops the run. An approval does not: the turn's bridge
+/// has answered it "nobody here", the agent goes on without that action, and
+/// the reply ends with the list of what was skipped. Stopping the whole run
+/// would throw away the reading a task did around one command that asks.
+/// Either way `timeout` bounds the whole turn.
 async fn collect_task_turn(
     mut event_rx: tokio::sync::mpsc::Receiver<cortex::agent::AgentEvent>,
     cancel: tokio_util::sync::CancellationToken,
@@ -1818,6 +1865,7 @@ async fn collect_task_turn(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut reply = String::new();
     let mut error: Option<String> = None;
+    let mut skipped: Vec<String> = Vec::new();
     loop {
         let event = match tokio::time::timeout_at(deadline, event_rx.recv()).await {
             Err(_) => {
@@ -1835,20 +1883,22 @@ async fn collect_task_turn(
                 cortex::agent::retract_text_tail(&mut reply, bytes)
             }
             AgentEvent::SystemNotice { category, text }
-                if (category == PROMPT_REQUEST_USER_INPUT
-                    || category == PROMPT_REQUEST_APPROVAL)
-                    && !watched() =>
+                if category == PROMPT_REQUEST_APPROVAL && !watched() =>
+            {
+                let action = skipped_action_line(&text);
+                if !skipped.contains(&action) {
+                    skipped.push(action);
+                }
+            }
+            AgentEvent::SystemNotice { category, text }
+                if category == PROMPT_REQUEST_USER_INPUT && !watched() =>
             {
                 cancel.cancel();
                 crate::heartbeat::drain_briefly(&mut event_rx).await;
                 let snippet: String = text.chars().take(200).collect();
-                return Err(if category == PROMPT_REQUEST_APPROVAL {
-                    format!(
-                        "stopped for approval with nobody there to give it: {snippet}. Run it from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own."
-                    )
-                } else {
-                    format!("stopped to ask for input with nobody there to answer: {snippet}")
-                });
+                return Err(format!(
+                    "stopped to ask for input with nobody there to answer: {snippet}"
+                ));
             }
             AgentEvent::Error(message) => error = Some(message),
             _ => {}
@@ -1856,7 +1906,7 @@ async fn collect_task_turn(
     }
     match error {
         Some(message) => Err(message),
-        None => Ok(reply),
+        None => Ok(with_skipped_actions(reply, &skipped)),
     }
 }
 
@@ -4374,9 +4424,64 @@ mod task_session_tests {
     }
 
     #[tokio::test]
-    async fn a_question_nobody_can_see_stops_the_turn() {
-        let (out, cancel) = collect(vec![prompt()], false).await;
-        assert!(out.unwrap_err().contains("rm -rf build"));
+    async fn an_approval_nobody_can_give_is_skipped_and_named_in_the_reply() {
+        let (out, cancel) = collect(
+            vec![
+                prompt(),
+                // The same command asked again is one skipped action.
+                prompt(),
+                AgentEvent::TextDelta("Checked the ports.".into()),
+            ],
+            false,
+        )
+        .await;
+        let reply = out.expect("the run finishes");
+        assert!(
+            reply.starts_with("Checked the ports.\n\nNot run,"),
+            "{reply}"
+        );
+        assert_eq!(reply.matches("- rm -rf build").count(), 1, "{reply}");
+        assert!(reply.contains("Ask before making changes"), "{reply}");
+        assert!(!cancel.is_cancelled(), "the rest of the run went on");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_only_wanted_approval_still_says_what_it_skipped() {
+        let (out, _) = collect(vec![prompt()], false).await;
+        let reply = out.expect("the run finishes");
+        assert!(reply.starts_with("Not run,"), "{reply}");
+        assert!(reply.contains("- rm -rf build"), "{reply}");
+    }
+
+    #[test]
+    fn a_long_list_of_skipped_actions_is_counted_not_spelled_out() {
+        let skipped: Vec<String> = (1..=8).map(|n| format!("touch f{n}")).collect();
+        let reply = with_skipped_actions(String::new(), &skipped);
+        assert!(reply.contains("- touch f5"), "{reply}");
+        assert!(!reply.contains("- touch f6"), "{reply}");
+        assert!(reply.contains("- and 3 more"), "{reply}");
+    }
+
+    #[test]
+    fn a_skipped_action_is_listed_by_its_first_line() {
+        assert_eq!(skipped_action_line("mkdir notes"), "mkdir notes");
+        assert_eq!(
+            skipped_action_line("cat > f <<EOF\nsecret\nEOF"),
+            "cat > f <<EOF…"
+        );
+        let long = "x".repeat(300);
+        let line = skipped_action_line(&long);
+        assert_eq!(line.chars().count(), 201, "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_question_for_input_nobody_can_see_stops_the_turn() {
+        let ask = AgentEvent::SystemNotice {
+            category: crate::session::convert::PROMPT_REQUEST_USER_INPUT.to_string(),
+            text: "1 pending".to_string(),
+        };
+        let (out, cancel) = collect(vec![ask], false).await;
+        assert!(out.unwrap_err().contains("1 pending"));
         assert!(cancel.is_cancelled());
     }
 

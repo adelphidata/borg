@@ -1992,6 +1992,71 @@ mod tests {
         );
     }
 
+    /// Runs a turn that asks for approval through the bridge a channel or a
+    /// scheduled run gets, and returns what that surface was sent.
+    async fn bridged_turn_that_asks(host: &SessionHost) -> Vec<cortex::agent::AgentEvent> {
+        let sub = host.subscribe();
+        let (_cancel, baseline) = host.start_turn("go".into(), Vec::new(), None, None).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(executor::bridge_turn(host.clone(), sub, baseline, tx));
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            seen.push(event);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn an_approval_no_window_can_show_is_answered_nobody_here() {
+        // A channel message or a scheduled run: the turn used to sit on the
+        // question until a timeout ended it with no reply.
+        let host = SessionHost::new(stub("s-unwatched", &[ASKS, "after"], 1));
+
+        let seen = bridged_turn_that_asks(&host).await;
+
+        assert!(
+            matches!(seen.last(), Some(cortex::agent::AgentEvent::TurnComplete)),
+            "the turn went on to its end ({} events)",
+            seen.len()
+        );
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                cortex::agent::AgentEvent::SystemNotice { category, text }
+                    if category == convert::PROMPT_REQUEST_APPROVAL && text == "mkdir notes"
+            )),
+            "the surface still hears what was asked"
+        );
+        let answers: Vec<String> = host
+            .replay_since(0)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                Some(Kind::PromptResolved(resolved)) => Some(resolved.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, ["unavailable"], "not allowed, not denied");
+    }
+
+    #[tokio::test]
+    async fn an_approval_a_window_can_show_is_left_for_the_person() {
+        let host = SessionHost::new(stub("s-watched", &[ASKS, "after"], 1));
+        let _window = host.subscribe();
+
+        let seen = bridged_turn_that_asks(&host).await;
+
+        assert!(host.awaiting_answer(), "the question is still open");
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, cortex::agent::AgentEvent::TurnComplete)),
+            "the turn ended without an answer"
+        );
+        host.cancel_turn().await;
+    }
+
     #[tokio::test]
     async fn append_assistant_message_reaches_backend() {
         // Pinned by Bug B: a heartbeat the daemon streamed to the TUI must
