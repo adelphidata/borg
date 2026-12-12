@@ -287,6 +287,28 @@ impl Config {
         self.llm.provider = Some(provider.to_string());
     }
 
+    /// Choose `provider` as the user's own pick (a picker, `/model`), the
+    /// in-memory twin of what `SettingsResolver::set("provider", …)` stores:
+    /// a move away from a provider that was set re-points the route at the
+    /// new one ([`Self::route_llm_to_provider`]); a first selection, or the
+    /// same provider again (case and spaces aside), keeps the endpoint and
+    /// keys configured so far.
+    pub fn select_provider(&mut self, provider: &str) {
+        let prior = self.llm.provider.as_deref().map(str::trim).unwrap_or("");
+        if !prior.is_empty() && !prior.eq_ignore_ascii_case(provider.trim()) {
+            self.route_llm_to_provider(provider);
+            // The key Settings saved for the new provider, as the daemon's
+            // load folds it in (`adopt_stored_api_key`).
+            if self.llm.api_key.is_none() {
+                let saved = self
+                    .stored_api_keys
+                    .get(&provider.trim().to_ascii_lowercase());
+                self.llm.api_key = saved.cloned().map(Into::into);
+            }
+        }
+        self.llm.provider = (!provider.is_empty()).then(|| provider.to_string());
+    }
+
     /// Applies compaction overrides to the LLM section; if none are set,
     /// returns a clone of self unchanged.
     pub fn with_compaction_overrides(&self) -> Config {
@@ -1081,6 +1103,49 @@ fn correct_provider_from_key(configured: Provider, key: &str) -> Provider {
 #[cfg(test)]
 mod route_llm_tests {
     use super::*;
+
+    #[test]
+    fn select_provider_resets_the_route_only_when_moving_away() {
+        let keyed = |provider: Option<&str>| {
+            let mut cfg = Config::default();
+            cfg.llm.provider = provider.map(String::from);
+            cfg.llm.api_key_env = "ANTHROPIC_API_KEY".into();
+            cfg.llm.base_url = Some("https://proxy.example/v1".into());
+            cfg
+        };
+        // Moving away: the old provider's variable and endpoint go.
+        let mut cfg = keyed(Some("anthropic"));
+        cfg.select_provider("openai");
+        assert_eq!(cfg.llm.provider.as_deref(), Some("openai"));
+        assert_eq!(cfg.llm.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(cfg.llm.base_url, None);
+        assert!(cfg.llm.api_key.is_none(), "no key was saved for openai");
+        // A key Settings saved for the new provider comes with it, as the
+        // daemon's own load would fold it in; another provider's does not.
+        let mut cfg = keyed(Some("anthropic"));
+        let saved = |value: &str| crate::security::secrets_resolve::ApiKeyRouting::Literal {
+            value: value.into(),
+        };
+        cfg.stored_api_keys
+            .insert("openai".into(), saved("sk-openai"));
+        cfg.stored_api_keys.insert("xai".into(), saved("xai-key"));
+        cfg.select_provider("OpenAI");
+        assert!(
+            matches!(&cfg.llm.api_key, Some(SecretRef::Literal { value }) if value == "sk-openai"),
+            "{:?}",
+            cfg.llm.api_key
+        );
+        // First selection and same provider keep what was configured.
+        for (prior, pick) in [(None, "openai"), (Some("anthropic"), " Anthropic")] {
+            let mut cfg = keyed(prior);
+            cfg.select_provider(pick);
+            assert_eq!(
+                cfg.llm.api_key_env, "ANTHROPIC_API_KEY",
+                "{prior:?} -> {pick}"
+            );
+            assert!(cfg.llm.base_url.is_some(), "{prior:?} -> {pick}");
+        }
+    }
 
     fn routed_from_openai() -> Config {
         let mut cfg = Config::default();

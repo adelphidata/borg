@@ -880,10 +880,9 @@ impl App<'_> {
             }
         };
 
-        if let Err(e) = self.config.apply_setting("provider", provider) {
-            self.push_system_message(format!("Error: {e}"));
-            return Ok(AppAction::Continue);
-        }
+        // Matches the daemon, which resets the old provider's route on the
+        // provider write below.
+        self.config.select_provider(provider);
         if let Err(e) = self.config.apply_setting("model", model) {
             self.push_system_message(format!("Error: {e}"));
             return Ok(AppAction::Continue);

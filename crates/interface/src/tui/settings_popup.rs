@@ -644,6 +644,9 @@ impl SettingsPopup {
             (self.provider_index + count - 1) % count
         };
         let (id, _, _) = PROVIDERS[self.provider_index];
+        // Matches the daemon, which resets the old provider's route on the
+        // provider write.
+        config.select_provider(id);
         let Some(action) = self.apply_and_save(config, "provider", id) else {
             return Ok(None);
         };
