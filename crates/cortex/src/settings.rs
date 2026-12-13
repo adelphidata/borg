@@ -384,6 +384,7 @@ impl SettingsResolver {
             })?;
             emit_settings_changed_if_relevant(key, stale.as_deref(), Some(&target)).await;
         }
+        self.reset_model_on_provider_change(new_provider).await?;
         tracing::info!(
             from = prior_provider.unwrap_or_default(),
             to = new_provider,
@@ -470,6 +471,31 @@ impl SettingsResolver {
                 .map(|_| ())
                 .with_context(failed),
         }
+    }
+
+    /// A model belongs to its provider. Found in QA: `borg settings set
+    /// provider anthropic` kept `openai/gpt-4o-mini`, and every turn failed
+    /// with "anthropic returned 404 (model not found)". When the new
+    /// provider's list does not carry the stored model, the model becomes
+    /// that provider's default, as the settings page does on a pick. A
+    /// provider with no list (a custom endpoint) keeps the model, which is
+    /// typed for it; a flow that picks a model writes it after the provider,
+    /// so its choice still wins.
+    async fn reset_model_on_provider_change(&self, new_provider: &str) -> Result<()> {
+        let provider = new_provider.trim().to_ascii_lowercase();
+        let listed = crate::llm::model_catalog::curated(&provider);
+        let Some(default) = crate::llm::model_catalog::default_model(&provider) else {
+            return Ok(());
+        };
+        let model = self.db.get_setting("model").await?.unwrap_or_default();
+        // An empty model already runs as the provider's default.
+        if model.is_empty() || listed.is_empty() || listed.iter().any(|(id, _)| *id == model) {
+            return Ok(());
+        }
+        self.db
+            .set_setting("model", &default)
+            .await
+            .with_context(|| format!("Failed to set the {provider} default model"))
     }
 
     /// The route [`Self::keep_route_for_provider`] kept for `provider`. An
@@ -1071,6 +1097,79 @@ mod tests {
         let clean = resolver.resolve().await.unwrap().llm;
         assert_eq!(clean.api_key_env, "OPENAI_API_KEY");
         assert!(clean.api_keys.is_empty());
+    }
+
+    /// Spec: after a provider switch the stored model is one the new
+    /// provider serves. Found in QA: `borg settings set provider anthropic`
+    /// after OpenRouter kept `openai/gpt-4o-mini` and every turn was a 404.
+    #[tokio::test]
+    async fn a_provider_change_takes_the_new_provider_default_model() {
+        let default_of = |p: &str| crate::llm::model_catalog::default_model(p).unwrap();
+        let listed_openai = crate::llm::model_catalog::curated("openai")
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| *id != default_of("openai"))
+            .expect("openai lists more than its default");
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(&str, Vec<(&str, String)>, String)> = vec![
+            (
+                "a model the new provider does not list",
+                vec![
+                    ("provider", "openrouter".into()),
+                    ("model", "openai/gpt-4o-mini".into()),
+                    ("provider", "anthropic".into()),
+                ],
+                default_of("anthropic"),
+            ),
+            (
+                "a model the new provider lists is kept",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", listed_openai.clone()),
+                    ("provider", "openai".into()),
+                ],
+                listed_openai.clone(),
+            ),
+            (
+                "a model picked after the provider wins",
+                vec![
+                    ("provider", "openrouter".into()),
+                    ("model", "openai/gpt-4o-mini".into()),
+                    ("provider", "anthropic".into()),
+                    ("model", "claude-custom".into()),
+                ],
+                "claude-custom".into(),
+            ),
+            (
+                "same provider again keeps any model",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", "claude-custom".into()),
+                    ("provider", "anthropic".into()),
+                ],
+                "claude-custom".into(),
+            ),
+            (
+                "a provider with no list keeps the typed model",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", "my-local-model".into()),
+                    ("provider", "custom".into()),
+                ],
+                "my-local-model".into(),
+            ),
+        ];
+        for (name, steps, expected) in cases {
+            let resolver = test_resolver().await;
+            for (key, value) in &steps {
+                resolver.set(key, value).await.unwrap();
+            }
+            assert_eq!(
+                resolver.resolve().await.unwrap().llm.model,
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
