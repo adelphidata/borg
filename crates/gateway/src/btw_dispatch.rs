@@ -105,11 +105,7 @@ pub async fn load_channel_snapshot(channel_name: &str, sender_id: &str) -> Vec<M
 /// Convert a stored DB row into a transcript `Message`. Tool messages and
 /// rows with no plain-text content are dropped — `/btw` runs without tools,
 /// so replaying tool exchanges into its prompt would only confuse the model.
-/// The row as the side agent reads it: user, assistant and system text only.
-/// Tool rows and empty rows are left out. Shared with the daemon's
-/// `Admin.AskAside`, so a `/btw` from a channel and one from the web see the
-/// same transcript.
-pub fn message_row_to_message(row: &MessageRow) -> Option<Message> {
+fn message_row_to_message(row: &MessageRow) -> Option<Message> {
     let content = row.content.as_ref()?.clone();
     let role = match row.role.as_str() {
         "user" => cortex::types::Role::User,

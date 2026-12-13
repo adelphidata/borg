@@ -173,10 +173,14 @@ pub(super) async fn ask_aside(
         ));
     }
     let (config, snapshot) = async {
-        let db = Database::open().await?;
-        let snapshot = match resolve_goal_session_id(&db, &req.session_id).await? {
-            Some(id) => aside_snapshot(&db.load_session_lineage_rows(&id).await?),
-            None => Vec::new(),
+        // An empty id asks without a transcript. It never falls back to the
+        // most recent session, which can be another conversation entirely.
+        let session_id = req.session_id.trim();
+        let snapshot = if session_id.is_empty() {
+            Vec::new()
+        } else {
+            let db = Database::open().await?;
+            aside_snapshot(db.load_session_lineage_rows(session_id).await?)
         };
         anyhow::Ok((cortex::config::Config::load_from_db().await?, snapshot))
     }
@@ -198,10 +202,31 @@ pub(super) async fn ask_aside(
     Ok(Response::new(protocols::admin::AsideReply { answer }))
 }
 
-/// The conversation as the side agent reads it.
-fn aside_snapshot(rows: &[cortex::db::MessageRow]) -> Vec<cortex::types::Message> {
-    rows.iter()
-        .filter_map(gateway::btw_dispatch::message_row_to_message)
+/// The conversation as the side agent reads it: the history the session's
+/// own model reads (compaction folded in, so a long conversation fits the
+/// context window), keeping user, assistant and system text only. The side
+/// agent has no tools, so tool rows and tool calls are left out.
+fn aside_snapshot(rows: Vec<cortex::db::MessageRow>) -> Vec<cortex::types::Message> {
+    use cortex::types::{Message, MessageContent, Role};
+    let events = cortex::conversation::events_from_rows(rows);
+    cortex::conversation::project_history(&events)
+        .into_iter()
+        .filter(|m| m.role != Role::Tool)
+        .filter_map(|m| {
+            let text = m.content.as_ref().map(MessageContent::full_text)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(Message {
+                content: Some(MessageContent::Text(text)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_blocks: None,
+                reasoning_content: None,
+                reasoning_model: None,
+                ..m
+            })
+        })
         .collect()
 }
 

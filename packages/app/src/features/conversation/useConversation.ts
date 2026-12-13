@@ -1243,11 +1243,16 @@ export function useConversation(target: string | undefined): Conversation {
       };
       // The mode is a global setting: it needs no session, and must not wait
       // for one, or `/mode plan` typed early would go to the model as prose.
-      if (cmd.kind === "mode") {
+      if (cmd.kind === "mode" || cmd.kind === "usage") {
         void runArgCommand(borg, "", cmd, saveSetting).then(answer);
         return true;
       }
-      if (!sessionId) return false;
+      // Taken even before the conversation is open: handed back, the composer
+      // would hold it and later send it to the model as an ordinary turn.
+      if (!sessionId) {
+        answer("Borg is still opening this conversation. Try again in a moment.");
+        return true;
+      }
       void (async () => {
         // Asked fresh rather than read from the ref: an empty id makes the
         // daemon pick its most recent session, which can be another

@@ -1147,6 +1147,21 @@ describe("useConversation commands", () => {
     expect(daemon.calls.some((c) => c.method === "Send")).toBe(false);
   });
 
+  it("keeps /btw typed before the conversation opens out of the model's turn", () => {
+    const daemon = fakeDaemon(OPEN);
+    const conv = mount(daemon);
+    let taken = false;
+    act(() => {
+      taken = conv.current.runCommand("/btw which day?");
+    });
+    expect(taken).toBe(true);
+    expect(conv.current.cells.at(-1)).toMatchObject({
+      kind: "notice",
+      text: expect.stringContaining("still opening"),
+    });
+    expect(daemon.calls.some((c) => c.method === "Send" || c.method === "AskAside")).toBe(false);
+  });
+
   it("leaves ordinary text to be sent", async () => {
     const conv = mount(fakeDaemon(OPEN));
     await ready(conv);

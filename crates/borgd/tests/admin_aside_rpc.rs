@@ -229,3 +229,89 @@ async fn an_empty_question_and_a_failed_call_are_refused_in_plain_words() {
     assert_eq!(failed.code(), tonic::Code::Unavailable);
     assert!(!failed.message().is_empty());
 }
+
+/// The body of the one model request, as text.
+async fn sent_messages(h: &Harness) -> String {
+    let requests = h.model.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    body["messages"].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aside_with_no_session_reads_no_other_conversation() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply("No idea."))
+        .mount(&h.model)
+        .await;
+    let mut admin = client(&h).await;
+
+    admin
+        .ask_aside(AsideRequest {
+            session_id: String::new(),
+            question: "which day did we pick?".into(),
+        })
+        .await
+        .expect("answered");
+
+    // SESSION is the most recent conversation; an empty id must not borrow it.
+    let sent = sent_messages(&h).await;
+    assert!(!sent.contains("Ship the release"), "{sent}");
+    assert!(sent.contains("which day did we pick?"), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aside_reads_the_compacted_conversation_not_the_raw_log() {
+    let _g = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let h = start().await;
+    let db = Database::open().await.unwrap();
+    let rows = db.load_session_lineage_rows(SESSION).await.unwrap();
+    let first = rows.first().expect("seeded rows").id;
+    let tail = db
+        .insert_message(
+            SESSION,
+            "user",
+            Some("And the changelog?"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    db.append_compaction_checkpoint(
+        SESSION,
+        first,
+        tail - 1,
+        "Release day settled as Friday.",
+        "test-model",
+    )
+    .await
+    .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(reply("Friday."))
+        .mount(&h.model)
+        .await;
+    let mut admin = client(&h).await;
+
+    admin
+        .ask_aside(AsideRequest {
+            session_id: SESSION.into(),
+            question: "which day?".into(),
+        })
+        .await
+        .expect("answered");
+
+    let sent = sent_messages(&h).await;
+    assert!(sent.contains("Release day settled as Friday."), "{sent}");
+    assert!(sent.contains("And the changelog?"), "{sent}");
+    assert!(!sent.contains("Ship the release on Friday"), "{sent}");
+}
