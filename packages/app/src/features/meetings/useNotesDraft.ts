@@ -44,6 +44,9 @@ export function useNotesDraft(meetingId: string, saved: string | undefined): Not
   useEffect(() => {
     if (seeded.current || saved === undefined) return;
     seeded.current = true;
+    // Typed before the saved notes arrived: the words on screen are newer,
+    // and the next save must not be the old text.
+    if (pending.current) return;
     latest.current = saved;
     setText(saved);
   }, [saved]);
