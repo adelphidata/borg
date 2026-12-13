@@ -1441,17 +1441,20 @@ pub(crate) fn build_openai_request(
         );
     }
     // OpenAI's reasoning families (o-series, gpt-5*) replaced `max_tokens` with
-    // `max_completion_tokens` on the Chat Completions wire. Rewrite at the JSON
-    // boundary so the in-Rust `ChatRequest` struct stays single-named while the
-    // wire shape matches the endpoint. Match is model-driven (registry slug),
-    // not provider-driven, because the same slug routed through any host that
-    // proxies to api.openai.com (OpenRouter `openai/o3`, Azure deployments
-    // named after reasoning models) needs the same field name.
-    if super::model_registry::uses_max_completion_tokens(request.model) {
+    // `max_completion_tokens` on the Chat Completions wire, and take only the
+    // default `temperature`: either one sent the old way is a 400 on every
+    // turn. Rewrite at the JSON boundary so the in-Rust `ChatRequest` struct
+    // stays single-named while the wire shape matches the endpoint. Match is
+    // model-driven, not provider-driven, because the same model routed
+    // through any host that proxies to api.openai.com (OpenRouter
+    // `openai/o3`, Azure deployments named after reasoning models) needs the
+    // same shape.
+    if super::model_registry::is_openai_reasoning_model(request.model) {
         if let Some(obj) = body.as_object_mut() {
             if let Some(v) = obj.remove("max_tokens") {
                 obj.insert("max_completion_tokens".to_string(), v);
             }
+            obj.remove("temperature");
         }
     }
     Ok(body)
@@ -3832,6 +3835,51 @@ mod tests {
         assert_eq!(params["properties"]["id"]["minLength"], 1);
         assert_eq!(params["properties"]["id"]["maxLength"], 36);
         assert_eq!(params["properties"]["tags"]["maxItems"], 4);
+    }
+
+    /// Found live: every `gpt-5.5` turn failed with OpenAI's 400
+    /// "Unsupported parameter: 'max_tokens'", then with "'temperature' does
+    /// not support 0.7". A reasoning model's body carries
+    /// `max_completion_tokens` and neither `max_tokens` nor `temperature`,
+    /// through OpenAI itself or a host that proxies it; an older chat model
+    /// keeps both.
+    #[test]
+    fn a_reasoning_model_is_sent_max_completion_tokens() {
+        let messages = vec![Message::user("hi")];
+        for (provider, model, reasoning) in [
+            (Provider::OpenAi, "gpt-5.5", true),
+            (Provider::OpenRouter, "openai/gpt-5.5", true),
+            (Provider::OpenAi, "o4-mini", true),
+            (Provider::OpenAi, "gpt-4.1", false),
+        ] {
+            let request = TransportRequest {
+                provider,
+                model,
+                messages: &messages,
+                tools: None,
+                llm_config: default_llm_config(),
+                prompt_cache_key: None,
+                system_stable_prefix: None,
+                cost_events_enabled: false,
+            };
+            let body = build_openai_request(&request, false).expect("body");
+            assert_eq!(
+                body.get("max_completion_tokens").is_some(),
+                reasoning,
+                "{model}: {body}"
+            );
+            assert_eq!(
+                body.get("max_tokens").is_some(),
+                !reasoning,
+                "{model}: {body}"
+            );
+            // Only the default temperature is accepted; leaving it out is that.
+            assert_eq!(
+                body.get("temperature").is_some(),
+                !reasoning,
+                "{model}: {body}"
+            );
+        }
     }
 
     /// Gemini bills thought tokens against the output cap, so a thinking-on
