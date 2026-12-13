@@ -132,6 +132,11 @@ type CellBody =
        * is not a network fault and must not be worded as one.
        */
       rateLimited?: boolean;
+      /**
+       * An answer to a command the user typed (`/btw`, `/goal`, …). The daemon
+       * keeps no record of it, so a reopen that reloads the history keeps it.
+       */
+      command?: boolean;
     }
   | { kind: "error"; text: string }
   | {
@@ -852,6 +857,10 @@ export function useConversation(target: string | undefined): Conversation {
   const heldCommands = useRef<string[]>([]);
   const heldNotices = useRef<string[]>([]);
   const historyShown = useRef(false);
+  /** The conversation the held commands were typed into; a retry keeps them. */
+  const heldFor = useRef<string | undefined>(undefined);
+  /** Held commands still running; a message typed after them waits for them. */
+  const [heldRunning, setHeldRunning] = useState(0);
   /** The id a session resumes by. Empty until somebody has sent to it. */
   const agentSessionId = useRef("");
   /** The title as of the last finished turn; the open's own title until then. */
@@ -966,8 +975,14 @@ export function useConversation(target: string | undefined): Conversation {
       setGone(false);
       stopTurnClock();
       generation.current += 1;
-      heldCommands.current = [];
-      heldNotices.current = [];
+      const forGeneration = generation.current;
+      // A retry of the same conversation keeps what was typed while the
+      // failed open was in flight; another conversation starts clean.
+      if (heldFor.current !== (target ?? "")) {
+        heldCommands.current = [];
+        heldNotices.current = [];
+      }
+      heldFor.current = target ?? "";
       historyShown.current = false;
       agentSessionId.current = "";
       stopRequested.current = false;
@@ -982,10 +997,15 @@ export function useConversation(target: string | undefined): Conversation {
 
       const open = await borg.session.open(resumeId ? { resumeId } : {});
       const state = await borg.session.getState({ sessionId: open.sessionId });
-      if (state.agentSessionId) {
-        const history = await borg.admin.getSession({ id: state.agentSessionId });
-        setCells(historyCells(history.messages));
+      const history = state.agentSessionId
+        ? await borg.admin.getSession({ id: state.agentSessionId })
+        : undefined;
+      // Another open started meanwhile: this one must not show its history,
+      // nor hand its session to commands typed into the other conversation.
+      if (forGeneration !== generation.current) {
+        return { title: state.title, agentSessionId: state.agentSessionId };
       }
+      if (history) setCells(historyCells(history.messages));
 
       lastSeq.current = Number(open.lastEventSeq);
       agentSessionId.current = state.agentSessionId;
@@ -994,7 +1014,12 @@ export function useConversation(target: string | undefined): Conversation {
       if (held.length > 0) {
         setCells((prev) => [
           ...prev,
-          ...held.map((text) => ({ kind: "notice" as const, text, at: Date.now() })),
+          ...held.map((text) => ({
+            kind: "notice" as const,
+            text,
+            command: true,
+            at: Date.now(),
+          })),
         ]);
       }
       setSessionId(open.sessionId);
@@ -1183,7 +1208,13 @@ export function useConversation(target: string | undefined): Conversation {
             })
           : undefined;
         if (!current()) return;
-        if (history) setCells(historyCells(history.messages));
+        // Answers to commands are not in the stored history; keep them.
+        if (history) {
+          setCells((prev) => [
+            ...historyCells(history.messages),
+            ...prev.filter((cell) => cell.kind === "notice" && cell.command),
+          ]);
+        }
         lastSeq.current = Number(open.lastEventSeq);
         agentSessionId.current = live.agentSessionId;
         stopRequested.current = false;
@@ -1249,10 +1280,14 @@ export function useConversation(target: string | undefined): Conversation {
    * with a notice. False when `text` is not one of them, so the caller sends
    * it as an ordinary message.
    */
-  const runCommand = useCallback(
-    (text: string): boolean => {
+  /**
+   * Runs `text` when it is a command, settling once its answer is shown.
+   * Undefined when it is not one.
+   */
+  const execCommand = useCallback(
+    (text: string): Promise<void> | undefined => {
       const cmd = parseArgCommand(text);
-      if (!cmd) return false;
+      if (!cmd) return undefined;
       const forGeneration = generation.current;
       const answer = (reply: string) => {
         if (forGeneration !== generation.current) return;
@@ -1260,22 +1295,24 @@ export function useConversation(target: string | undefined): Conversation {
           heldNotices.current.push(reply);
           return;
         }
-        setCells((prev) => [...prev, { kind: "notice", text: reply, at: Date.now() }]);
+        setCells((prev) => [
+          ...prev,
+          { kind: "notice", text: reply, command: true, at: Date.now() },
+        ]);
       };
       // The mode is a global setting: it needs no session, and must not wait
       // for one, or `/mode plan` typed early would go to the model as prose.
       if (cmd.kind === "mode" || cmd.kind === "usage") {
-        void runArgCommand(borg, "", cmd, saveSetting).then(answer);
-        return true;
+        return runArgCommand(borg, "", cmd, saveSetting).then(answer);
       }
       // Taken even before the conversation is open: handed back, the composer
       // would hold it and later send it to the model as an ordinary turn. It
       // runs once the session is there.
       if (!sessionId) {
         heldCommands.current.push(text);
-        return true;
+        return Promise.resolve();
       }
-      void (async () => {
+      return (async () => {
         // Asked fresh rather than read from the ref: an empty id makes the
         // daemon pick its most recent session, which can be another
         // conversation entirely.
@@ -1283,22 +1320,55 @@ export function useConversation(target: string | undefined): Conversation {
           (s) => s.agentSessionId || agentSessionId.current,
           () => agentSessionId.current,
         );
-        if (!agentId) {
+        // A conversation nobody has written in yet has no id. An aside there
+        // is simply asked without one; everything else needs the conversation.
+        if (!agentId && cmd.kind !== "btw") {
           answer("Borg could not find this conversation. Try again in a moment.");
           return;
         }
         answer(await runArgCommand(borg, agentId, cmd, saveSetting, sessionId));
       })();
-      return true;
     },
     [borg, sessionId, saveSetting],
   );
 
-  // Commands typed while the conversation was opening.
+  /**
+   * Runs `/goal …`, `/heartbeat …`, `/mode …`, `/rollback …` or `/btw …`
+   * against this conversation and answers with a notice. False when `text` is
+   * not one of them, so the caller sends it as an ordinary message.
+   */
+  const runCommand = useCallback(
+    (text: string): boolean => {
+      const run = execCommand(text);
+      if (!run) return false;
+      run.catch((error: unknown) => console.warn("running a command failed", error));
+      return true;
+    },
+    [execCommand],
+  );
+
+  // Commands typed while the conversation was opening, in the order typed.
+  // Until they have run, `ready` stays false, so a message typed after them
+  // is sent after them.
   useEffect(() => {
     if (!sessionId) return;
-    for (const text of heldCommands.current.splice(0)) runCommand(text);
-  }, [sessionId, runCommand]);
+    const held = heldCommands.current.splice(0);
+    if (held.length === 0) return;
+    const forGeneration = generation.current;
+    setHeldRunning((n) => n + 1);
+    void (async () => {
+      try {
+        for (const text of held) {
+          if (forGeneration !== generation.current) break;
+          await execCommand(text)?.catch((error: unknown) =>
+            console.warn("running a held command failed", error),
+          );
+        }
+      } finally {
+        setHeldRunning((n) => n - 1);
+      }
+    })();
+  }, [sessionId, execCommand]);
 
   /**
    * Sends the last message again, when nothing came back the first time.
@@ -1538,7 +1608,7 @@ export function useConversation(target: string | undefined): Conversation {
   return {
     opened: titled,
     sessionId,
-    ready: sessionId !== undefined,
+    ready: sessionId !== undefined && heldRunning === 0,
     cells,
     plan,
     busy,

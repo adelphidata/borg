@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { act, render, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { BorgError, GrpcStatus, type session as sessionPb } from "@borg/client";
@@ -38,6 +39,28 @@ function mount(daemon: ReturnType<typeof fakeDaemon>, target?: string) {
     </MemoryRouter>,
   );
   return seen;
+}
+
+/** Like `mount`, with a way to point the hook at another conversation. */
+function mountSwitchable(daemon: ReturnType<typeof fakeDaemon>, first: string) {
+  const seen: { current: Conversation } = { current: undefined as never };
+  let setTarget: (target: string) => void = () => {};
+  function Probe() {
+    const [target, set] = useState(first);
+    setTarget = set;
+    seen.current = useConversation(target);
+    return null;
+  }
+  render(
+    <MemoryRouter>
+      <PlatformProvider
+        platform={{ kind: "desktop", transport: daemon.transport, titleBarDrag: false }}
+      >
+        <Probe />
+      </PlatformProvider>
+    </MemoryRouter>,
+  );
+  return { seen, switchTo: (target: string) => act(() => setTarget(target)) };
 }
 
 const ready = async (conv: { current: Conversation }) =>
@@ -1184,6 +1207,136 @@ describe("useConversation commands", () => {
         text: expect.stringContaining("Use /btw <question>"),
       }),
     );
+  });
+
+  it("asks /btw in a conversation nobody has written in yet, without a transcript", async () => {
+    // A new conversation has no agent session id until the first turn, and
+    // the daemon answers an aside without one.
+    const daemon = fakeDaemon({
+      ...OPEN,
+      GetState: { ...OPEN.GetState, agentSessionId: "" },
+      AskAside: { answer: "5432." },
+    });
+    const conv = mount(daemon, "new");
+    await ready(conv);
+    act(() => {
+      conv.current.runCommand("/btw what port does postgres use?");
+    });
+    await waitFor(() =>
+      expect(conv.current.cells.at(-1)).toMatchObject({
+        kind: "notice",
+        text: "Aside: what port does postgres use?\n5432.",
+      }),
+    );
+    expect(daemon.calls.find((c) => c.method === "AskAside")?.request).toMatchObject({
+      sessionId: "",
+    });
+  });
+
+  it("keeps a command typed during a failed open, and runs it when the retry opens", async () => {
+    let failOpen: (error: Error) => void = () => {};
+    const daemon = fakeDaemon({
+      ...OPEN,
+      Open: new Promise((_, reject) => (failOpen = reject)),
+      AskAside: { answer: "Friday." },
+    });
+    const conv = mount(daemon);
+    act(() => {
+      conv.current.runCommand("/btw which day?");
+    });
+    await act(async () => failOpen(new BorgError(GrpcStatus.Unavailable, "daemon down")));
+    await waitFor(() => expect(conv.current.opened.state).toBe("error"));
+
+    daemon.answer("Open", OPEN.Open);
+    act(() => conv.current.opened.refetch());
+    await ready(conv);
+    await waitFor(() =>
+      expect(conv.current.cells.at(-1)).toMatchObject({ text: "Aside: which day?\nFriday." }),
+    );
+  });
+
+  it("holds a message typed after a held command until the command has run", async () => {
+    // The composer sends its queued message once `ready`; a command typed
+    // before it must reach the daemon first, or `/rollback` lands mid-turn.
+    let answerAside: (reply: unknown) => void = () => {};
+    const daemon = fakeDaemon({
+      ...OPEN,
+      AskAside: new Promise((resolve) => (answerAside = resolve)),
+    });
+    const conv = mount(daemon);
+    act(() => {
+      conv.current.runCommand("/btw which day?");
+    });
+    await ready(conv);
+    await waitFor(() => expect(daemon.calls.some((c) => c.method === "AskAside")).toBe(true));
+    expect(conv.current.ready).toBe(false);
+    await act(async () => answerAside({ answer: "Friday." }));
+    await waitFor(() => expect(conv.current.ready).toBe(true));
+  });
+
+  it("runs a held command in the conversation it was typed into, not one left mid-open", async () => {
+    let openA: (reply: unknown) => void = () => {};
+    let openB: (reply: unknown) => void = () => {};
+    const daemon = fakeDaemon({
+      ...OPEN,
+      Open: (r: { resumeId?: string }) =>
+        new Promise((resolve) =>
+          r.resumeId === "agent-A" ? (openA = resolve) : (openB = resolve),
+        ),
+      GetState: (r: { sessionId: string }) => ({
+        ...OPEN.GetState,
+        agentSessionId: r.sessionId === "live-A" ? "agent-A" : "agent-B",
+      }),
+      AskAside: { answer: "Friday." },
+    });
+    const { seen: conv, switchTo } = mountSwitchable(daemon, "agent-A");
+    await waitFor(() => expect(daemon.calls.some((c) => c.method === "Open")).toBe(true));
+    switchTo("agent-B");
+    await waitFor(() => expect(daemon.calls.filter((c) => c.method === "Open")).toHaveLength(2));
+    act(() => {
+      conv.current.runCommand("/btw which day?");
+    });
+
+    await act(async () => openA({ sessionId: "live-A", lastEventSeq: 1 }));
+    expect(conv.current.sessionId).toBeUndefined();
+    expect(daemon.calls.some((c) => c.method === "AskAside")).toBe(false);
+
+    await act(async () => openB({ sessionId: "live-B", lastEventSeq: 1 }));
+    await waitFor(() => expect(conv.current.sessionId).toBe("live-B"));
+    await waitFor(() =>
+      expect(daemon.calls.find((c) => c.method === "AskAside")?.request).toMatchObject({
+        sessionId: "agent-B",
+      }),
+    );
+  });
+
+  it("keeps an aside's answer when a daemon restart reloads the history", async () => {
+    // The daemon keeps no record of an aside, so the reloaded history cannot
+    // bring it back.
+    const daemon = fakeDaemon({ ...OPEN, AskAside: { answer: "Friday." } });
+    const conv = mount(daemon);
+    await ready(conv);
+    act(() => {
+      conv.current.runCommand("/btw which day?");
+    });
+    await waitFor(() =>
+      expect(conv.current.cells.at(-1)).toMatchObject({ text: "Aside: which day?\nFriday." }),
+    );
+
+    daemon.answer("Open", { sessionId: "live-1", lastEventSeq: 9 });
+    daemon.answer("GetSession", { messages: [{ role: "user", text: "hello" }] });
+    const stream = daemon.streams.filter((s) => s.method === "Stream").at(-1)!;
+    act(() =>
+      stream.handlers.onError?.(new BorgError(GrpcStatus.NotFound, "session live-1 not found")),
+    );
+    await waitFor(() =>
+      expect(daemon.streams.filter((s) => s.method === "Stream").at(-1)?.request).toEqual({
+        sessionId: "live-1",
+        sinceEventSeq: 9,
+      }),
+    );
+    expect(conv.current.cells.map((c) => c.kind)).toEqual(["user", "notice"]);
+    expect(conv.current.cells.at(-1)).toMatchObject({ text: "Aside: which day?\nFriday." });
   });
 
   it("leaves ordinary text to be sent", async () => {
