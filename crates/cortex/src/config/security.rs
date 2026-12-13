@@ -271,6 +271,12 @@ pub struct SecurityConfig {
     /// there would be an approval prompt by another name.
     #[serde(default)]
     pub scheduled_command_sandbox: bool,
+    /// Whether this Borg may run commands on its host at all: `run_shell`,
+    /// the TUI's `!` shell mode, scheduled `command` tasks and every
+    /// `pre_run_command`. On by default. A hosted Borg turns it off, so
+    /// every action it takes goes through its organization's gateway.
+    #[serde(default = "crate::config::media::default_true")]
+    pub host_commands: bool,
     /// Global emergency stop (`borg pause` / `borg resume`). While true, the
     /// daemon starts no NEW work: scheduled-task dispatch is deferred,
     /// gateway/interactive turns get a "paused" notice, and heartbeat prompt
@@ -389,6 +395,7 @@ impl Default for SecurityConfig {
             max_shell_output_bytes: default_max_shell_output_bytes(),
             url_policy: UrlPolicyConfig::default(),
             scheduled_command_sandbox: false,
+            host_commands: true,
             emergency_paused: false,
             allow_instruction_writes: false,
             ask_before_changes: true,

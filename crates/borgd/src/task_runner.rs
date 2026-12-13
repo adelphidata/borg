@@ -608,7 +608,7 @@ pub(crate) async fn build_filtered_sh_command(
     config: &Config,
     cwd: &std::path::Path,
 ) -> Result<tokio::process::Command, CommandGateDenial> {
-    if let Err(denial) = check_scheduled_command(command, &config.policy) {
+    if let Err(denial) = check_scheduled_command(command, config) {
         cortex::tasks::audit_scheduled_denial(command, denial).await;
         return Err(denial);
     }

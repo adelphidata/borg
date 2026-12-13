@@ -328,7 +328,7 @@ async fn warn_denied_command_tasks(db: &Database, config: &Config) -> Result<usi
         if task.task_type != "command" || task.status != crate::tasks::TASK_STATUS_ACTIVE {
             continue;
         }
-        if let Err(denial) = crate::tasks::check_scheduled_command(&task.prompt, &config.policy) {
+        if let Err(denial) = crate::tasks::check_scheduled_command(&task.prompt, config) {
             flagged += 1;
             tracing::warn!(
                 task_id = %task.id,

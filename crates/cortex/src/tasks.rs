@@ -28,6 +28,9 @@ pub enum CommandGateDenial {
     /// Refused because the command writes Borg's own control-plane files or
     /// flips a security setting via the CLI.
     ControlPlane,
+    /// Refused because `security.host_commands` is off: this Borg runs no
+    /// command on its host.
+    HostCommandsDisabled,
 }
 
 impl CommandGateDenial {
@@ -48,6 +51,10 @@ impl CommandGateDenial {
                  secrets, hooks.json) or changing settings via `borg settings set` is not \
                  permitted."
             }
+            Self::HostCommandsDisabled => {
+                "Scheduled command refused: running commands is turned off on this Borg \
+                 (security.host_commands)."
+            }
         }
     }
 }
@@ -60,8 +67,12 @@ impl CommandGateDenial {
 /// instead of a task that fails unattended hours later.
 pub fn check_scheduled_command(
     command: &str,
-    policy: &crate::policy::ExecutionPolicy,
+    config: &crate::config::Config,
 ) -> Result<(), CommandGateDenial> {
+    if !config.security.host_commands {
+        return Err(CommandGateDenial::HostCommandsDisabled);
+    }
+    let policy = &config.policy;
     if crate::tool_handlers::filesystem::shell_command_targets_control_plane(command) {
         return Err(CommandGateDenial::ControlPlane);
     }
@@ -82,6 +93,7 @@ pub async fn audit_scheduled_denial(command: &str, denial: CommandGateDenial) {
             "reason": match denial {
                 CommandGateDenial::Policy => "policy",
                 CommandGateDenial::ControlPlane => "control_plane_write",
+                CommandGateDenial::HostCommandsDisabled => "host_commands_disabled",
             },
             "command_redacted": crate::security::redact_command_for_audit(command),
         }),
@@ -1139,7 +1151,7 @@ mod tests {
     fn scheduled_command_gate_matches_run_shell_refusals() {
         // The bypass this closes: anything `run_shell` refuses must also be
         // refused when it arrives as a scheduled command instead.
-        let policy = crate::policy::ExecutionPolicy::default();
+        let config = crate::config::Config::default();
         let cases: &[(&str, Option<CommandGateDenial>)] = &[
             ("rm -rf /", Some(CommandGateDenial::Policy)),
             (
@@ -1161,9 +1173,19 @@ mod tests {
             ("echo daily check", None),
         ];
         for (command, expected) in cases {
-            let got = check_scheduled_command(command, &policy).err();
+            let got = check_scheduled_command(command, &config).err();
             assert_eq!(got, *expected, "gate verdict wrong for {command:?}");
         }
+    }
+
+    #[test]
+    fn host_commands_off_refuses_every_scheduled_command() {
+        let mut config = crate::config::Config::default();
+        config.security.host_commands = false;
+        assert_eq!(
+            check_scheduled_command("echo daily check", &config),
+            Err(CommandGateDenial::HostCommandsDisabled)
+        );
     }
 
     #[test]
