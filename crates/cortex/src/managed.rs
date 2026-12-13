@@ -17,6 +17,19 @@
 //!
 //! The file is read once per process. A named file that is missing or invalid
 //! is an error at every settings access, never a silent fallback to unmanaged.
+//!
+//! A `hosted` block makes this a Borg an organization runs for one person,
+//! reached only through its web UI behind the organization's sign-in:
+//!
+//! ```json
+//! { "version": 1, "hosted": { "owner_header": "x-borg-owner" }, "settings": { } }
+//! ```
+//!
+//! The owner is not in the file, which is shared by every hosted Borg: it is
+//! the pod's own `BORG_HOSTED_OWNER`. The gateway then serves only the web UI
+//! and health checks, accepts a request only when `owner_header` names the
+//! owner, and the daemon refuses the RPCs that would reach past the
+//! organization's controls.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +43,9 @@ use crate::settings::config_value_for_key;
 
 /// The environment variable that names the managed config file.
 pub const MANAGED_CONFIG_ENV: &str = "BORG_MANAGED_CONFIG";
+
+/// The environment variable that names a hosted Borg's owner.
+pub const HOSTED_OWNER_ENV: &str = "BORG_HOSTED_OWNER";
 
 /// The only file format this build reads.
 const SUPPORTED_VERSION: u32 = 1;
@@ -46,6 +62,25 @@ pub struct ManagedSettingRefused {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedSettings {
     values: BTreeMap<String, String>,
+    hosted: Option<HostedSurface>,
+}
+
+/// How a hosted Borg is reached: only through its web UI, by its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedSurface {
+    /// The signed-in identity this Borg belongs to.
+    pub owner: String,
+    /// The request header, lowercase, that names the signed-in identity of a
+    /// request. Whatever fronts the Borg sets it from a verified token and
+    /// strips any copy a client sent.
+    pub owner_header: String,
+}
+
+impl HostedSurface {
+    /// True when `value`, the owner header of a request, names the owner.
+    pub fn is_owner(&self, value: Option<&str>) -> bool {
+        value.is_some_and(|v| v == self.owner)
+    }
 }
 
 #[derive(Deserialize)]
@@ -53,12 +88,21 @@ pub struct ManagedSettings {
 struct ManagedFile {
     version: u32,
     #[serde(default)]
+    hosted: Option<HostedFile>,
+    #[serde(default)]
     settings: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostedFile {
+    owner_header: String,
+}
+
 impl ManagedSettings {
-    /// Parse and validate a managed config document.
-    pub fn from_json(text: &str) -> Result<Self> {
+    /// Parse and validate a managed config document. `owner` is the hosted
+    /// owner, required when the document has a `hosted` block.
+    pub fn from_json(text: &str, owner: Option<&str>) -> Result<Self> {
         let file: ManagedFile = serde_json::from_str(text)
             .context("managed config is not valid JSON of the expected shape")?;
         if file.version != SUPPORTED_VERSION {
@@ -67,6 +111,7 @@ impl ManagedSettings {
                 file.version
             );
         }
+        let hosted = file.hosted.map(|h| hosted_surface(h, owner)).transpose()?;
         let defaults = Config::default();
         let mut values = BTreeMap::new();
         for (key, raw) in file.settings {
@@ -80,14 +125,19 @@ impl ManagedSettings {
                 .with_context(|| format!("managed config value for {key} is invalid"))?;
             values.insert(key, value);
         }
-        Ok(Self { values })
+        Ok(Self { values, hosted })
     }
 
     /// Read and validate the file at `path`.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path, owner: Option<&str>) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read managed config {}", path.display()))?;
-        Self::from_json(&text).with_context(|| format!("managed config {}", path.display()))
+        Self::from_json(&text, owner).with_context(|| format!("managed config {}", path.display()))
+    }
+
+    /// How this Borg is reached when it is hosted for one person.
+    pub fn hosted(&self) -> Option<&HostedSurface> {
+        self.hosted.as_ref()
     }
 
     /// The managed value of `key`, if it is managed.
@@ -149,6 +199,31 @@ impl ManagedSettings {
     }
 }
 
+fn hosted_surface(file: HostedFile, owner: Option<&str>) -> Result<HostedSurface> {
+    let owner = owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .ok_or_else(|| anyhow!("a hosted Borg needs its owner in {HOSTED_OWNER_ENV}"))?;
+    let header = file.owner_header.trim().to_ascii_lowercase();
+    let is_token = !header.is_empty()
+        && header
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !is_token {
+        bail!(
+            "hosted.owner_header {:?} is not a header name",
+            file.owner_header
+        );
+    }
+    if matches!(header.as_str(), "authorization" | "cookie" | "host") {
+        bail!("hosted.owner_header cannot be {header}");
+    }
+    Ok(HostedSurface {
+        owner: owner.to_string(),
+        owner_header: header,
+    })
+}
+
 /// A JSON value in the string form the settings table stores: a string as
 /// itself, a boolean or number as its literal, a list or object as compact
 /// JSON.
@@ -182,10 +257,12 @@ fn load_from_env() -> Result<Option<Arc<ManagedSettings>>> {
         bail!("{MANAGED_CONFIG_ENV} is set but empty");
     }
     let path = PathBuf::from(path);
-    let managed = ManagedSettings::load(&path)?;
+    let owner = std::env::var(HOSTED_OWNER_ENV).ok();
+    let managed = ManagedSettings::load(&path, owner.as_deref())?;
     tracing::info!(
         path = %path.display(),
         keys = managed.values.len(),
+        hosted = managed.hosted.is_some(),
         "managed settings loaded"
     );
     Ok(Some(Arc::new(managed)))
@@ -196,7 +273,31 @@ mod tests {
     use super::*;
 
     fn parse(text: &str) -> Result<ManagedSettings> {
-        ManagedSettings::from_json(text)
+        ManagedSettings::from_json(text, None)
+    }
+
+    #[test]
+    fn a_hosted_block_needs_an_owner_and_a_plain_header() {
+        let doc = r#"{"version":1,"hosted":{"owner_header":"X-Borg-Owner"}}"#;
+        let err = ManagedSettings::from_json(doc, None).unwrap_err();
+        assert!(err.to_string().contains(HOSTED_OWNER_ENV), "{err}");
+        assert!(ManagedSettings::from_json(doc, Some("  ")).is_err());
+
+        let m = ManagedSettings::from_json(doc, Some("user-1")).unwrap();
+        let hosted = m.hosted().unwrap();
+        assert_eq!(hosted.owner_header, "x-borg-owner");
+        assert!(hosted.is_owner(Some("user-1")));
+        assert!(!hosted.is_owner(Some("user-2")));
+        assert!(!hosted.is_owner(None));
+
+        for bad in ["", "x borg", "authorization", "x:y"] {
+            let doc = format!(r#"{{"version":1,"hosted":{{"owner_header":"{bad}"}}}}"#);
+            assert!(
+                ManagedSettings::from_json(&doc, Some("u")).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse(r#"{"version":1}"#).unwrap().hosted().is_none());
     }
 
     #[test]

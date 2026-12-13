@@ -728,7 +728,7 @@ mod tests {
     }
 
     async fn managed_resolver(json: &str) -> SettingsResolver {
-        let managed = crate::managed::ManagedSettings::from_json(json).unwrap();
+        let managed = crate::managed::ManagedSettings::from_json(json, None).unwrap();
         SettingsResolver::new(Database::test_db().await.with_managed(managed))
     }
 

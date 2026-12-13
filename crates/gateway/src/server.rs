@@ -213,7 +213,13 @@ impl GatewayServer {
             shutdown: self.shutdown.clone(),
         });
 
-        let app = build_router(state.clone(), &self.config, self.grpc_web.clone());
+        // A managed config that cannot be read never gets this far: the
+        // daemon cannot open its database without it.
+        let hosted = cortex::managed::current()
+            .ok()
+            .flatten()
+            .and_then(|m| m.hosted().cloned());
+        let app = build_router(state.clone(), &self.config, self.grpc_web.clone(), hosted);
 
         // Probe before bind: another borgd already serving this port is an
         // idempotent no-op (parent will park on `shutdown`), avoiding a
@@ -1055,14 +1061,28 @@ async fn run_channel_poll_loop(
 /// Build the gateway's axum router: health/introspection routes, internal
 /// control routes, webhook routes, plus the merged OpenAI-compat, generic
 /// webhook, MCP HTTP, and browser (SPA + gRPC-Web) sub-routers.
+///
+/// A hosted Borg is reached only through its web UI, by its owner: it gets the
+/// web surface and the two probes, and no control routes, webhooks,
+/// OpenAI-compatible or MCP endpoints.
 fn build_router(
     state: Arc<AppState>,
     config: &Config,
     grpc_web: Option<crate::webui::GrpcWebSlot>,
+    hosted: Option<cortex::managed::HostedSurface>,
 ) -> Router {
     let web_surface = grpc_web
-        .map(|slot| crate::webui::router(slot, db_open_factory()))
+        .map(|slot| crate::webui::router(slot, db_open_factory(), hosted.clone()))
         .unwrap_or_default();
+
+    if hosted.is_some() {
+        return Router::new()
+            .route("/healthz", get(health_handler))
+            .route("/readyz", get(readyz_handler))
+            .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
+            .with_state(state)
+            .merge(web_surface);
+    }
 
     Router::new()
         .route("/health", get(health_handler))
@@ -2613,6 +2633,65 @@ description = "Script fallback"
 
     // ── router construction ─────────────────────────────────────────────
 
+    /// A hosted Borg serves its web UI and probes and nothing else, and its
+    /// gRPC-Web mount admits only its owner.
+    #[tokio::test]
+    async fn a_hosted_router_serves_only_the_web_surface_to_its_owner() {
+        use tower::ServiceExt;
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let config = Config::default();
+        let (state, _dir) = empty_state();
+        let hosted = cortex::managed::HostedSurface {
+            owner: "user-1".to_string(),
+            owner_header: "x-borg-owner".to_string(),
+        };
+        let app = build_router(
+            state,
+            &config,
+            Some(crate::webui::GrpcWebSlot::default()),
+            Some(hosted),
+        );
+        let send = |method: &str, uri: &str, owner: Option<&str>| {
+            let mut req = axum::http::Request::builder().method(method).uri(uri);
+            if let Some(owner) = owner {
+                req = req.header("x-borg-owner", owner);
+            }
+            app.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+
+        for (method, uri) in [
+            ("POST", "/internal/poke"),
+            ("POST", "/internal/cancel"),
+            ("GET", "/v1/models"),
+            ("POST", "/mcp"),
+            ("POST", "/webhook/x"),
+            ("GET", "/channels"),
+        ] {
+            let resp = send(method, uri, Some("user-1")).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {uri} must not be served"
+            );
+        }
+        let resp = send("GET", "/healthz", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = send("GET", "/ui/", None).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let grpc = "/grpc/borg.status.v1.Status/GetVitals";
+        for owner in [None, Some("user-2"), Some("")] {
+            let resp = send("POST", grpc, owner).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "owner {owner:?}");
+        }
+        // The owner passes the gate; the empty slot then answers 503.
+        let resp = send("POST", grpc, Some("user-1")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// The composed router and each merged sub-router must actually mount
     /// their routes — an accidentally-empty router would 404 every surface
     /// while the gateway still reports healthy startup.
@@ -2624,7 +2703,7 @@ description = "Script fallback"
         let config = Config::default();
 
         let (state, _dir) = empty_state();
-        let app = build_router(state, &config, None);
+        let app = build_router(state, &config, None, None);
         let resp = app
             .oneshot(
                 axum::http::Request::get("/health")

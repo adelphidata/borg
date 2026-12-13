@@ -11,6 +11,42 @@ const box = () => screen.getByPlaceholderText("Client token");
 beforeEach(() => {
   localStorage.clear();
   window.location.hash = "";
+  document.head.querySelector('meta[name="borg-auth"]')?.remove();
+});
+
+function markSignedInByProxy() {
+  const meta = document.createElement("meta");
+  meta.name = "borg-auth";
+  meta.content = "proxy";
+  document.head.append(meta);
+}
+
+describe("TokenGate behind a sign-in proxy", () => {
+  it("lets the app through with no token to ask for", () => {
+    // A hosted Borg: the organization signed the person in, and the gateway
+    // checks who they are on every call.
+    markSignedInByProxy();
+    renderGate();
+    expect(screen.getByText("the app")).toBeTruthy();
+    expect(screen.queryByText("Sign in to Borg.")).toBeNull();
+  });
+
+  it("keeps a token from the hash out of storage", () => {
+    // There is nothing to sign in to; a token in the address bar is not kept.
+    markSignedInByProxy();
+    window.location.hash = "#/?token=tok_from_cli";
+    renderGate();
+    expect(localStorage.getItem(STORAGE_KEYS.token)).toBeNull();
+  });
+
+  it("asks for a token when the page says token", () => {
+    const meta = document.createElement("meta");
+    meta.name = "borg-auth";
+    meta.content = "token";
+    document.head.append(meta);
+    renderGate();
+    expect(screen.getByText("Sign in to Borg.")).toBeTruthy();
+  });
 });
 
 describe("TokenGate", () => {

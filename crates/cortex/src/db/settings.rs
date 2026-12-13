@@ -317,7 +317,7 @@ mod tests {
     }
 
     fn managed(json: &str) -> crate::managed::ManagedSettings {
-        crate::managed::ManagedSettings::from_json(json).unwrap()
+        crate::managed::ManagedSettings::from_json(json, None).unwrap()
     }
 
     #[tokio::test]

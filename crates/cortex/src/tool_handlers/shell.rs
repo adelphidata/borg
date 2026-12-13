@@ -1999,7 +1999,10 @@ mod tests {
         let result = handle_run_shell(&args, &config, &policy, &event_tx, "call-1", None)
             .await
             .unwrap();
-        assert!(result.starts_with(super::SHELL_DENIED_PREFIX), "got: {result}");
+        assert!(
+            result.starts_with(super::SHELL_DENIED_PREFIX),
+            "got: {result}"
+        );
         assert!(result.contains("security.host_commands"), "got: {result}");
         assert!(!path.exists(), "the command must not have run");
     }

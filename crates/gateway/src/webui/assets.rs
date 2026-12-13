@@ -21,14 +21,22 @@ const INDEX: &str = "index.html";
 /// Vite emits content-hashed build output here; everything else is a route.
 const ASSET_DIR: &str = "assets/";
 
-pub fn router() -> Router {
+/// How the SPA signs in, which `index.html` carries as
+/// `<meta name="borg-auth" content="…">` so it is known before the first call:
+/// `token` (ask for a client token) or `proxy` (whatever serves this page
+/// signed the person in already).
+pub fn router(auth_mode: &'static str) -> Router {
+    let index = move || serve_index(auth_mode);
     Router::new()
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route("/ui/", get(|| async { serve(INDEX) }))
+        .route("/ui/", get(move || async move { index() }))
         .route(
             "/ui/{*path}",
-            get(|uri: Uri| async move {
+            get(move |uri: Uri| async move {
                 let path = uri.path().trim_start_matches("/ui/");
+                if path == INDEX {
+                    return index();
+                }
                 if WebAssets::get(path).is_some() {
                     return serve(path);
                 }
@@ -39,9 +47,47 @@ pub fn router() -> Router {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 // Anything else is a client-side route; let the SPA resolve it.
-                serve(INDEX)
+                index()
             }),
         )
+}
+
+/// `index.html` marked with the sign-in mode.
+fn serve_index(auth_mode: &str) -> Response {
+    let Some(file) = WebAssets::get(INDEX) else {
+        return not_bundled();
+    };
+    let html = mark_auth_mode(&String::from_utf8_lossy(&file.data), auth_mode);
+    let etag = format!("\"{:x}-{auth_mode}\"", content_hash(&file));
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::ETAG, etag.as_str()),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// Put `<meta name="borg-auth" content="{mode}">` first in `<head>`.
+fn mark_auth_mode(html: &str, mode: &str) -> String {
+    let meta = format!(r#"<meta name="borg-auth" content="{mode}">"#);
+    match html.find("<head>") {
+        Some(at) => {
+            let end = at + "<head>".len();
+            format!("{}{meta}{}", &html[..end], &html[end..])
+        }
+        None => format!("{meta}{html}"),
+    }
+}
+
+fn content_hash(file: &rust_embed::EmbeddedFile) -> u64 {
+    u64::from_be_bytes(
+        file.metadata.sha256_hash()[..8]
+            .try_into()
+            .unwrap_or_default(),
+    )
 }
 
 fn serve(path: &str) -> Response {
@@ -57,14 +103,7 @@ fn serve(path: &str) -> Response {
     } else {
         "no-cache"
     };
-    let etag = format!(
-        "\"{:x}\"",
-        u64::from_be_bytes(
-            file.metadata.sha256_hash()[..8]
-                .try_into()
-                .unwrap_or_default()
-        )
-    );
+    let etag = format!("\"{:x}\"", content_hash(&file));
 
     (
         [
@@ -89,6 +128,15 @@ mod tests {
             .await
             .expect("read response body");
         String::from_utf8_lossy(&bytes).to_string()
+    }
+
+    #[test]
+    fn the_sign_in_mode_is_the_first_thing_in_head() {
+        let html = "<!doctype html><html><head><title>B</title></head></html>";
+        assert_eq!(
+            mark_auth_mode(html, "proxy"),
+            r#"<!doctype html><html><head><meta name="borg-auth" content="proxy"><title>B</title></head></html>"#
+        );
     }
 
     /// A file missing from the embed must fall back to the "not bundled"
@@ -116,7 +164,7 @@ mod tests {
     /// actual problem.
     #[tokio::test]
     async fn missing_hashed_asset_is_404_not_spa_fallback() {
-        let resp = router()
+        let resp = router("token")
             .oneshot(
                 Request::builder()
                     .uri("/ui/assets/__no_such_chunk__.js")
