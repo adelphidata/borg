@@ -2142,11 +2142,7 @@ impl Agent {
         if total == 0 {
             return;
         }
-        let cost = crate::pricing::estimate_cost(
-            &usage.model,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-        );
+        let cost = crate::llm::call_cost_usd(usage);
         if let Err(e) = db
             .log_token_usage_with_cache(
                 usage.prompt_tokens,
