@@ -362,6 +362,8 @@ pub(super) async fn set_api_key(req: Request<ApiKeyValue>) -> Result<Response<Em
         let key = format!("{}{provider}", cortex::config::STORED_API_KEY_PREFIX);
         let json = serde_json::to_string(&routing)?;
         db.set_setting(&key, &json).await?;
+        // A key a switch away kept for this provider would win over this one.
+        cortex::settings::forget_saved_route_key(&db, &provider).await?;
         anyhow::Ok(())
     }
     .await
@@ -378,6 +380,8 @@ pub(super) async fn unset_api_key(req: Request<ApiKeyRef>) -> Result<Response<Em
         let db = Database::open().await?;
         let key = format!("{}{provider}", cortex::config::STORED_API_KEY_PREFIX);
         db.delete_setting(&key).await?;
+        // A removed key must not come back from the route a switch kept.
+        cortex::settings::forget_saved_route_key(&db, &provider).await?;
         anyhow::Ok(())
     }
     .await

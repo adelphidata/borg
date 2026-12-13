@@ -53,6 +53,9 @@ describe("word jumps", () => {
     ["conversation.default_folder", "convdf"],
     ["security.ask_before_changes", "abc"],
     ["Go to Scheduled", "sched"],
+    // The run that starts on an earlier word gives way to a later word.
+    ["conversation.collaboration_mode", "collab"],
+    ["Compact conversation", "conv"],
   ])("finds %s from %s", (text, query) => {
     expect(strict(text, query)).not.toBeNull();
   });

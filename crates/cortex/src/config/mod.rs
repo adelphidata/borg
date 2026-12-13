@@ -115,6 +115,16 @@ pub struct SavedRoute {
     pub api_key_env: Option<String>,
 }
 
+/// The id a provider's saved route and model list are kept under: its
+/// canonical name, so an alias (`grok`, `vertex`) and its provider (`xai`,
+/// `vertex-ai`) share one route. A name no provider answers to is kept as
+/// typed, lowercased.
+pub fn route_id(provider: &str) -> String {
+    Provider::from_str(provider.trim())
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|_| provider.trim().to_ascii_lowercase())
+}
+
 /// The key variable a route to `provider` starts with.
 pub fn default_key_env(provider: &str) -> &'static str {
     Provider::from_str(provider.trim())
@@ -133,8 +143,16 @@ impl SavedRoute {
                 .clone()
                 .filter(|k| ApiKeyRouting::from_secret(k).is_none()),
             api_keys: llm.api_keys.clone(),
-            api_key_env: (llm.api_key_env != default_key_env(provider))
-                .then(|| llm.api_key_env.clone()),
+            // A variable some provider reads by default (the compiled
+            // `OPENROUTER_API_KEY`, or `ANTHROPIC_API_KEY` left behind on an
+            // OpenAI route) is that provider's key, not one the user chose
+            // for this one: keeping it would send the other provider's key
+            // along on the way back.
+            api_key_env: (llm.api_key_env != default_key_env(provider)
+                && !Provider::ALL
+                    .iter()
+                    .any(|p| p.default_env_var() == llm.api_key_env))
+            .then(|| llm.api_key_env.clone()),
         };
         let empty = route.base_url.is_none()
             && route.api_key.is_none()
@@ -384,13 +402,13 @@ impl Config {
             }
             // The rest of the route (endpoint, pool, key source) is kept
             // the same way (`keep_route_for_provider`).
-            let prior_id = prior.to_ascii_lowercase();
+            let prior_id = route_id(prior);
             match SavedRoute::capture(&self.llm, prior) {
                 Some(route) => self.saved_routes.insert(prior_id, route),
                 None => self.saved_routes.remove(&prior_id),
             };
             self.route_llm_to_provider(provider);
-            if let Some(route) = self.saved_routes.get(&provider.trim().to_ascii_lowercase()) {
+            if let Some(route) = self.saved_routes.get(&route_id(provider)) {
                 route.restore(&mut self.llm);
             }
             // The key Settings saved for the new provider, as the daemon's
@@ -609,9 +627,7 @@ impl Config {
             if let Some(provider) = key.strip_prefix(SAVED_ROUTE_PREFIX) {
                 match serde_json::from_str::<SavedRoute>(&value) {
                     Ok(route) => {
-                        config
-                            .saved_routes
-                            .insert(provider.to_ascii_lowercase(), route);
+                        config.saved_routes.insert(route_id(provider), route);
                     }
                     Err(e) => {
                         warn!("{SAVED_ROUTE_PREFIX}{provider} is not a valid saved route: {e}")

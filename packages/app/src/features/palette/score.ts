@@ -62,14 +62,15 @@ export function score(text: string, query: string, options: MatchOptions = {}): 
   const haystack = fold(text);
   const needle = fold(query);
 
+  const positions = options.wordJumps ? wordJumpPositions(haystack, needle) : null;
+  if (options.wordJumps && positions === null) return null;
+
   let total = 0;
   let at = 0;
   let previous = -1;
 
-  for (const char of needle) {
-    const found = options.wordJumps
-      ? nextAtWordOrRun(haystack, char, at, previous)
-      : haystack.indexOf(char, at);
+  for (const [i, char] of [...needle].entries()) {
+    const found = positions ? positions[i]! : haystack.indexOf(char, at);
     if (found === -1) return null;
 
     // A letter starting a word is what the user most likely meant.
@@ -103,13 +104,39 @@ function isWordStart(haystack: string, at: number): boolean {
   return at === 0 || /[\s\-_/.]/.test(haystack[at - 1] ?? "");
 }
 
-/** The next `char` from `at` that continues the run or starts a word. */
-function nextAtWordOrRun(haystack: string, char: string, at: number, previous: number): number {
-  if (previous >= 0 && haystack[previous + 1] === char) return previous + 1;
-  for (let i = haystack.indexOf(char, at); i !== -1; i = haystack.indexOf(char, i + 1)) {
-    if (isWordStart(haystack, i)) return i;
-  }
-  return -1;
+/**
+ * Where each letter of `needle` lands when every letter either continues the
+ * run before it or starts a word, or `null` when no placement does. Tries the
+ * run first and backs off to a later word, so "collab" still finds
+ * `conversation.collaboration_mode` after "co" first lands on "conversation".
+ */
+function wordJumpPositions(haystack: string, needle: string): number[] | null {
+  const letters = [...needle];
+  const placed: number[] = [];
+  // Letter `n` after position `previous` that led nowhere, so each is tried once.
+  const dead = new Set<string>();
+  const place = (n: number, previous: number): boolean => {
+    if (n === letters.length) return true;
+    const state = `${n}:${previous}`;
+    if (dead.has(state)) return false;
+    const char = letters[n]!;
+    const attempt = (i: number) => {
+      placed[n] = i;
+      return place(n + 1, i);
+    };
+    const run = previous >= 0 && haystack[previous + 1] === char;
+    if (run && attempt(previous + 1)) return true;
+    for (
+      let i = haystack.indexOf(char, previous + 1);
+      i !== -1;
+      i = haystack.indexOf(char, i + 1)
+    ) {
+      if (isWordStart(haystack, i) && !(run && i === previous + 1) && attempt(i)) return true;
+    }
+    dead.add(state);
+    return false;
+  };
+  return place(0, -1) ? placed.slice(0, letters.length) : null;
 }
 
 /** How much a keyword-only match gives up to a match on the visible label. */

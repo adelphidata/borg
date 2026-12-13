@@ -235,6 +235,12 @@ export function Composer({
   const [slashCursor, setSlashCursor] = useState(0);
   const slashWanted =
     (token !== null || phrase !== null) && !slashDismissed && draft !== restoredLine;
+  // The hold ends with the first edit. Left in place, typing the same line
+  // again later (after sending, or clearing the box) would find the menu shut
+  // and send the command to the model as a message.
+  useEffect(() => {
+    if (restoredLine !== null && draft !== restoredLine) setRestoredLine(null);
+  }, [draft, restoredLine]);
 
   // A refusal applies to the slash line that earned it. Once the draft no
   // longer starts with `/` the next one is a fresh request, not a continuation

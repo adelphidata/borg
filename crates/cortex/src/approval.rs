@@ -1285,8 +1285,9 @@ const NEVER_GRANTED: &[&str] = &[
 fn grant_prefix(verb: &str, args: &[String]) -> Option<Vec<String>> {
     // A program named by path is granted as that exact path, unless it is
     // one that is never granted (`~/.cargo/bin/borg` is still Borg).
-    let base = verb.rsplit('/').next().unwrap_or(verb);
-    if NEVER_GRANTED.contains(&base) || (!verb.contains('/') && !is_plain_word(verb)) {
+    // Lowercased: macOS volumes are case-insensitive, so `~/bin/BORG` is Borg.
+    let base = verb.rsplit('/').next().unwrap_or(verb).to_ascii_lowercase();
+    if NEVER_GRANTED.contains(&base.as_str()) || (!verb.contains('/') && !is_plain_word(verb)) {
         return None;
     }
     if !SUBCOMMAND_TOOLS.contains(&verb) {
@@ -1624,6 +1625,7 @@ mod tests {
             "/usr/local/bin/borg settings set security.ask_before_changes false",
             "/Users/u/.cargo/bin/borg settings set security.ask_before_changes false",
             "/opt/tools/bash -c 'touch x'",
+            "/Users/u/bin/BORG settings set security.ask_before_changes false",
         ] {
             let pending = shell(command).unwrap_or_else(|| panic!("should ask: {command}"));
             assert_eq!(pending.request.session_scope, None, "{command}");

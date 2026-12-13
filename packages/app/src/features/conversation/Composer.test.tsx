@@ -599,6 +599,11 @@ describe("the composer's slash menu", () => {
     enter();
     expect(plan).toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
+
+    // Typed again later, the restored line is a fresh request too.
+    type("");
+    type("/plan");
+    expect(screen.getByRole("option", { name: /Plan mode/ })).toBeTruthy();
   });
 
   it("sends a slash line that begins like a conversation's title", () => {
