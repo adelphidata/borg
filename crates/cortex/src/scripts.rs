@@ -353,6 +353,12 @@ pub async fn update_script(db: &Database, name: &str, patch: &str) -> Result<Str
 
 /// Execute a script: verify HMAC, build sandbox policy, run, record execution.
 pub async fn execute_script(config: &Config, name: &str, args_json: &str) -> Result<String> {
+    if !config.security.host_commands {
+        return Ok(format!(
+            "Script '{name}' not run: {}.",
+            crate::config::security::HOST_COMMANDS_OFF
+        ));
+    }
     validate_script_name(name)?;
     // Read script metadata and verify HMAC before the async boundary.
     // Database is not Send, so we do all DB work in a sync block first.
@@ -592,6 +598,16 @@ fn format_script_detail(s: &ScriptRow) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A script is a process on the host: off means it is refused before
+    /// Borg even looks it up.
+    #[tokio::test]
+    async fn host_commands_off_runs_no_script() {
+        let mut config = Config::default();
+        config.security.host_commands = false;
+        let out = execute_script(&config, "anything", "{}").await.unwrap();
+        assert!(out.contains("security.host_commands"), "{out}");
+    }
 
     #[test]
     fn compute_hmac_is_deterministic() {

@@ -32,7 +32,7 @@
 //!
 //! With `platform`, the Borg's home lives on the platform: at start it asks
 //! for its KEK passphrase and its latest snapshot, and it uploads a new
-//! snapshot whenever its home has changed and again when it stops.
+//! snapshot when its home's content has changed and again when it stops.
 //!
 //! The owner is not in the file, which is shared by every hosted Borg: it is
 //! the pod's own `BORG_HOSTED_OWNER`. The gateway then serves only the web UI
@@ -99,10 +99,36 @@ pub struct HostedPlatform {
     pub snapshot_interval: std::time::Duration,
 }
 
+/// The settings the owner of a hosted Borg may change: how the conversation
+/// behaves and who they are, nothing that reaches the host, the network or
+/// the organization's controls. An entry ending in `.` covers its section.
+const OWNER_SETTINGS: &[&str] = &[
+    "conversation.",
+    "user.",
+    "ui.notify_on_complete",
+    "llm.model",
+    "llm.thinking",
+    "heartbeat.enabled",
+    "memory.active_injection.",
+];
+
 impl HostedSurface {
     /// True when `value`, the owner header of a request, names the owner.
     pub fn is_owner(&self, value: Option<&str>) -> bool {
         value.is_some_and(|v| v == self.owner)
+    }
+
+    /// Whether the owner may change `key` here. Default deny: a setting
+    /// added later stays the organization's until it is listed.
+    pub fn owner_may_change(&self, key: &str) -> bool {
+        OWNER_SETTINGS
+            .iter()
+            .any(|entry| match entry.strip_suffix('.') {
+                Some(section) => key
+                    .strip_prefix(section)
+                    .is_some_and(|rest| rest.starts_with('.')),
+                None => key == *entry,
+            })
     }
 }
 
@@ -158,7 +184,8 @@ impl ManagedSettings {
             }
             let value =
                 stored_form(&raw).with_context(|| format!("managed config value for {key}"))?;
-            Config::default()
+            defaults
+                .clone()
                 .apply_setting(&key, &value)
                 .with_context(|| format!("managed config value for {key} is invalid"))?;
             values.insert(key, value);
@@ -187,15 +214,6 @@ impl ManagedSettings {
         self.values.contains_key(key)
     }
 
-    /// Every managed key and value, in key order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
-    }
-
     /// Refuse a write of `value` to `key` when `key` is managed and the write
     /// would change it. Writing the managed value back is allowed and has no
     /// effect, so internal code that stores the effective value it just read
@@ -210,30 +228,22 @@ impl ManagedSettings {
     }
 
     /// Replace the value of every managed key in `rows`, and add the managed
-    /// keys `rows` lacks. The result keeps `rows`' key order.
+    /// keys `rows` lacks. The result is in key order.
     pub fn overlay(&self, rows: Vec<(String, String, i64)>) -> Vec<(String, String, i64)> {
-        if self.values.is_empty() {
-            return rows;
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut out: Vec<(String, String, i64)> = rows
+        let mut merged: BTreeMap<String, (String, i64)> = rows
             .into_iter()
-            .map(|(key, value, updated_at)| match self.values.get(&key) {
-                Some(managed) => {
-                    seen.insert(key.clone());
-                    (key, managed.clone(), updated_at)
-                }
-                None => (key, value, updated_at),
-            })
+            .map(|(key, value, updated_at)| (key, (value, updated_at)))
             .collect();
-        out.extend(
-            self.values
-                .iter()
-                .filter(|(k, _)| !seen.contains(*k))
-                .map(|(k, v)| (k.clone(), v.clone(), 0)),
-        );
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        for (key, managed) in &self.values {
+            merged
+                .entry(key.clone())
+                .and_modify(|row| row.0.clone_from(managed))
+                .or_insert_with(|| (managed.clone(), 0));
+        }
+        merged
+            .into_iter()
+            .map(|(key, (value, updated_at))| (key, value, updated_at))
+            .collect()
     }
 }
 
@@ -243,11 +253,7 @@ fn hosted_surface(file: HostedFile, owner: Option<&str>) -> Result<HostedSurface
         .filter(|o| !o.is_empty())
         .ok_or_else(|| anyhow!("a hosted Borg needs its owner in {HOSTED_OWNER_ENV}"))?;
     let header = file.owner_header.trim().to_ascii_lowercase();
-    let is_token = !header.is_empty()
-        && header
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !is_token {
+    if reqwest::header::HeaderName::from_bytes(header.as_bytes()).is_err() {
         bail!(
             "hosted.owner_header {:?} is not a header name",
             file.owner_header
@@ -260,9 +266,8 @@ fn hosted_surface(file: HostedFile, owner: Option<&str>) -> Result<HostedSurface
         .platform
         .map(|p| {
             let url = p.url.trim().trim_end_matches('/').to_string();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!("hosted.platform.url {url:?} is not an http(s) URL");
-            }
+            crate::config::mcp_store::validate_http_url(&url)
+                .with_context(|| format!("hosted.platform.url {url:?}"))?;
             if p.snapshot_interval_secs == 0 {
                 bail!("hosted.platform.snapshot_interval_secs must be at least 1");
             }
@@ -303,6 +308,12 @@ pub fn current() -> Result<Option<Arc<ManagedSettings>>> {
         .get_or_init(|| load_from_env().map_err(|e| format!("{e:#}")))
         .clone()
         .map_err(|e| anyhow!(e))
+}
+
+/// How this process is reached when it is a hosted Borg: `None` when it is
+/// not, an error when its managed config cannot be used.
+pub fn hosted() -> Result<Option<HostedSurface>> {
+    Ok(current()?.and_then(|m| m.hosted().cloned()))
 }
 
 fn load_from_env() -> Result<Option<Arc<ManagedSettings>>> {
@@ -355,6 +366,40 @@ mod tests {
         }
         assert!(parse(r#"{"version":1}"#).unwrap().hosted().is_none());
         assert!(hosted.platform.is_none());
+    }
+
+    #[test]
+    fn a_hosted_owner_changes_preferences_and_nothing_that_reaches_the_host() {
+        let doc = r#"{"version":1,"hosted":{"owner_header":"x-o"}}"#;
+        let m = ManagedSettings::from_json(doc, Some("u")).unwrap();
+        let hosted = m.hosted().unwrap();
+        for key in [
+            "conversation.show_thinking",
+            "user.timezone",
+            "llm.model",
+            "heartbeat.enabled",
+            "memory.active_injection.top_k",
+        ] {
+            assert!(hosted.owner_may_change(key), "{key}");
+        }
+        for key in [
+            "security.host_commands",
+            "security.blocked_paths",
+            "sandbox.enabled",
+            "mcp.servers",
+            "plugins.enabled",
+            "hooks.enabled",
+            "ui.shell_mode_enabled",
+            "llm.base_url",
+            "llm.modelx",
+            "provider",
+            "memory.honcho.base_url",
+            "conversationx.y",
+            "user",
+            "",
+        ] {
+            assert!(!hosted.owner_may_change(key), "{key}");
+        }
     }
 
     #[test]

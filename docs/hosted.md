@@ -18,14 +18,18 @@ desktop app, and nothing is installed. This page is the contract between
   and forwards each request with a header naming them. `borgd` serves a request
   only when that header names its owner. The SPA asks for no token.
 - **Locked where the organization decides.** Managed settings override the
-  database, and a write that would change one is refused.
-- **No commands on the host.** `security.host_commands=false` refuses
-  `run_shell`, the `!` shell mode, scheduled `command` tasks and every
-  `pre_run_command`. Every action goes through the organization's gateway as
+  database, and a write that would change one is refused. The owner changes
+  only their own preferences (conversation, profile, model choice, thinking,
+  proactive check-ins); every other setting is refused to them as if it were
+  managed, so a setting the managed config forgets is still closed.
+- **No processes on the host.** `security.host_commands=false` refuses
+  `run_shell`, the `!` shell mode, scheduled `command` tasks, every
+  `pre_run_command`, goal gates, agent-written scripts, `hooks.json` hooks and
+  stdio MCP servers. Every action goes through the organization's gateway as
   an MCP tool.
 - **Its home lives on the platform.** The pod's disk is a cache. At start the
   Borg restores its latest snapshot; while it runs it uploads a new snapshot
-  whenever its home has changed, and once more when it stops.
+  when its home's content has changed, and once more when it stops.
 
 ## The image
 

@@ -389,6 +389,7 @@ impl Admin for AdminSvc {
     /// first and `llm.base_url` second, or the endpoint is lost.
     async fn set_setting(&self, req: Request<SettingMutation>) -> Result<Response<Empty>, TStatus> {
         let req = req.into_inner();
+        refuse_hosted_owner_write(hosted_surface()?.as_ref(), &req.key)?;
         let previous_name = match NameSetting::of(&req.key) {
             Some(named) => {
                 named.validate(&req.value)?;
@@ -413,6 +414,7 @@ impl Admin for AdminSvc {
 
     async fn unset_setting(&self, req: Request<SettingKey>) -> Result<Response<Empty>, TStatus> {
         let key = req.into_inner().key;
+        refuse_hosted_owner_write(hosted_surface()?.as_ref(), &key)?;
         let previous_name = match NameSetting::of(&key) {
             Some(named) => Some((named, named.current().await?)),
             None => None,
@@ -1964,6 +1966,30 @@ mod display_text_tests {
     }
 }
 
+/// How this daemon is reached when it is a hosted Borg.
+fn hosted_surface() -> Result<Option<cortex::managed::HostedSurface>, TStatus> {
+    cortex::managed::hosted().map_err(|e| TStatus::internal(format!("managed config: {e:#}")))
+}
+
+/// On a hosted Borg the owner changes only their own preferences
+/// ([`cortex::managed::HostedSurface::owner_may_change`]); every other
+/// setting is the organization's, managed or not, and refused like one.
+fn refuse_hosted_owner_write(
+    hosted: Option<&cortex::managed::HostedSurface>,
+    key: &str,
+) -> Result<(), TStatus> {
+    match hosted {
+        Some(hosted) if !hosted.owner_may_change(key) => Err(setting_write_error(
+            key,
+            cortex::managed::ManagedSettingRefused {
+                key: key.to_string(),
+            }
+            .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A failed write through the settings resolver. A managed setting is a
 /// precondition the caller cannot change, not a bad value.
 fn setting_write_error(key: &str, e: anyhow::Error) -> TStatus {
@@ -2046,7 +2072,27 @@ mod silent_reply_tests {
 
 #[cfg(test)]
 mod setting_error_tests {
-    use super::{setting_error, setting_write_error};
+    use super::{refuse_hosted_owner_write, setting_error, setting_write_error};
+
+    #[test]
+    fn a_hosted_owner_cannot_write_an_organization_setting() {
+        let managed = cortex::managed::ManagedSettings::from_json(
+            r#"{"version":1,"hosted":{"owner_header":"x-o"}}"#,
+            Some("u"),
+        )
+        .unwrap();
+        let hosted = managed.hosted();
+        let refused = refuse_hosted_owner_write(hosted, "mcp.servers").unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("mcp.servers"),
+            "{}",
+            refused.message()
+        );
+        assert!(refuse_hosted_owner_write(hosted, "conversation.show_thinking").is_ok());
+        // Not hosted: the settings table and managed keys decide, not this.
+        assert!(refuse_hosted_owner_write(None, "mcp.servers").is_ok());
+    }
 
     #[test]
     fn a_managed_setting_is_a_failed_precondition() {

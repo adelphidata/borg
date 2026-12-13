@@ -255,7 +255,7 @@ impl SettingsResolver {
         let confirmation = scratch.apply_setting(key, value)?;
         // Before any cascade: a refused provider write must not clear the
         // endpoint on its way to being refused.
-        self.refuse_managed_change(key, value)?;
+        self.db.check_managed_write(key, Some(value))?;
         if crate::heartbeat_task::is_schedule_key(key) {
             crate::heartbeat_task::validate_schedule_setting(key, value)?;
         }
@@ -296,7 +296,7 @@ impl SettingsResolver {
         let defaults = Config::default();
         let default_value = config_value_for_key(&defaults, key)
             .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))?;
-        self.refuse_managed_change(key, &default_value)?;
+        self.db.check_managed_write(key, Some(&default_value))?;
         let prev = self.read_prior(key).await?;
         if key == PROVIDER_KEY {
             self.reset_route_on_provider_change(prev.as_deref(), &default_value)
@@ -317,14 +317,6 @@ impl SettingsResolver {
             crate::heartbeat_task::sync_schedule(&self.db).await?;
         }
         Ok(())
-    }
-
-    /// Refuse a write that would change a managed setting.
-    fn refuse_managed_change(&self, key: &str, value: &str) -> Result<()> {
-        match self.db.managed_settings() {
-            Some(managed) => Ok(managed.check_write(key, Some(value))?),
-            None => Ok(()),
-        }
     }
 
     /// Re-point the stored LLM route at the new provider before its row is
@@ -381,6 +373,15 @@ impl SettingsResolver {
             (API_KEY_ENV_KEY, key_env),
         ];
         for (key, target) in targets {
+            // A route key the organization fixed is not the old provider's
+            // leftover: it stays, and the provider change goes ahead.
+            if self
+                .db
+                .managed_settings()
+                .is_some_and(|m| m.is_managed(key))
+            {
+                continue;
+            }
             let Some(stale) = self.db.get_setting(key).await? else {
                 continue;
             };
@@ -766,6 +767,22 @@ mod tests {
         assert!(resolver.set("provider", "openai").await.is_err());
         assert_eq!(
             resolver.resolve().await.unwrap().llm.base_url.as_deref(),
+            Some("https://gateway.example/v1/messages")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_managed_endpoint_does_not_block_a_provider_change() {
+        let resolver = managed_resolver(
+            r#"{"version":1,"settings":{"llm.base_url":"https://gateway.example/v1/messages"}}"#,
+        )
+        .await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        let config = resolver.resolve().await.unwrap();
+        assert_eq!(config.llm.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            config.llm.base_url.as_deref(),
             Some("https://gateway.example/v1/messages")
         );
     }

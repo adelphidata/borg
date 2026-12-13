@@ -823,6 +823,15 @@ pub async fn run_gate_command(
     timeout: Duration,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> GateRun {
+    if !config.security.host_commands {
+        return GateRun {
+            exit_code: -1,
+            output: format!(
+                "gate command refused: {}",
+                crate::config::security::HOST_COMMANDS_OFF
+            ),
+        };
+    }
     if crate::tool_handlers::filesystem::shell_command_targets_control_plane(command) {
         return GateRun {
             exit_code: -1,
@@ -2005,6 +2014,34 @@ mod tests {
         );
         assert!(result.contains("security.host_commands"), "got: {result}");
         assert!(!path.exists(), "the command must not have run");
+    }
+
+    /// A goal gate is a shell command too: off means it fails without running.
+    #[tokio::test]
+    async fn host_commands_off_refuses_a_goal_gate_without_spawning() {
+        let mut config = Config::default();
+        config.security.host_commands = false;
+        let marker = tempfile::tempdir().unwrap();
+        let path = marker.path().join("ran");
+        let ctx =
+            crate::execution_context::ExecutionContext::unrestricted_in(marker.path()).unwrap();
+        let run = super::run_gate_command(
+            &ctx,
+            &config,
+            &ExecutionPolicy::default(),
+            &format!("touch {}", path.display()),
+            None,
+            std::time::Duration::from_secs(5),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_ne!(run.exit_code, 0);
+        assert!(
+            run.output.contains("security.host_commands"),
+            "{}",
+            run.output
+        );
+        assert!(!path.exists(), "the gate must not have run");
     }
 
     #[tokio::test]

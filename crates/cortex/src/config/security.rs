@@ -271,10 +271,11 @@ pub struct SecurityConfig {
     /// there would be an approval prompt by another name.
     #[serde(default)]
     pub scheduled_command_sandbox: bool,
-    /// Whether this Borg may run commands on its host at all: `run_shell`,
-    /// the TUI's `!` shell mode, scheduled `command` tasks and every
-    /// `pre_run_command`. On by default. A hosted Borg turns it off, so
-    /// every action it takes goes through its organization's gateway.
+    /// Whether this Borg may start processes on its host at all:
+    /// `run_shell`, the `!` shell mode, scheduled `command` tasks, every
+    /// `pre_run_command`, goal gates, agent-written scripts, `hooks.json`
+    /// hooks and stdio MCP servers. On by default. A hosted Borg turns it
+    /// off, so every action it takes goes through its organization's gateway.
     #[serde(default = "crate::config::media::default_true")]
     pub host_commands: bool,
     /// Global emergency stop (`borg pause` / `borg resume`). While true, the
@@ -378,6 +379,10 @@ pub fn default_blocked_paths() -> Vec<String> {
         .map(|s| (*s).to_string())
         .collect()
 }
+
+/// Why a process was not started while `security.host_commands` is off.
+pub const HOST_COMMANDS_OFF: &str =
+    "running commands is turned off on this Borg (security.host_commands)";
 
 impl Default for SecurityConfig {
     fn default() -> Self {

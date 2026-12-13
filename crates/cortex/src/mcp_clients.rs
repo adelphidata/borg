@@ -2647,6 +2647,12 @@ async fn start_server_inner(
     // the rest of the MCP trust gauntlet. Custom binaries / python / npx / uvx
     // are untouched (the heuristic only fires on shell-interpreter + egress).
     if let mcp::manifest::Transport::Stdio { command, args, .. } = &manifest.transport {
+        if !config.security.host_commands {
+            return Err(anyhow!(
+                "stdio MCP server '{server_name}' not started: {}",
+                crate::config::security::HOST_COMMANDS_OFF
+            ));
+        }
         if let Some(reason) = mcp::validate_stdio_command(command, args) {
             tracing::warn!(
                 target: MCP_LOG_TARGET,
@@ -4307,6 +4313,51 @@ mod tests {
             "expected config-rejection error, got: {msg}"
         );
         assert!(msg.contains("network egress"), "got: {msg}");
+    }
+
+    /// A stdio server is a process on the host: off means it never starts,
+    /// however harmless its command looks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_commands_off_starts_no_stdio_server() {
+        use crate::config::{McpServerConfig, TransportSpec};
+        use std::collections::HashMap;
+
+        let mut cfg = crate::config::Config::default();
+        cfg.security.host_commands = false;
+        let marker = tempfile::tempdir().unwrap();
+        let ran = marker.path().join("ran");
+        let server_cfg = McpServerConfig {
+            enabled: true,
+            transport: TransportSpec::Stdio {
+                command: "touch".to_string(),
+                args: vec![ran.display().to_string()],
+                env: HashMap::new(),
+            },
+            connect_timeout_ms: 5_000,
+            call_timeout_ms: 5_000,
+            rate_limit_per_minute: 60,
+            rate_limit_burst: 10,
+            tools: Default::default(),
+            cache_tools: false,
+        };
+        let builtin = builtin_tool_names();
+        let builtin_refs: Vec<&str> = builtin.to_vec();
+        let err = start_server(
+            "local",
+            &server_cfg,
+            &cfg,
+            &McpRegistry::new(),
+            &builtin_refs,
+        )
+        .await
+        .expect_err("no stdio server starts with host commands off");
+        assert!(
+            err.error.to_string().contains("security.host_commands"),
+            "{}",
+            err.error
+        );
+        assert!(!ran.exists(), "the server's command must not have run");
     }
 
     #[cfg(unix)]
