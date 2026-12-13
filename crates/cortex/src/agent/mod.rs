@@ -1414,7 +1414,10 @@ impl Agent {
             gate.open();
         }
         let leftover_tx = event_tx.clone();
-        let result = self.run_agent_loop_inner(event_tx, cancel.clone()).await;
+        // Boxed: the turn's state machine is the largest future in the crate,
+        // and kept inline it sat within a few hundred bytes of a 2 MiB test
+        // thread's stack, so any field added to `Config` overflowed it.
+        let result = Box::pin(self.run_agent_loop_inner(event_tx, cancel.clone())).await;
         // A normal end already closed the gate at its last check. An error or
         // a stop did not: close it, and keep what was queued in the history
         // rather than leave it for some later turn to inject out of place.
