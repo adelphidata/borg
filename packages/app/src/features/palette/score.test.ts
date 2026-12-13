@@ -41,6 +41,38 @@ describe("score", () => {
   });
 });
 
+describe("word jumps", () => {
+  // The composer's `/` menu: a letter that skips ahead must start a word.
+  const strict = (text: string, query: string) => score(text, query, { wordJumps: true });
+
+  it.each([
+    ["Go to Settings", "gse"],
+    ["Plan mode", "plan"],
+    ["Plan mode", "pm"],
+    ["code-review", "codereview"],
+    ["conversation.default_folder", "convdf"],
+    ["security.ask_before_changes", "abc"],
+    ["Go to Scheduled", "sched"],
+  ])("finds %s from %s", (text, query) => {
+    expect(strict(text, query)).not.toBeNull();
+  });
+
+  it.each([
+    // Found in desktop QA: Enter on this opened the tunnel command setting.
+    ["tunnel.custom.start_command", "notacommand"],
+    ["Create a file named hitl-web.txt", "new"],
+    ["heartbeat.min_interval_secs", "hb"],
+  ])("does not pick %s out of the middle of words for %s", (text, query) => {
+    expect(strict(text, query)).toBeNull();
+    // The ⌘K palette still searches loosely.
+    expect(score(text, query)).not.toBeNull();
+  });
+
+  it("scores a match the same as the loose search when both find the same letters", () => {
+    expect(strict("Go to Settings", "gse")).toBe(score("Go to Settings", "gse"));
+  });
+});
+
 describe("rank", () => {
   it("returns every command untouched for a blank query", () => {
     const commands = [cmd("b"), cmd("a")];

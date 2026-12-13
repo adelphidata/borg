@@ -57,7 +57,7 @@ function fold(text: string): string {
  * `code-review`. One character folds to one character, which keeps every index
  * into the folded text valid for the original.
  */
-export function score(text: string, query: string): number | null {
+export function score(text: string, query: string, options: MatchOptions = {}): number | null {
   if (query === "") return 0;
   const haystack = fold(text);
   const needle = fold(query);
@@ -67,11 +67,13 @@ export function score(text: string, query: string): number | null {
   let previous = -1;
 
   for (const char of needle) {
-    const found = haystack.indexOf(char, at);
+    const found = options.wordJumps
+      ? nextAtWordOrRun(haystack, char, at, previous)
+      : haystack.indexOf(char, at);
     if (found === -1) return null;
 
     // A letter starting a word is what the user most likely meant.
-    const startsWord = found === 0 || /[\s\-_/.]/.test(haystack[found - 1] ?? "");
+    const startsWord = isWordStart(haystack, found);
     if (startsWord) total += 8;
     // Consecutive letters read as a real prefix rather than a coincidence.
     if (found === previous + 1) total += 5;
@@ -85,18 +87,43 @@ export function score(text: string, query: string): number | null {
   return total - haystack.length * 0.05;
 }
 
+/** How a query may spread over the text it matches. */
+export interface MatchOptions {
+  /**
+   * Each letter either follows the one before or starts a word: "gse" still
+   * finds "Go to Settings", but "notacommand" no longer finds
+   * `tunnel.custom.start_command` by picking letters out of the middle of its
+   * words. The composer's `/` menu asks for this, since a slash there is just
+   * as often the start of a message or a path, and Enter runs what it finds.
+   */
+  wordJumps?: boolean;
+}
+
+function isWordStart(haystack: string, at: number): boolean {
+  return at === 0 || /[\s\-_/.]/.test(haystack[at - 1] ?? "");
+}
+
+/** The next `char` from `at` that continues the run or starts a word. */
+function nextAtWordOrRun(haystack: string, char: string, at: number, previous: number): number {
+  if (previous >= 0 && haystack[previous + 1] === char) return previous + 1;
+  for (let i = haystack.indexOf(char, at); i !== -1; i = haystack.indexOf(char, i + 1)) {
+    if (isWordStart(haystack, i)) return i;
+  }
+  return -1;
+}
+
 /** How much a keyword-only match gives up to a match on the visible label. */
 const KEYWORD_PENALTY = 4;
 
 /** Ranks commands against a query, dropping the ones that do not match. */
-export function rank(commands: Command[], query: string): Command[] {
+export function rank(commands: Command[], query: string, options: MatchOptions = {}): Command[] {
   if (query.trim() === "") return commands;
   const q = query.trim();
   return commands
     .map((command) => {
       // Keywords can match but never out-rank the visible label.
-      const direct = score(command.label, q);
-      const viaKeywords = command.keywords ? score(command.keywords, q) : null;
+      const direct = score(command.label, q, options);
+      const viaKeywords = command.keywords ? score(command.keywords, q, options) : null;
       const candidates = [direct, viaKeywords === null ? null : viaKeywords - KEYWORD_PENALTY];
       const hits = candidates.filter((n): n is number => n !== null);
       return hits.length === 0 ? null : { command, best: Math.max(...hits) };

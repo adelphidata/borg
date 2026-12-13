@@ -547,6 +547,32 @@ describe("the composer's slash menu", () => {
     expect(undo).not.toHaveBeenCalled();
   });
 
+  it("sends a slash word whose letters are only scattered through a row's name", () => {
+    // Found in desktop QA: "/notacommand" offered `tunnel.custom.start_command`
+    // and Enter opened that setting instead of sending the line.
+    const open = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [
+      command("setting:tunnel.custom.start_command", "tunnel.custom.start_command", open),
+    ];
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    type("/notacommand");
+    expect(screen.queryByRole("option")).toBeNull();
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/notacommand", []);
+  });
+
   it("offers the row again once a restored slash line is edited", () => {
     // Found in desktop QA: the hold a restored draft puts on the menu outlived
     // the first keystroke, so "/plan" restored and typed on to "/plan mode"

@@ -117,7 +117,9 @@ export function Composer({
   const [draft, setDraft] = useState(() => sessionStorage.getItem(draftKey) ?? "");
   // The draft as it was restored on arrival. While the line is still exactly
   // that, its `/` menu stays shut (see the restore effect below).
-  const [restoredLine, setRestoredLine] = useState<string | null>(() => sessionStorage.getItem(draftKey));
+  const [restoredLine, setRestoredLine] = useState<string | null>(() =>
+    sessionStorage.getItem(draftKey),
+  );
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   /** True once a transcript lands that Settings says to send right away. */
   const sendAfterDictation = useRef(false);
@@ -256,7 +258,9 @@ export function Composer({
 
   const slashResults = useMemo(() => {
     if (!slashWanted) return [];
-    if (token !== null) return rank(commands, token).slice(0, SLASH_RESULT_LIMIT);
+    if (token !== null) {
+      return rank(commands, token, { wordJumps: true }).slice(0, SLASH_RESULT_LIMIT);
+    }
     // A conversation's title is someone's sentence, not a command name: a
     // slash-led message that began the same way would navigate away on Enter
     // and lose the draft.
