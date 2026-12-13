@@ -639,8 +639,9 @@ pub fn estimate_anthropic_cost_usd(
 /// with its prompt-cache rates, since Anthropic counts cache reads and writes
 /// outside `prompt_tokens` and pricing only the prompt and the reply left a
 /// heavily cached session at a tenth of its cost. A model no table knows
-/// falls back to the flat prompt/reply estimate.
-pub(crate) fn call_cost_usd(usage: &super::UsageData) -> Option<f64> {
+/// falls back to the flat prompt/reply estimate. `cache_ttl` is the TTL the
+/// call ran with: a one-hour cache write costs more than a five-minute one.
+pub(crate) fn call_cost_usd(usage: &super::UsageData, cache_ttl: CacheTtl) -> Option<f64> {
     if let Some(cost) = usage
         .provider_cost_usd
         .as_deref()
@@ -656,7 +657,7 @@ pub(crate) fn call_cost_usd(usage: &super::UsageData) -> Option<f64> {
             completion,
             usage.cached_input_tokens,
             usage.cache_creation_tokens,
-            CacheTtl::Auto,
+            cache_ttl,
         ),
         Ok(provider) => estimate_cost_usd(
             provider,
@@ -780,25 +781,34 @@ mod tests {
         // A row from a live Anthropic session: the reply alone is ~$0.011,
         // the cache write ~$0.10. Pricing only prompt and reply recorded the
         // first and dropped the second.
-        let anthropic = call_cost_usd(&usage("anthropic", "claude-fable-5")).unwrap();
+        let anthropic =
+            call_cost_usd(&usage("anthropic", "claude-fable-5"), CacheTtl::FiveMin).unwrap();
         let flat = crate::pricing::estimate_cost("claude-fable-5", 2, 221).unwrap();
         let want: f64 =
-            estimate_anthropic_cost_usd("claude-fable-5", 2, 221, 3_726, 8_193, CacheTtl::Auto)
+            estimate_anthropic_cost_usd("claude-fable-5", 2, 221, 3_726, 8_193, CacheTtl::FiveMin)
                 .unwrap()
                 .parse()
                 .unwrap();
         assert_eq!(anthropic, want);
         assert!(anthropic > flat * 5.0, "{anthropic} vs {flat}");
 
+        // A heartbeat or gateway turn writes the one-hour cache, which is
+        // billed at a higher rate than the five-minute one.
+        let hour = call_cost_usd(&usage("anthropic", "claude-fable-5"), CacheTtl::OneHour).unwrap();
+        assert!(hour > anthropic, "{hour} vs {anthropic}");
+
         let mut routed = usage("openrouter", "anthropic/claude-fable-5");
         routed.provider_cost_usd = Some("0.0421".into());
-        assert_eq!(call_cost_usd(&routed), Some(0.0421));
+        assert_eq!(call_cost_usd(&routed, CacheTtl::Auto), Some(0.0421));
 
         // No table and no provider figure: the flat estimate, not nothing.
         let mut unknown = usage("openrouter", "claude-fable-5");
         unknown.cached_input_tokens = 0;
-        assert_eq!(call_cost_usd(&unknown), Some(flat));
-        assert_eq!(call_cost_usd(&usage("ollama", "llama-made-up")), None);
+        assert_eq!(call_cost_usd(&unknown, CacheTtl::Auto), Some(flat));
+        assert_eq!(
+            call_cost_usd(&usage("ollama", "llama-made-up"), CacheTtl::Auto),
+            None
+        );
     }
 
     #[test]

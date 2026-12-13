@@ -524,9 +524,11 @@ define_settings! {
         // at turn time anyway.
         "provider" => |s, key, value| {
             // A name no provider answers to would be stored and only fail
-            // at the next turn, as "Failed to initialize LLM client".
+            // at the next turn, as "Failed to initialize LLM client". The
+            // value kept is the one checked: the turn parses it untrimmed.
+            let value = value.trim();
             if !value.is_empty() {
-                value.trim().parse::<crate::llm::provider::Provider>()?;
+                value.parse::<crate::llm::provider::Provider>()?;
             }
             s.llm.provider = (!value.is_empty()).then(|| value.to_string());
             Ok(format!("{key} = {value}"))

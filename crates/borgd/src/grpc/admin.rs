@@ -75,36 +75,13 @@ fn is_silent_reply(role: &str, content: Option<&str>, tool_calls_json: Option<&s
         && content.is_some_and(cortex::agent::silence::is_silent_interactive)
 }
 
-/// Prompts Borg writes into the user's role itself; the clients draw them as
-/// a check-in or a greeting, not as something the person said.
-const BORG_WRITTEN_PROMPTS: [&str; 2] = ["*heartbeat tick*", "*session start greeting*"];
-
-/// The transcript without its silent turns: a marker-only reply, and the
-/// prompt it answered when Borg wrote that prompt and it is all the turn held
-/// (a heartbeat check-in that found nothing). Left in, the check-ins
-/// conversation shows a "check-in" heading over the bare protocol token, or
-/// over nothing. A message the person typed stays, answered or not.
+/// The transcript without its silent replies (see [`is_silent_reply`]). Every
+/// user row stays, the check-in prompts Borg wrote included: edit and rewind
+/// count user messages, and the daemon counts all of them.
 fn without_silent_turns(rows: Vec<cortex::db::MessageRow>) -> Vec<cortex::db::MessageRow> {
-    let silent = |m: &cortex::db::MessageRow| {
-        is_silent_reply(&m.role, m.content.as_deref(), m.tool_calls_json.as_deref())
-    };
-    let borg_wrote = |m: &cortex::db::MessageRow| {
-        m.role == "user"
-            && m.content
-                .as_deref()
-                .is_some_and(|c| BORG_WRITTEN_PROMPTS.iter().any(|p| c.contains(p)))
-    };
-    let mut kept: Vec<cortex::db::MessageRow> = Vec::with_capacity(rows.len());
-    for row in rows {
-        if silent(&row) {
-            if kept.last().is_some_and(borg_wrote) {
-                kept.pop();
-            }
-            continue;
-        }
-        kept.push(row);
-    }
-    kept
+    rows.into_iter()
+        .filter(|m| !is_silent_reply(&m.role, m.content.as_deref(), m.tool_calls_json.as_deref()))
+        .collect()
 }
 
 /// A failed setting write as the client shows it. A bad value already names
@@ -1986,7 +1963,7 @@ mod silent_reply_tests {
     use cortex::db::MessageRow;
 
     #[test]
-    fn a_silent_check_in_leaves_no_trace_and_a_spoken_one_stays() {
+    fn a_silent_reply_goes_and_every_user_row_stays() {
         let row = |role: &str, content: &str| MessageRow {
             role: role.into(),
             content: Some(content.into()),
@@ -1995,25 +1972,21 @@ mod silent_reply_tests {
         let kept = without_silent_turns(vec![
             row("user", "*heartbeat tick*"),
             row("assistant", "The deploy failed."),
-            row(
-                "user",
-                "<proactive_nudges>\n- x\n</proactive_nudges>\n*heartbeat tick*",
-            ),
+            row("user", "*heartbeat tick*"),
             row("assistant", "HEARTBEAT_OK"),
-            row("user", "*session start greeting*"),
-            row("assistant", "[SILENT]"),
-            // Something the person typed stays, even when the answer was
-            // silence: only the marker goes.
             row("user", "/notacommand"),
             row("assistant", "<SILENT>"),
             row("user", "hello"),
         ]);
         let texts: Vec<_> = kept.iter().filter_map(|m| m.content.as_deref()).collect();
+        // The user rows keep their count: edit and rewind number them the
+        // way the daemon does.
         assert_eq!(
             texts,
             [
                 "*heartbeat tick*",
                 "The deploy failed.",
+                "*heartbeat tick*",
                 "/notacommand",
                 "hello"
             ]

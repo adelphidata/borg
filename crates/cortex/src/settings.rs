@@ -880,7 +880,20 @@ mod tests {
         // Same provider again keeps the operator's routing.
         let resolver = onboarded(test_resolver().await).await;
         resolver.set("provider", " Anthropic ").await.unwrap();
-        let llm = resolver.resolve().await.unwrap().llm;
+        let config = resolver.resolve().await.unwrap();
+        // Kept without its padding, so the turn's own parse accepts it.
+        assert_eq!(config.llm.provider.as_deref(), Some("Anthropic"));
+        assert_eq!(
+            config
+                .llm
+                .provider
+                .as_deref()
+                .unwrap()
+                .parse::<crate::llm::provider::Provider>()
+                .unwrap(),
+            crate::llm::provider::Provider::Anthropic
+        );
+        let llm = config.llm;
         assert_eq!(llm.api_key_env, "ANTHROPIC_API_KEY");
         assert!(llm.api_key.is_some());
         assert_eq!(llm.api_keys.len(), 1);

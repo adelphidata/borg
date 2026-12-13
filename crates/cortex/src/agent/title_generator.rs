@@ -235,7 +235,7 @@ async fn title_session(
     // handler records its usage; count it against the monthly token budget.
     if let Some(db) = db {
         for u in &usage {
-            super::Agent::log_usage(db, u, Some(session_id)).await;
+            super::Agent::log_usage(db, u, Some(session_id), config.llm.cache.ttl).await;
         }
     }
     let Some(title) = title else {
