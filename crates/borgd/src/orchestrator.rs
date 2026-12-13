@@ -431,6 +431,7 @@ pub async fn start(
                         let cost_event_sink = cost_for_hook.clone();
                         let executor = exec_for_hook.clone();
                         Box::pin(async move {
+                            let cfg = task_runner::current_settings(cfg).await;
                             task_runner::spawn_task_execution(
                                 task,
                                 run_id,
