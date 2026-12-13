@@ -1147,19 +1147,43 @@ describe("useConversation commands", () => {
     expect(daemon.calls.some((c) => c.method === "Send")).toBe(false);
   });
 
-  it("keeps /btw typed before the conversation opens out of the model's turn", () => {
-    const daemon = fakeDaemon(OPEN);
+  it("runs /btw typed before the conversation opens once it is open, and shows the answer", async () => {
+    // Found in QA: the command was taken while the conversation opened, and
+    // its answer was then wiped when the stored history replaced the
+    // transcript, so the question vanished without a word.
+    const daemon = fakeDaemon({ ...OPEN, AskAside: { answer: "Friday." } });
     const conv = mount(daemon);
     let taken = false;
     act(() => {
       taken = conv.current.runCommand("/btw which day?");
     });
     expect(taken).toBe(true);
-    expect(conv.current.cells.at(-1)).toMatchObject({
-      kind: "notice",
-      text: expect.stringContaining("still opening"),
+    await ready(conv);
+    await waitFor(() =>
+      expect(conv.current.cells.at(-1)).toMatchObject({
+        kind: "notice",
+        text: "Aside: which day?\nFriday.",
+      }),
+    );
+    expect(daemon.calls.find((c) => c.method === "AskAside")?.request).toMatchObject({
+      sessionId: "agent-1",
+      question: "which day?",
     });
-    expect(daemon.calls.some((c) => c.method === "Send" || c.method === "AskAside")).toBe(false);
+    expect(daemon.calls.some((c) => c.method === "Send")).toBe(false);
+  });
+
+  it("keeps a usage answer given while the conversation opens", async () => {
+    const conv = mount(fakeDaemon(OPEN));
+    act(() => {
+      conv.current.runCommand("/btw");
+    });
+    await ready(conv);
+    await waitFor(() =>
+      expect(conv.current.cells.at(-1)).toMatchObject({
+        kind: "notice",
+        text: expect.stringContaining("Use /btw <question>"),
+      }),
+    );
   });
 
   it("leaves ordinary text to be sent", async () => {

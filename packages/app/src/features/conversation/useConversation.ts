@@ -846,6 +846,12 @@ export function useConversation(target: string | undefined): Conversation {
    * never lands on the one now on screen.
    */
   const generation = useRef(0);
+  // Opening replaces the transcript with the stored history, so a command
+  // typed meanwhile, or its answer, shown before that would vanish. Commands
+  // wait for the session; answers wait for the history.
+  const heldCommands = useRef<string[]>([]);
+  const heldNotices = useRef<string[]>([]);
+  const historyShown = useRef(false);
   /** The id a session resumes by. Empty until somebody has sent to it. */
   const agentSessionId = useRef("");
   /** The title as of the last finished turn; the open's own title until then. */
@@ -960,6 +966,9 @@ export function useConversation(target: string | undefined): Conversation {
       setGone(false);
       stopTurnClock();
       generation.current += 1;
+      heldCommands.current = [];
+      heldNotices.current = [];
+      historyShown.current = false;
       agentSessionId.current = "";
       stopRequested.current = false;
       reopenSpent.current = false;
@@ -980,6 +989,14 @@ export function useConversation(target: string | undefined): Conversation {
 
       lastSeq.current = Number(open.lastEventSeq);
       agentSessionId.current = state.agentSessionId;
+      historyShown.current = true;
+      const held = heldNotices.current.splice(0);
+      if (held.length > 0) {
+        setCells((prev) => [
+          ...prev,
+          ...held.map((text) => ({ kind: "notice" as const, text, at: Date.now() })),
+        ]);
+      }
       setSessionId(open.sessionId);
       setBusy(state.turnInFlight);
       // A conversation opened at `/c/new` has no id to file a draft under, so
@@ -1239,6 +1256,10 @@ export function useConversation(target: string | undefined): Conversation {
       const forGeneration = generation.current;
       const answer = (reply: string) => {
         if (forGeneration !== generation.current) return;
+        if (!historyShown.current) {
+          heldNotices.current.push(reply);
+          return;
+        }
         setCells((prev) => [...prev, { kind: "notice", text: reply, at: Date.now() }]);
       };
       // The mode is a global setting: it needs no session, and must not wait
@@ -1248,9 +1269,10 @@ export function useConversation(target: string | undefined): Conversation {
         return true;
       }
       // Taken even before the conversation is open: handed back, the composer
-      // would hold it and later send it to the model as an ordinary turn.
+      // would hold it and later send it to the model as an ordinary turn. It
+      // runs once the session is there.
       if (!sessionId) {
-        answer("Borg is still opening this conversation. Try again in a moment.");
+        heldCommands.current.push(text);
         return true;
       }
       void (async () => {
@@ -1271,6 +1293,12 @@ export function useConversation(target: string | undefined): Conversation {
     },
     [borg, sessionId, saveSetting],
   );
+
+  // Commands typed while the conversation was opening.
+  useEffect(() => {
+    if (!sessionId) return;
+    for (const text of heldCommands.current.splice(0)) runCommand(text);
+  }, [sessionId, runCommand]);
 
   /**
    * Sends the last message again, when nothing came back the first time.
