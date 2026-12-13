@@ -91,6 +91,13 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
     std::env::set_var("BORG_HOME", &home);
     load_env_file(&home);
 
+    // A hosted Borg's home lives on its platform: restore it before anything
+    // opens the database, which would otherwise create an empty one.
+    let platform_home = borgd::hosted::PlatformHome::from_managed(&home)?;
+    if let Some(platform_home) = &platform_home {
+        platform_home.bootstrap().await?;
+    }
+
     // Load config once here (for telemetry init) and thread it into the daemon
     // so it isn't re-decrypted from the DB a second time. Off by default;
     // `telemetry.{tracing,metrics,logs}_enabled` opt in. The guard must outlive
@@ -129,12 +136,40 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
 
     tracing::info!(borg_home = %home.display(), "starting borgd");
 
-    daemon::run(daemon::Config {
+    let snapshots = platform_home.as_ref().map(|platform_home| {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn({
+            let platform_home = platform_home.clone();
+            let stop = stop.clone();
+            async move { platform_home.keep_snapshots(stop).await }
+        });
+        (stop, task)
+    });
+
+    let outcome = daemon::run(daemon::Config {
         borg_home: home,
         listen_tcp: args.listen,
         core_config,
     })
-    .await
+    .await;
+
+    if let (Some(platform_home), Some((stop, task))) = (&platform_home, snapshots) {
+        stop.cancel();
+        let _ = task.await;
+        match tokio::time::timeout(
+            borgd::hosted::FINAL_SNAPSHOT_BUDGET,
+            platform_home.snapshot(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(error = %format!("{e:#}"), "hosted: final snapshot failed")
+            }
+            Err(_) => tracing::error!("hosted: final snapshot timed out"),
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]

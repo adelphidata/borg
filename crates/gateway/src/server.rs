@@ -2645,6 +2645,7 @@ description = "Script fallback"
         let hosted = cortex::managed::HostedSurface {
             owner: "user-1".to_string(),
             owner_header: "x-borg-owner".to_string(),
+            platform: None,
         };
         let app = build_router(
             state,

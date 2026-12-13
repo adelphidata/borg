@@ -69,6 +69,9 @@ which = { workspace = true }
 # Meeting detection reads which apps hold the microphone from CoreAudio's
 # process objects. Pre-generated bindings (no bindgen), already in the lock
 # through cpal.
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }
@@ -85,9 +88,7 @@ test-support = []
 phase9-tests-disabled = []
 
 [dev-dependencies]
-tempfile = { workspace = true }
 libsql = { workspace = true }
-reqwest = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

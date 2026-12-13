@@ -22,8 +22,17 @@
 //! reached only through its web UI behind the organization's sign-in:
 //!
 //! ```json
-//! { "version": 1, "hosted": { "owner_header": "x-borg-owner" }, "settings": { } }
+//! { "version": 1,
+//!   "hosted": {
+//!     "owner_header": "x-borg-owner",
+//!     "platform": { "url": "http://control:8001", "token_file": "/var/run/secrets/adelphi/token" }
+//!   },
+//!   "settings": { } }
 //! ```
+//!
+//! With `platform`, the Borg's home lives on the platform: at start it asks
+//! for its KEK passphrase and its latest snapshot, and it uploads a new
+//! snapshot whenever its home has changed and again when it stops.
 //!
 //! The owner is not in the file, which is shared by every hosted Borg: it is
 //! the pod's own `BORG_HOSTED_OWNER`. The gateway then serves only the web UI
@@ -74,6 +83,20 @@ pub struct HostedSurface {
     /// request. Whatever fronts the Borg sets it from a verified token and
     /// strips any copy a client sent.
     pub owner_header: String,
+    /// Where this Borg's home is kept, when the platform keeps it.
+    pub platform: Option<HostedPlatform>,
+}
+
+/// The platform that runs a hosted Borg and keeps its home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedPlatform {
+    /// Base URL of the platform's control API.
+    pub url: String,
+    /// The file holding this Borg's workload token, re-read for every call
+    /// because the kubelet rotates it.
+    pub token_file: PathBuf,
+    /// The least time between two snapshots of a changing home.
+    pub snapshot_interval: std::time::Duration,
 }
 
 impl HostedSurface {
@@ -97,6 +120,21 @@ struct ManagedFile {
 #[serde(deny_unknown_fields)]
 struct HostedFile {
     owner_header: String,
+    #[serde(default)]
+    platform: Option<PlatformFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformFile {
+    url: String,
+    token_file: PathBuf,
+    #[serde(default = "default_snapshot_interval_secs")]
+    snapshot_interval_secs: u64,
+}
+
+fn default_snapshot_interval_secs() -> u64 {
+    60
 }
 
 impl ManagedSettings {
@@ -218,9 +256,27 @@ fn hosted_surface(file: HostedFile, owner: Option<&str>) -> Result<HostedSurface
     if matches!(header.as_str(), "authorization" | "cookie" | "host") {
         bail!("hosted.owner_header cannot be {header}");
     }
+    let platform = file
+        .platform
+        .map(|p| {
+            let url = p.url.trim().trim_end_matches('/').to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                bail!("hosted.platform.url {url:?} is not an http(s) URL");
+            }
+            if p.snapshot_interval_secs == 0 {
+                bail!("hosted.platform.snapshot_interval_secs must be at least 1");
+            }
+            Ok(HostedPlatform {
+                url,
+                token_file: p.token_file,
+                snapshot_interval: std::time::Duration::from_secs(p.snapshot_interval_secs),
+            })
+        })
+        .transpose()?;
     Ok(HostedSurface {
         owner: owner.to_string(),
         owner_header: header,
+        platform,
     })
 }
 
@@ -298,6 +354,22 @@ mod tests {
             );
         }
         assert!(parse(r#"{"version":1}"#).unwrap().hosted().is_none());
+        assert!(hosted.platform.is_none());
+    }
+
+    #[test]
+    fn a_hosted_platform_names_an_http_url_and_a_token_file() {
+        let doc = r#"{"version":1,"hosted":{"owner_header":"x-o","platform":
+            {"url":"http://control:8001/","token_file":"/var/run/t"}}}"#;
+        let m = ManagedSettings::from_json(doc, Some("u")).unwrap();
+        let platform = m.hosted().unwrap().platform.as_ref().unwrap();
+        assert_eq!(platform.url, "http://control:8001");
+        assert_eq!(platform.token_file, PathBuf::from("/var/run/t"));
+        assert_eq!(platform.snapshot_interval.as_secs(), 60);
+
+        let bad = r#"{"version":1,"hosted":{"owner_header":"x-o","platform":
+            {"url":"control:8001","token_file":"/t"}}}"#;
+        assert!(ManagedSettings::from_json(bad, Some("u")).is_err());
     }
 
     #[test]

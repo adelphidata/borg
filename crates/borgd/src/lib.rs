@@ -32,6 +32,7 @@ pub mod grpc;
 pub mod grpc_web;
 pub mod heartbeat;
 pub mod heartbeat_augmenters;
+pub mod hosted;
 pub(crate) mod maintenance;
 pub mod meetings;
 pub mod orchestrator;
