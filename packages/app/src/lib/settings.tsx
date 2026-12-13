@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, type ReactNode } from "react";
 import type { BorgError } from "@borg/client";
 import { useMutation, useQuery, type QueryResult } from "./useDaemon";
 
@@ -54,6 +54,17 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       ]),
     );
   });
+
+  // Another window (the TUI, a second tab) can change a setting, and nothing
+  // pushes that here. Coming back to this window is when it gets looked at.
+  const { refetch } = settings;
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refetch();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [refetch]);
 
   const write = useMutation(
     (borg, vars: { key: string; value: string | null }) =>
