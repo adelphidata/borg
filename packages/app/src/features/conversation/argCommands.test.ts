@@ -26,6 +26,9 @@ describe("parseArgCommand", () => {
     ["/rollback", { kind: "rollback", point: 0, listOnly: false }],
     ["/rollback list", { kind: "rollback", point: 0, listOnly: true }],
     ["/rollback  3 ", { kind: "rollback", point: 3, listOnly: false }],
+    // Found in QA: the web sent `/btw …` to the model as an ordinary turn.
+    ["/btw which day did we pick?", { kind: "btw", question: "which day did we pick?" }],
+    ["/BTW:  what port?", { kind: "btw", question: "what port?" }],
   ])("reads %j", (text, want) => {
     expect(parseArgCommand(text)).toEqual(want);
   });
@@ -42,11 +45,13 @@ describe("parseArgCommand", () => {
     "/rollback two",
     "/rollback list 2",
     "/rollback 1.5",
+    "/btw",
+    "/btw:   ",
   ])("answers %j with usage instead of guessing", (text) => {
     expect(parseArgCommand(text)?.kind).toBe("usage");
   });
 
-  it.each(["/goals are nice", "what is my /goal", "/tmp/goal", "/rollbacks", "hello"])(
+  it.each(["/goals are nice", "what is my /goal", "/tmp/goal", "/rollbacks", "/btweet x", "hello"])(
     "leaves %j to be sent as a message",
     (text) => {
       expect(parseArgCommand(text)).toBeUndefined();
@@ -142,6 +147,30 @@ describe("runArgCommand", () => {
       request: { sessionId: "conv-7", op: admin.GoalMutation_Op.OP_REPLACE, objective: "Ship it" },
     });
     expect(reply).toContain("Goal set: Ship it. Borg");
+  });
+
+  it("asks an aside about the session it was given and shows the answer under the question", async () => {
+    const daemon = fakeDaemon({ AskAside: { answer: "Friday.\n" } });
+    const reply = await runArgCommand(createBorgClient(daemon.transport), "conv-7", {
+      kind: "btw",
+      question: "which day?",
+    });
+    expect(daemon.calls[0]).toMatchObject({
+      method: "AskAside",
+      request: { sessionId: "conv-7", question: "which day?" },
+    });
+    expect(reply).toBe("Aside: which day?\nFriday.");
+  });
+
+  it("says why an aside got no answer", async () => {
+    const daemon = fakeDaemon({
+      AskAside: new BorgError(GrpcStatus.Unavailable, "The API key was refused."),
+    });
+    const reply = await runArgCommand(createBorgClient(daemon.transport), "c", {
+      kind: "btw",
+      question: "which day?",
+    });
+    expect(reply).toBe("That did not work: The API key was refused.");
   });
 
   it("does not double the stop after a goal that has one", async () => {

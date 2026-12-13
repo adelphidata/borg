@@ -498,9 +498,11 @@ export function Composer({
     // A command Borg runs itself wins over the menu: a bare `/goal` asks for
     // the goal, and must not run whichever row the query happens to rank
     // first (a settings toggle). It runs even mid-turn, as an instruction to
-    // Borg rather than prose to steer in.
+    // Borg rather than prose to steer in. Attachments stay for the next
+    // message: sent with them, `/btw` would land in the conversation it
+    // promises to stay out of.
     const typed = draft.trim();
-    if (attachments.length === 0 && typed !== "" && onCommand?.(typed)) {
+    if (typed !== "" && onCommand?.(typed)) {
       history.current.push(typed);
       historyAt.current = null;
       setDraft("");

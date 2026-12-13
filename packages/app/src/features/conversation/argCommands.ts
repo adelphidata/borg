@@ -26,6 +26,8 @@ export type ArgCommand =
   | { kind: "mode"; mode: "plan" | "execute" }
   /** `point` 0 is the most recent undo point that differs from the files. */
   | { kind: "rollback"; point: number; listOnly: boolean }
+  /** `/btw <question>`: answered aside, never added to the conversation. */
+  | { kind: "btw"; question: string }
   | { kind: "usage"; text: string };
 
 export const GOAL_USAGE =
@@ -37,6 +39,9 @@ export const MODE_USAGE =
 export const ROLLBACK_USAGE =
   "Use /rollback to put files back to before the last turn that changed them, " +
   "/rollback list to see the undo points, or /rollback <number> to pick one.";
+
+export const BTW_USAGE =
+  "Use /btw <question> to ask something on the side. The answer is not added to the conversation.";
 
 export const HEARTBEAT_USAGE =
   "Use /heartbeat every <interval> <prompt>, for example: /heartbeat every 15m Check the deploy. " +
@@ -56,6 +61,13 @@ export function parseIntervalSecs(raw: string): number | undefined {
  * case it is ordinary text and is sent as usual.
  */
 export function parseArgCommand(text: string): ArgCommand | undefined {
+  // `/btw question` and `/btw: question`, as the terminal and the channels
+  // read it; `/btweet` is not one.
+  const btw = /^\/btw(?:[:\s]([\s\S]*))?$/i.exec(text.trim());
+  if (btw) {
+    const question = (btw[1] ?? "").trim();
+    return question === "" ? { kind: "usage", text: BTW_USAGE } : { kind: "btw", question };
+  }
   const m = /^\/(goal|heartbeat|hb|mode|rollback)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!m) return undefined;
   const rest = (m[2] ?? "").trim();
@@ -241,6 +253,10 @@ export async function runArgCommand(
           status: cmd.status,
         });
         return `Goal ${cmd.status === "paused" ? "paused" : "resumed"}: ${goal.objective}`;
+      }
+      case "btw": {
+        const { answer } = await borg.admin.askAside({ sessionId, question: cmd.question });
+        return `Aside: ${cmd.question}\n${answer.trim() || "No answer came back."}`;
       }
       case "heartbeat":
         return describeHeartbeat(

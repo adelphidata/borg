@@ -158,6 +158,78 @@ pub(super) async fn mutate_session_heartbeat(
     Ok(Response::new(detail))
 }
 
+/// `/btw <question>` from the web and desktop: one tool-less call over the
+/// conversation so far (`cortex::agent::run_btw`, the same side agent the
+/// terminal and the channels use). Nothing is written: the question and its
+/// answer stay out of the session's messages and its turn is not touched.
+pub(super) async fn ask_aside(
+    req: Request<protocols::admin::AsideRequest>,
+) -> Result<Response<protocols::admin::AsideReply>, TStatus> {
+    let req = req.into_inner();
+    let question = req.question.trim().to_string();
+    if question.is_empty() {
+        return Err(TStatus::invalid_argument(
+            "Ask a question after /btw, for example: /btw what did we decide about the cache?",
+        ));
+    }
+    let (config, snapshot) = async {
+        // An empty id asks without a transcript. It never falls back to the
+        // most recent session, which can be another conversation entirely.
+        let session_id = req.session_id.trim();
+        let snapshot = if session_id.is_empty() {
+            Vec::new()
+        } else {
+            let db = Database::open().await?;
+            aside_snapshot(db.load_session_lineage_rows(session_id).await?)
+        };
+        anyhow::Ok((cortex::config::Config::load_from_db().await?, snapshot))
+    }
+    .await
+    .map_err(map_internal("ask_aside"))?;
+    let answer = cortex::agent::run_btw(
+        config,
+        question,
+        snapshot,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "ask_aside: the side question failed");
+        TStatus::unavailable(cortex::error_format::format_friendly_error(&format!(
+            "{e:#}"
+        )))
+    })?;
+    Ok(Response::new(protocols::admin::AsideReply { answer }))
+}
+
+/// The conversation as the side agent reads it: the history the session's
+/// own model reads (compaction folded in, so a long conversation fits the
+/// context window), keeping user, assistant and system text only. The side
+/// agent has no tools, so tool rows and tool calls are left out.
+fn aside_snapshot(rows: Vec<cortex::db::MessageRow>) -> Vec<cortex::types::Message> {
+    use cortex::types::{Message, MessageContent, Role};
+    let events = cortex::conversation::events_from_rows(rows);
+    cortex::conversation::project_history(&events)
+        .into_iter()
+        .filter(|m| m.role != Role::Tool)
+        .filter_map(|m| {
+            let text = m.content.as_ref().map(MessageContent::full_text)?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(Message {
+                content: Some(MessageContent::Text(text)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_blocks: None,
+                reasoning_content: None,
+                reasoning_model: None,
+                ..m
+            })
+        })
+        .collect()
+}
+
 /// Current heartbeat state for `session_id`, projected onto the wire type.
 async fn heartbeat_detail(
     db: &Database,

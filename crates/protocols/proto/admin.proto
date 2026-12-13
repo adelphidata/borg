@@ -174,6 +174,10 @@ service Admin {
   rpc SubscribeGoalEvents(Empty) returns (stream GoalEvent);
   rpc MutateGoalGates(GoalGateMutation) returns (GoalGateList);
   rpc MutateSessionHeartbeat(SessionHeartbeatMutation) returns (SessionHeartbeatDetail);
+  // `/btw <question>` from the web and desktop: a side question answered from
+  // the conversation so far by one call with no tools. Nothing is saved, and
+  // the conversation's own turn is not touched.
+  rpc AskAside(AsideRequest) returns (AsideReply);
 
   // Public-internet tunnel — start/stop/status. The daemon owns the
   // long-running provider (cloudflared / ngrok / tailscale / custom) under
@@ -1309,6 +1313,16 @@ message SessionHeartbeatDetail {
   int64 seconds_until_due = 6;
   // Human-readable outcome of the mutation, for the client to echo.
   string report = 7;
+}
+
+message AsideRequest {
+  // The agent session the question is about; empty asks without a transcript.
+  string session_id = 1;
+  string question = 2;
+}
+
+message AsideReply {
+  string answer = 1;
 }
 
 message SessionHeartbeatMutation {

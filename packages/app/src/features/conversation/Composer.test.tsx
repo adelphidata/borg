@@ -342,6 +342,30 @@ describe("the composer's slash menu", () => {
     expect(onSteer).toHaveBeenCalledWith("keep going");
   });
 
+  it("runs a command typed beside an attachment and keeps the attachment for the next message", async () => {
+    // Sent with the attachment, `/btw` would land in the conversation it
+    // promises to stay out of, and the main agent would run a whole turn.
+    const onSend = vi.fn();
+    const onCommand = vi.fn((text: string) => text.startsWith("/btw "));
+    const { container } = render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+        onCommand={onCommand}
+      />,
+    );
+    await attach(container);
+    type("/btw what does this error mean?");
+    enter();
+    expect(onCommand).toHaveBeenCalledWith("/btw what does this error mean?");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByAltText("shot.png")).toBeTruthy();
+  });
+
   it("runs a bare /goal rather than the menu row it happens to match", () => {
     const toggle = vi.fn();
     registry.commands = [command("setting:goals.enabled", "Enable /goal", toggle)];
