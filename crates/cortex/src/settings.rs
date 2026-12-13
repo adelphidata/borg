@@ -342,31 +342,47 @@ impl SettingsResolver {
             config_value_for_key(&defaults, key)
                 .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))
         };
-        let key_env = new_provider
-            .trim()
-            .parse::<crate::llm::provider::Provider>()
-            .map(|p| p.default_env_var().to_string())
-            .or_else(|_| default_of(API_KEY_ENV_KEY))?;
         self.keep_key_for_provider(prior_provider).await?;
+        self.keep_route_for_provider(prior_provider).await?;
+        // What this provider's route held when it was last left, if anything.
+        let saved = self.saved_route(new_provider).await?;
+        let saved = saved.as_ref();
+        let key_env = saved
+            .and_then(|r| r.api_key_env.clone())
+            .unwrap_or_else(|| crate::config::default_key_env(new_provider).to_string());
+        let base_url = match saved.and_then(|r| r.base_url.clone()) {
+            Some(url) => url,
+            None => default_of(BASE_URL_KEY)?,
+        };
+        let api_key = match saved.and_then(|r| r.api_key.as_ref()) {
+            Some(key) => serde_json::to_string(key).context("Failed to encode the saved key")?,
+            None => default_of("llm.api_key")?,
+        };
+        let api_keys = match saved.filter(|r| !r.api_keys.is_empty()) {
+            Some(r) => {
+                serde_json::to_string(&r.api_keys).context("Failed to encode the saved keys")?
+            }
+            None => default_of("llm.api_keys")?,
+        };
         // The endpoint first: of the four it is the one that sends traffic
         // to another host, so it is the last one a failure may leave behind.
         let targets = [
-            (BASE_URL_KEY, default_of(BASE_URL_KEY)?),
-            ("llm.api_key", default_of("llm.api_key")?),
-            ("llm.api_keys", default_of("llm.api_keys")?),
+            (BASE_URL_KEY, base_url),
+            ("llm.api_key", api_key),
+            ("llm.api_keys", api_keys),
             (API_KEY_ENV_KEY, key_env),
         ];
         for (key, target) in targets {
-            let Some(stale) = self.db.get_setting(key).await? else {
-                continue;
-            };
-            if stale == target {
+            let stale = self.db.get_setting(key).await?;
+            // A missing row reads as the default; a saved route may still
+            // have to write one.
+            if stale.as_deref().unwrap_or(default_of(key)?.as_str()) == target {
                 continue;
             }
             self.db.set_setting(key, &target).await.with_context(|| {
                 format!("Failed to reset {key}; the {PROVIDER_KEY} is not changed")
             })?;
-            emit_settings_changed_if_relevant(key, Some(&stale), Some(&target)).await;
+            emit_settings_changed_if_relevant(key, stale.as_deref(), Some(&target)).await;
         }
         tracing::info!(
             from = prior_provider.unwrap_or_default(),
@@ -410,6 +426,71 @@ impl SettingsResolver {
         self.db.set_setting(&row, &json).await.with_context(|| {
             format!("Failed to keep the {prior} key; the {PROVIDER_KEY} is not changed")
         })
+    }
+
+    /// Keep the rest of the route the switch is about to drop (endpoint,
+    /// key pool, a key that names its own source, a non-default key
+    /// variable) as `saved_route.{provider}`, which [`Self::saved_route`]
+    /// hands back when that provider is picked again. A route with none of
+    /// them clears the row, so an old pool does not come back after the
+    /// user removed it.
+    async fn keep_route_for_provider(&self, prior_provider: Option<&str>) -> Result<()> {
+        let Some(prior) = prior_provider.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut cfg = Config::default();
+        for key in [BASE_URL_KEY, "llm.api_key", "llm.api_keys", API_KEY_ENV_KEY] {
+            if let Some(value) = self.db.get_setting(key).await? {
+                if let Err(e) = cfg.apply_setting(key, &value) {
+                    tracing::warn!(%key, error = %e, "settings: {key} is not kept for {prior}");
+                }
+            }
+        }
+        if self.db.get_setting(API_KEY_ENV_KEY).await?.is_none() {
+            // No row is the route's own default, not the compiled one.
+            cfg.llm.api_key_env = crate::config::default_key_env(prior).to_string();
+        }
+        let row = format!(
+            "{}{}",
+            crate::config::SAVED_ROUTE_PREFIX,
+            prior.to_ascii_lowercase()
+        );
+        let failed =
+            || format!("Failed to keep the {prior} keys; the {PROVIDER_KEY} is not changed");
+        match crate::config::SavedRoute::capture(&cfg.llm, prior) {
+            Some(route) => {
+                let json =
+                    serde_json::to_string(&route).context("Failed to encode the saved route")?;
+                self.db.set_setting(&row, &json).await.with_context(failed)
+            }
+            None => self
+                .db
+                .delete_setting(&row)
+                .await
+                .map(|_| ())
+                .with_context(failed),
+        }
+    }
+
+    /// The route [`Self::keep_route_for_provider`] kept for `provider`. An
+    /// unreadable row is logged and ignored: the switch then starts from the
+    /// provider's defaults, as it did before routes were kept.
+    async fn saved_route(&self, provider: &str) -> Result<Option<crate::config::SavedRoute>> {
+        let row = format!(
+            "{}{}",
+            crate::config::SAVED_ROUTE_PREFIX,
+            provider.trim().to_ascii_lowercase()
+        );
+        let Some(json) = self.db.get_setting(&row).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_str(&json) {
+            Ok(route) => Ok(Some(route)),
+            Err(e) => {
+                tracing::warn!(%row, error = %e, "settings: saved route is unreadable; using defaults");
+                Ok(None)
+            }
+        }
     }
 
     /// Best-effort delete of `llm.aux.model` / `llm.aux.fallback` rows so
@@ -909,6 +990,87 @@ mod tests {
             resolver.resolve().await.unwrap().llm.api_key_env,
             "MY_OPENAI_KEY"
         );
+    }
+
+    /// Spec: a switch away and back gives the provider its whole route
+    /// again (endpoint, key pool, a key that names its own source, its key
+    /// variable), not only a plain or keychain key. Found in QA: a pool of
+    /// Anthropic keys was gone after Settings went to OpenAI and back. The
+    /// provider in between starts clean, and a pool the user removed does
+    /// not come back.
+    #[tokio::test]
+    async fn a_switch_away_and_back_restores_the_whole_route() {
+        let pool = r#"[{"source":"env","var":"ANTHROPIC_KEY_2"},{"source":"env","var":"ANTHROPIC_KEY_3"}]"#;
+        let file_key = r#"{"source":"file","path":"/home/u/anthropic.key"}"#;
+        let resolver = test_resolver().await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("llm.base_url", CUSTOM_URL).await.unwrap();
+        resolver.set("llm.api_key", file_key).await.unwrap();
+        resolver.set("llm.api_keys", pool).await.unwrap();
+        resolver
+            .set("llm.api_key_env", "MY_ANTHROPIC_KEY")
+            .await
+            .unwrap();
+
+        resolver.set("provider", "openai").await.unwrap();
+        let away = resolver.resolve().await.unwrap().llm;
+        assert_eq!(away.base_url, None);
+        assert!(away.api_key.is_none(), "{:?}", away.api_key);
+        assert!(away.api_keys.is_empty(), "{:?}", away.api_keys);
+        assert_eq!(away.api_key_env, "OPENAI_API_KEY");
+
+        resolver.set("provider", "anthropic").await.unwrap();
+        let back = resolver.resolve().await.unwrap().llm;
+        assert_eq!(back.base_url.as_deref(), Some(CUSTOM_URL));
+        let json =
+            |k: &crate::security::secrets_resolve::SecretRef| serde_json::to_string(k).unwrap();
+        assert_eq!(back.api_key.as_ref().map(json).as_deref(), Some(file_key));
+        assert_eq!(serde_json::to_string(&back.api_keys).unwrap(), pool);
+        assert_eq!(back.api_key_env, "MY_ANTHROPIC_KEY");
+        // The daemon's in-memory switch (the TUI pickers) lands on the same
+        // route as the stored one.
+        let mut memory = resolver.resolve().await.unwrap();
+        memory.select_provider("openai");
+        memory.select_provider("anthropic");
+        assert_eq!(memory.llm.base_url.as_deref(), Some(CUSTOM_URL));
+        assert_eq!(memory.llm.api_keys.len(), 2);
+        assert_eq!(memory.llm.api_key_env, "MY_ANTHROPIC_KEY");
+
+        // The user removes the pool and the endpoint, then switches away and
+        // back: they stay removed.
+        resolver.set("llm.api_keys", "[]").await.unwrap();
+        resolver.set("llm.base_url", "").await.unwrap();
+        resolver.set("llm.api_key", "").await.unwrap();
+        resolver
+            .set("llm.api_key_env", "ANTHROPIC_API_KEY")
+            .await
+            .unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        resolver.set("provider", "anthropic").await.unwrap();
+        let cleared = resolver.resolve().await.unwrap().llm;
+        assert_eq!(cleared.base_url, None);
+        assert!(cleared.api_key.is_none(), "{:?}", cleared.api_key);
+        assert!(cleared.api_keys.is_empty(), "{:?}", cleared.api_keys);
+        assert_eq!(cleared.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(
+            resolver
+                .db
+                .get_setting("saved_route.anthropic")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // An unreadable saved route is ignored: the switch starts clean.
+        resolver
+            .db
+            .set_setting("saved_route.openai", "not json")
+            .await
+            .unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        let clean = resolver.resolve().await.unwrap().llm;
+        assert_eq!(clean.api_key_env, "OPENAI_API_KEY");
+        assert!(clean.api_keys.is_empty());
     }
 
     #[tokio::test]

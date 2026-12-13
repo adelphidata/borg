@@ -91,6 +91,75 @@ use crate::security::secrets_resolve::{ApiKeyRouting, SecretRef};
 /// Settings-table prefix of the per-provider API key routing rows that
 /// `Admin.SetApiKey` writes (`credentials.openrouter`, …).
 pub const STORED_API_KEY_PREFIX: &str = "credentials.";
+
+/// Settings-table prefix of the rows that keep a provider's own key sources
+/// across a switch away and back (`saved_route.anthropic`, …): the parts of
+/// its route a `credentials.{provider}` row cannot hold.
+pub const SAVED_ROUTE_PREFIX: &str = "saved_route.";
+
+/// What a provider switch drops from the route besides a plain or keychain
+/// key (which `credentials.{provider}` keeps): the endpoint, a key that names
+/// its own source (environment variable, file, command), the key pool, and a
+/// key variable other than the provider's default. Kept per provider and put
+/// back when that provider is picked again, so one arrow press too far in a
+/// picker does not cost the user their pool.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+/// The key variable a route to `provider` starts with.
+pub fn default_key_env(provider: &str) -> &'static str {
+    Provider::from_str(provider.trim())
+        .map(|p| p.default_env_var())
+        .unwrap_or(crate::constants::DEFAULT_LLM_API_KEY_ENV)
+}
+
+impl SavedRoute {
+    /// The parts of `llm`'s route, as configured for `provider`, that a
+    /// switch away would lose. `None` when there are none.
+    pub fn capture(llm: &LlmConfig, provider: &str) -> Option<Self> {
+        let route = Self {
+            base_url: llm.base_url.clone().filter(|u| !u.trim().is_empty()),
+            api_key: llm
+                .api_key
+                .clone()
+                .filter(|k| ApiKeyRouting::from_secret(k).is_none()),
+            api_keys: llm.api_keys.clone(),
+            api_key_env: (llm.api_key_env != default_key_env(provider))
+                .then(|| llm.api_key_env.clone()),
+        };
+        let empty = route.base_url.is_none()
+            && route.api_key.is_none()
+            && route.api_keys.is_empty()
+            && route.api_key_env.is_none();
+        (!empty).then_some(route)
+    }
+
+    /// Put the route back on `llm`, which has just been pointed at its
+    /// provider.
+    pub fn restore(&self, llm: &mut LlmConfig) {
+        if let Some(url) = &self.base_url {
+            llm.base_url = Some(url.clone());
+        }
+        if let Some(key) = &self.api_key {
+            llm.api_key = Some(key.clone());
+        }
+        if !self.api_keys.is_empty() {
+            llm.api_keys = self.api_keys.clone();
+        }
+        if let Some(env) = &self.api_key_env {
+            llm.api_key_env = env.clone();
+        }
+    }
+}
 use crate::policy::ExecutionPolicy;
 
 /// Top-level configuration, loaded from SQLite settings DB.
@@ -250,6 +319,10 @@ pub struct Config {
     /// voice or phone provider finds the key Settings saved for it.
     #[serde(skip)]
     pub stored_api_keys: HashMap<String, ApiKeyRouting>,
+    /// Route parts kept per provider across a switch (`saved_route.{provider}`
+    /// rows), keyed by lowercase provider id.
+    #[serde(skip)]
+    pub saved_routes: HashMap<String, SavedRoute>,
     /// Transient identity override (not serialized). Set by gateway routing.
     #[serde(skip)]
     pub identity_override: Option<std::path::PathBuf>,
@@ -309,7 +382,17 @@ impl Config {
                     .entry(prior.to_ascii_lowercase())
                     .or_insert(routing);
             }
+            // The rest of the route (endpoint, pool, key source) is kept
+            // the same way (`keep_route_for_provider`).
+            let prior_id = prior.to_ascii_lowercase();
+            match SavedRoute::capture(&self.llm, prior) {
+                Some(route) => self.saved_routes.insert(prior_id, route),
+                None => self.saved_routes.remove(&prior_id),
+            };
             self.route_llm_to_provider(provider);
+            if let Some(route) = self.saved_routes.get(&provider.trim().to_ascii_lowercase()) {
+                route.restore(&mut self.llm);
+            }
             // The key Settings saved for the new provider, as the daemon's
             // load folds it in (`adopt_stored_api_key`).
             if self.llm.api_key.is_none() {
@@ -521,6 +604,19 @@ impl Config {
             // registry settings; they are folded in once the provider is known.
             if let Some(provider) = key.strip_prefix(STORED_API_KEY_PREFIX) {
                 stored_keys.push((provider.to_string(), value));
+                continue;
+            }
+            if let Some(provider) = key.strip_prefix(SAVED_ROUTE_PREFIX) {
+                match serde_json::from_str::<SavedRoute>(&value) {
+                    Ok(route) => {
+                        config
+                            .saved_routes
+                            .insert(provider.to_ascii_lowercase(), route);
+                    }
+                    Err(e) => {
+                        warn!("{SAVED_ROUTE_PREFIX}{provider} is not a valid saved route: {e}")
+                    }
+                }
                 continue;
             }
             if let Err(e) = config.apply_setting(&key, &value) {
