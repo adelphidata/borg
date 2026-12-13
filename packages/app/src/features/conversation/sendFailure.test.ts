@@ -18,6 +18,11 @@ describe("classifyFailure — the layer", () => {
     ["insufficient_quota: you exceeded your current quota", "billing"],
     ["status 401: invalid api key", "auth"],
     ["403 Forbidden", "auth"],
+    // The daemon's wording once every key was refused (cortex `pool_exhausted_message`).
+    [
+      "anthropic rejected every API key Borg has, so it stopped using them. Set a working key in Settings (or fix ANTHROPIC_API_KEY and restart Borg), then try again.",
+      "auth",
+    ],
     ["model_not_found: gpt-9 does not exist", "model"],
     ["transport error: connection reset by peer", "connection"],
     ["deadline exceeded", "connection"],

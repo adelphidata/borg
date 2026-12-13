@@ -260,18 +260,20 @@ function SetupCard({
     const onPointerDown = (event: PointerEvent) => {
       if (outside(event.target)) onCloseRef.current();
     };
-    // Focus leaving for another control — the palette opening on its chord,
+    // Focus landing on another control — the palette opening on its chord,
     // say — ends the dialog too; two dialogs at once is a focus and Escape
-    // conflict. Focus going nowhere (a window blur) is not leaving.
-    const onFocusOut = (event: FocusEvent) => {
-      if (outside(event.relatedTarget)) onCloseRef.current();
+    // conflict. Watched on the document, not as focus leaving the card: a
+    // press on the card's text drops focus to the body first, and the chord
+    // then moves it from there. Focus going nowhere (a window blur) is not
+    // landing anywhere.
+    const onFocusIn = (event: FocusEvent) => {
+      if (outside(event.target)) onCloseRef.current();
     };
-    const node = card.current;
     document.addEventListener("pointerdown", onPointerDown);
-    node?.addEventListener("focusout", onFocusOut);
+    document.addEventListener("focusin", onFocusIn);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      node?.removeEventListener("focusout", onFocusOut);
+      document.removeEventListener("focusin", onFocusIn);
       if (card.current?.contains(document.activeElement)) opener?.focus();
     };
   }, [anchor]);

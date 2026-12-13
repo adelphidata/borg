@@ -24,6 +24,21 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::constants::{HEARTBEAT_OK_TOKEN, SILENT_REPLY_TOKEN};
 
+/// How the notice for an answer a provider stopped (a refusal, a content
+/// filter) begins. The agent writes it into the reply so every surface shows
+/// why the answer ends there.
+pub const CONTENT_FILTERED_NOTICE_HEAD: &str =
+    "[The provider stopped this answer before it was complete (";
+
+/// Whether a reply ends in that notice. A proactive turn (a heartbeat, a
+/// session-start greeting) has nothing to deliver then: the notice tells the
+/// reader to reword a message they never wrote.
+pub fn was_stopped_by_provider(reply: &str) -> bool {
+    reply
+        .rsplit_once(CONTENT_FILTERED_NOTICE_HEAD)
+        .is_some_and(|(_, tail)| tail.trim_end().ends_with(']') && !tail.contains('\n'))
+}
+
 /// Sentinel string documented for `schedule.create` tasks: a scheduled run
 /// answering with this on its own line suppresses channel delivery. Used for
 /// "ping me only when something changed"-style automations.
@@ -239,6 +254,19 @@ pub fn strip_trailing_silence_marker(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check reads the notice the agent really writes, so the two
+    /// cannot drift apart.
+    #[test]
+    fn a_reply_ending_in_the_provider_notice_was_stopped() {
+        let notice = crate::agent::stream_handler::content_filtered_notice("refusal");
+        assert!(was_stopped_by_provider(&notice));
+        assert!(was_stopped_by_provider(&format!("Partial answer{notice}")));
+        assert!(!was_stopped_by_provider(&format!(
+            "{notice}\nmore text after it"
+        )));
+        assert!(!was_stopped_by_provider("A plain answer."));
+    }
 
     #[test]
     fn autonomous_suppresses_marker_forms() {

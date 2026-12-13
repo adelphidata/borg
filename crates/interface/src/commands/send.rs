@@ -343,6 +343,25 @@ mod tests {
             .starts_with("Not run, needs your approval: Use the browser\n"));
     }
 
+    /// Turning the setting off does not stop a private-file question, so the
+    /// note must not offer it.
+    #[test]
+    fn a_skipped_private_read_does_not_suggest_turning_asking_off() {
+        let request = cortex::approval::ApprovalRequest {
+            tool: "run_shell".into(),
+            title: cortex::approval::PROTECTED_READ_TITLE.into(),
+            detail: "cat ~/.ssh/id_rsa\n(~/.ssh/id_rsa is kept private)".into(),
+            session_scope: None,
+            destructive: false,
+        };
+        let note = crate::repl::not_run_note(&request);
+        assert!(
+            note.starts_with("Not run, needs your approval: cat ~/.ssh/id_rsa\n"),
+            "{note}"
+        );
+        assert!(!note.contains("ask_before_changes"), "{note}");
+    }
+
     #[test]
     fn the_reply_is_echoed_until_the_turn_ends_or_fails() {
         use protocols::session::{ErrorEvent, TextDelta, TurnComplete};

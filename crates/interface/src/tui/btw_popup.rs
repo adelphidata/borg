@@ -98,12 +98,11 @@ impl BtwPopup {
                 ))],
                 " Esc: dismiss ",
             ),
+            // The answer is the model's markdown, rendered the way the
+            // transcript renders it: as text, `**4**` read as bold literally.
             BtwState::Ready { question, answer } => (
                 question.as_str(),
-                answer
-                    .lines()
-                    .map(|l| Line::from(l.to_string()))
-                    .collect::<Vec<_>>(),
+                super::markdown::render_markdown(answer, inner.width),
                 " Esc: dismiss  \u{2191}\u{2193}: scroll ",
             ),
             BtwState::Error { question, error } => (
@@ -209,6 +208,25 @@ mod tests {
 
     fn k(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// QA: `/btw what is 2+2?` showed `**4**`.
+    #[test]
+    fn the_answer_is_rendered_as_markdown() {
+        use ratatui::buffer::Buffer;
+        let mut popup = BtwPopup::new();
+        popup.show_ready("q".into(), "The answer is **4**, see `x`.".into());
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buffer = Buffer::empty(area);
+        let mut frame = crate::tui::custom_terminal::Frame {
+            cursor_position: None,
+            viewport_area: area,
+            buffer: &mut buffer,
+        };
+        popup.render(&mut frame);
+        let text: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("The answer is 4"), "{text}");
+        assert!(!text.contains("**"), "{text}");
     }
 
     #[test]

@@ -2352,7 +2352,10 @@ async fn run_event_loop(
                 tokio::task::yield_now().await;
 
                 // Step 3: Data directory
-                app.push_system_message("Removing data directory (~/.borg/)...".to_string());
+                app.push_system_message(format!(
+                    "Removing data directory ({})...",
+                    commands::data_dir_label()
+                ));
                 draw_viewport(tui, app)?;
                 if let Ok(data_dir) = cortex::config::Config::data_dir() {
                     if let Err(e) = std::fs::remove_dir_all(&data_dir) {

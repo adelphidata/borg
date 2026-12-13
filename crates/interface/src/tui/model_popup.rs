@@ -242,10 +242,10 @@ impl ModelPopup {
         model_id: Option<&str>,
         config: &mut Config,
     ) -> Result<Option<AppAction>> {
-        if let Err(e) = config.apply_setting("provider", provider_id) {
-            self.status_message = Some((format!("Error: {e}"), false));
-            return Ok(None);
-        }
+        // The daemon resets the old provider's endpoint and key routing on
+        // this write; the local copy must match, or the key check below
+        // finds the old provider's key and never asks for the new one.
+        config.select_provider(provider_id);
         if let Some(m) = model_id {
             if let Err(e) = config.apply_setting("model", m) {
                 self.status_message = Some((format!("Error: {e}"), false));

@@ -880,10 +880,9 @@ impl App<'_> {
             }
         };
 
-        if let Err(e) = self.config.apply_setting("provider", provider) {
-            self.push_system_message(format!("Error: {e}"));
-            return Ok(AppAction::Continue);
-        }
+        // Matches the daemon, which resets the old provider's route on the
+        // provider write below.
+        self.config.select_provider(provider);
         if let Err(e) = self.config.apply_setting("model", model) {
             self.push_system_message(format!("Error: {e}"));
             return Ok(AppAction::Continue);
@@ -1249,13 +1248,14 @@ impl App<'_> {
     }
 
     fn cmd_uninstall(&mut self) -> Result<AppAction> {
-        self.push_system_message(
-            "⚠ WARNING: This will permanently delete all Borg data (~/.borg/)\n\
+        // Name the folder that will really go: `BORG_HOME` moves it.
+        self.push_system_message(format!(
+            "⚠ WARNING: This will permanently delete all Borg data ({})\n\
              including config, memory, tools, skills, channels, database,\n\
              and remove the binary.\n\n\
-             Proceed with uninstall? (y/N)"
-                .to_string(),
-        );
+             Proceed with uninstall? (y/N)",
+            data_dir_label()
+        ));
         self.state = AppState::ConfirmingUninstall;
         Ok(AppAction::Continue)
     }
@@ -2631,6 +2631,13 @@ pub(super) fn snapshot_cells_as_messages(cells: &[HistoryCell]) -> Vec<Message> 
         }
     }
     out
+}
+
+/// The data folder `/uninstall` deletes, as the user should read it.
+pub(crate) fn data_dir_label() -> String {
+    cortex::config::Config::data_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|_| "~/.borg/".to_string())
 }
 
 #[cfg(test)]

@@ -183,6 +183,24 @@ impl From<ApiKeyRouting> for SecretRef {
     }
 }
 
+impl ApiKeyRouting {
+    /// The routing for a key `secret` holds itself (a literal, or a keychain
+    /// entry), so it can be kept per provider. `None` for a reference to an
+    /// environment variable, file or command, which names its own source.
+    pub fn from_secret(secret: &SecretRef) -> Option<Self> {
+        match secret {
+            SecretRef::Literal { value } => Some(Self::Literal {
+                value: value.clone(),
+            }),
+            SecretRef::Keychain { service, account } => Some(Self::Keychain {
+                service: service.clone(),
+                account: account.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Build a keychain secret reference using Borg's canonical service/account
 /// addressing for provider API keys.
 pub fn provider_api_key_secret_ref(provider_id: &str) -> SecretRef {

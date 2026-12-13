@@ -160,8 +160,8 @@ pub(super) const EMPTY_REPLY_HINT: &str =
 /// `reason` is the provider's stop label (`content_filter`, `refusal`, ...).
 pub(super) fn content_filtered_notice(reason: &str) -> String {
     format!(
-        "\n\n[The provider stopped this answer before it was complete ({reason}). \
-         Try again with different wording.]"
+        "\n\n{}{reason}). Try again with different wording.]",
+        super::silence::CONTENT_FILTERED_NOTICE_HEAD
     )
 }
 
@@ -241,6 +241,7 @@ impl Agent {
                 // notice counts as emitted text so a later retraction covers
                 // it too.
                 let notice = content_filtered_notice(&reason);
+                self.content_filtered = true;
                 self.emitted_text_bytes += notice.len();
                 let _ = event_tx.send(AgentEvent::TextDelta(notice)).await;
             }
@@ -287,6 +288,7 @@ impl Agent {
                 tool_calls.clear();
                 *truncated_due_to_length = false;
                 self.tool_intent_signalled = false;
+                self.content_filtered = false;
                 self.turn_reasoning.clear();
                 self.turn_reasoning_blocks.clear();
                 self.turn_reasoning_content.clear();
@@ -456,9 +458,13 @@ impl Agent {
             // content reads to providers as injected reasoning and can
             // deterministically produce another empty response, making this
             // path self-reinforcing.
-            let terminal = self.empty_response_terminal();
-            tracing::debug!("Empty assistant response; delivering terminal notice");
-            let _ = event_tx.send(AgentEvent::TextDelta(terminal)).await;
+            //
+            // A filter that stopped the answer has already said so.
+            if !self.content_filtered {
+                let terminal = self.empty_response_terminal();
+                tracing::debug!("Empty assistant response; delivering terminal notice");
+                let _ = event_tx.send(AgentEvent::TextDelta(terminal)).await;
+            }
             self.log_and_persist(Message::assistant(super::EMPTY_RESPONSE_PERSISTED_MARKER))
                 .await;
         }
@@ -564,7 +570,9 @@ impl Agent {
             return TextOnlyOutcome::NudgeAndContinue;
         }
 
-        if should_nudge_for_response(text_content, needs_response, nudged_for_response) {
+        if !self.content_filtered
+            && should_nudge_for_response(text_content, needs_response, nudged_for_response)
+        {
             // Only a turn that ran tools has something to confirm.
             self.pending_request_hint = Some(if needs_response {
                 EMPTY_AFTER_TOOLS_HINT
@@ -1404,6 +1412,48 @@ mod tests {
             Ok(_) => panic!("expected a thinking delta, got another event"),
             Err(e) => panic!("expected a thinking delta, got none: {e}"),
         }
+    }
+
+    /// Spec: a refusal that leaves the answer empty ends the turn with the
+    /// one notice that says so. QA, live against Anthropic: the empty answer
+    /// was nudged ("Please answer the user's message"), the model refused
+    /// again, and the user saw the notice twice and then "The model returned
+    /// an empty response", which misnames a refusal.
+    #[tokio::test]
+    async fn a_refusal_is_not_nudged_and_says_so_once() {
+        use crate::llm::test_server::{reply_with_usage, serve_sse};
+
+        let (url, requests) = serve_sse(vec![
+            reply_with_usage("", "refusal"),
+            reply_with_usage("Answered after a nudge.", "stop"),
+        ]);
+        let mut config = crate::config::Config::default();
+        config.llm.provider = Some("custom".to_string());
+        config.llm.model = "test-model".to_string();
+        config.llm.base_url = Some(url);
+        config.llm.max_retries = 0;
+        config.budget.monthly_token_limit = 0;
+        let mut agent = crate::agent::tests::minimal_test_agent(config);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        agent.send_message("Do the thing", tx).await.expect("turn");
+        let mut shown = String::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::agent::AgentEvent::TextDelta(t) = event {
+                shown.push_str(&t);
+            }
+        }
+        assert_eq!(
+            requests.lock().expect("requests").len(),
+            1,
+            "no nudge request"
+        );
+        assert_eq!(
+            shown.matches("stopped this answer").count(),
+            1,
+            "one notice: {shown:?}"
+        );
+        assert!(!shown.contains("empty response"), "{shown:?}");
     }
 
     /// Spec: the retry hint after an empty reply rides on the retry request

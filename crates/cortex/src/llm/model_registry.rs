@@ -718,40 +718,67 @@ pub fn max_context_window_for(model: &str) -> u32 {
         .unwrap_or(DEFAULT_CONTEXT_WINDOW)
 }
 
-/// Slugs of OpenAI reasoning models whose Chat Completions endpoint requires
-/// `max_completion_tokens` in place of the deprecated `max_tokens`. Sending
-/// `max_tokens` to these endpoints either silently ignores the cap or 400s.
+/// True for OpenAI's reasoning families (the o-series and every gpt-5 model).
+/// On the Chat Completions wire they take only `max_completion_tokens`
+/// (`max_tokens` is a 400) and only the default `temperature` (any other
+/// value is a 400). The rule is the
+/// family, not a list of slugs: a list missed every model released after it
+/// (`gpt-5.5` failed every turn). Scoped to OpenAI's families: other vendors
+/// with extended thinking (Anthropic, Gemini, qwen3, gpt-oss, ...) keep
+/// accepting `max_tokens` and are routed through native transports or
+/// OpenAI-compatible hosts that tolerate either name.
 ///
-/// Scoped intentionally to OpenAI's reasoning families. Other vendors that
-/// also support extended thinking (Anthropic, Gemini, qwen3, gpt-oss, ...)
-/// keep accepting `max_tokens` and are routed through native transports
-/// (Anthropic/Gemini) or OpenAI-compat hosts that tolerate either name.
-const OPENAI_MAX_COMPLETION_TOKENS_SLUGS: &[&str] = &[
-    "gpt-5",
-    "gpt-5-mini",
-    "gpt-5-nano",
-    "o4-mini",
-    "o3",
-    "o1",
-    "o1-mini",
-    "o1-preview",
-];
-
-/// True when the model's outbound request must use `max_completion_tokens`
-/// instead of `max_tokens` on the OpenAI Chat Completions wire.
-///
-/// Match is on the registry slug (vendor-prefix-stripped, longest match),
-/// so `openai/o3`, `o3-2025-04-16`, and `o3` all resolve identically.
-pub fn uses_max_completion_tokens(model: &str) -> bool {
-    match lookup(model) {
-        Some(meta) => OPENAI_MAX_COMPLETION_TOKENS_SLUGS.contains(&meta.slug),
-        None => false,
-    }
+/// Read from the registry slug when the model is known (so `openai/o3` and
+/// `o3-2025-04-16` resolve alike), else from the model id itself, so a model
+/// newer than the registry is still sent the right field.
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let id = match lookup(model) {
+        Some(meta) => meta.slug.to_string(),
+        None => strip_vendor_prefix(model).to_ascii_lowercase(),
+    };
+    let o_series = id
+        .strip_prefix('o')
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_digit());
+    id.starts_with("gpt-5") || o_series
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openai_reasoning_models_are_known_by_family() {
+        for model in [
+            "gpt-5",
+            "gpt-5.5",
+            "gpt-5.5-pro",
+            "gpt-5.4-mini",
+            "gpt-5.1-codex",
+            "openai/gpt-5.5",
+            "GPT-5.5",
+            "gpt-5.9-preview",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "openai/o1",
+            "o7",
+        ] {
+            assert!(is_openai_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-oss-120b",
+            "claude-sonnet-4",
+            "gemini-2.5-pro",
+            "llama-3.3-70b",
+            "ollama-thing",
+            "openai/gpt-4o-mini",
+        ] {
+            assert!(!is_openai_reasoning_model(model), "{model}");
+        }
+    }
 
     #[test]
     fn lookup_known_models_across_providers() {

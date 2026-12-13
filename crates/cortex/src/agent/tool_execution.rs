@@ -274,10 +274,15 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Option<&'static str> {
         use crate::approval::ApprovalDecision;
-        if !self.config.security.ask_before_changes {
-            return None;
-        }
-        let pending = crate::approval::required(name, args, &self.approval_grants)?;
+        // A command that reads a private file is asked about even with the
+        // setting off: it is not a change, it is the model seeing a secret.
+        let cwd = Some(self.execution_context.workspace_cwd());
+        let pending = match crate::approval::protected_read(name, args, &self.config.security, cwd)
+        {
+            Some(pending) => pending,
+            None if !self.config.security.ask_before_changes => return None,
+            None => crate::approval::required(name, args, &self.approval_grants)?,
+        };
         let (respond, answer) = tokio::sync::oneshot::channel();
         let request = pending.request.clone();
         tracing::info!(tool.name = %name, "approval requested");
@@ -2016,6 +2021,73 @@ mod approval_gate_tests {
         let shown = run(&mut agent, &calls, false, Vec::new()).await;
         assert!(shown.is_empty());
         assert!(target.exists());
+    }
+
+    /// QA: the shell is unsandboxed outside editor sessions and `cat` reads,
+    /// so `cat ~/.ssh/…` and `cat .env` ran unasked and the secret reached
+    /// the model. A command that names a blocked file is asked about every
+    /// time, with asking off too, and never runs where nobody answers.
+    #[tokio::test]
+    async fn a_command_reading_a_private_file_is_always_asked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = dir.path().join(".env");
+        std::fs::write(&secret, "never-shown-7731\n").expect("write");
+        let read = format!("cat {}", secret.display());
+        for asking in [true, false] {
+            let mut config = Config::default();
+            config.security.ask_before_changes = asking;
+            let mut agent = minimal_test_agent(config);
+            let shown = run(&mut agent, &[shell_call("c1", &read)], false, Vec::new()).await;
+            assert_eq!(shown.len(), 1, "asking={asking}");
+            assert!(
+                shown[0].session_scope.is_none(),
+                "never allowed for the chat"
+            );
+            assert_eq!(
+                result_of(&agent, "c1"),
+                crate::approval::APPROVAL_UNAVAILABLE,
+                "asking={asking}"
+            );
+        }
+
+        // An answer covers that one command: the next read asks again.
+        let mut agent = minimal_test_agent(Config::default());
+        let calls = [shell_call("c1", &read), shell_call("c2", &read)];
+        let shown = run(
+            &mut agent,
+            &calls,
+            false,
+            vec![ApprovalDecision::AllowForSession, ApprovalDecision::Deny],
+        )
+        .await;
+        assert_eq!(shown.len(), 2);
+        let r1 = result_of(&agent, "c1");
+        assert!(r1.contains("never-shown-7731"), "{r1}");
+        assert_eq!(result_of(&agent, "c2"), crate::approval::DENIED_BY_USER);
+    }
+
+    /// With no `workdir`, the shell runs in the session's folder, so a
+    /// relative name is placed there: in the data dir, `cat borg.db` is a
+    /// private read.
+    #[tokio::test]
+    async fn a_relative_private_read_is_placed_in_the_session_folder() {
+        let data = crate::tool_handlers::filesystem::control_plane_home().expect("data dir");
+        let mut config = Config::default();
+        config.security.ask_before_changes = false;
+        let mut agent = minimal_test_agent(config);
+        agent.execution_context = crate::execution_context::ExecutionContext::unrestricted(data);
+        let shown = run(
+            &mut agent,
+            &[shell_call("c1", "cat borg.db")],
+            false,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            result_of(&agent, "c1"),
+            crate::approval::APPROVAL_UNAVAILABLE
+        );
     }
 
     #[tokio::test]

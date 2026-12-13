@@ -1789,6 +1789,8 @@ mod tests {
 
     #[test]
     fn model_selection_up_down_navigation() {
+        // Another test may have seeded the live OpenRouter list with one model.
+        let _cache = crate::openrouter_catalog::curated_only();
         let mut state = OnboardingState::new();
         state.selecting_model = true;
         state.provider_index = 0; // OpenRouter
@@ -1813,6 +1815,8 @@ mod tests {
 
     #[test]
     fn model_selection_pagedown_jumps_and_clamps() {
+        // Another test may have seeded the live OpenRouter list with one model.
+        let _cache = crate::openrouter_catalog::curated_only();
         let mut state = OnboardingState::new();
         state.selecting_model = true;
         state.provider_index = 0;

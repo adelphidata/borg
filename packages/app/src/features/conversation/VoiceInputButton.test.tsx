@@ -226,13 +226,18 @@ describe("VoiceInputButton", () => {
     fireEvent.pointerDown(mic);
     expect(screen.getByRole("dialog", { name: "Set up voice input" })).toBeTruthy();
 
-    // Focus moving to another control (a chord opening the palette) ends it
-    // too; a window blur, where focus goes nowhere, does not.
+    // Focus going nowhere (a window blur, a press on the card's own text)
+    // leaves it open; focus then landing on another control (a chord opening
+    // the palette) ends it, even though it no longer leaves from the card.
     const notNow = screen.getByRole("button", { name: "Not now" });
-    fireEvent.focusOut(notNow, { relatedTarget: null });
+    notNow.blur();
+    expect(document.activeElement).toBe(document.body);
     expect(screen.getByRole("dialog", { name: "Set up voice input" })).toBeTruthy();
-    fireEvent.focusOut(notNow, { relatedTarget: document.body });
+    const palette = document.createElement("input");
+    document.body.append(palette);
+    act(() => palette.focus());
     expect(screen.queryByRole("dialog")).toBeNull();
+    palette.remove();
   });
 
   it("stays hidden in a browser that cannot record, even when set up", async () => {

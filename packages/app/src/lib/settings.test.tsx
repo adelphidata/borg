@@ -138,6 +138,65 @@ describe("SettingsProvider", () => {
     await waitFor(() => expect(screen.getByTestId("state").textContent).toBe("error"));
   });
 
+  it("picks up a change made in another window when this one comes back", async () => {
+    // The TUI or a second tab can switch the model; nothing pushes that here,
+    // so the composer's model pill kept naming the old one until a reload.
+    const daemon = fakeDaemon({ GetSettings: { entries: ENTRIES } });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByTestId("heartbeat").textContent).toBe("true"));
+    daemon.answer("GetSettings", { entries: [{ ...ENTRIES[0], value: "false" }, ENTRIES[1]] });
+    const fetches = () => daemon.calls.filter((c) => c.method === "GetSettings").length;
+    const before = fetches();
+    const visibility = (value: DocumentVisibilityState) =>
+      Object.defineProperty(document, "visibilityState", { configurable: true, value });
+    const fire = async () => {
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+
+    try {
+      visibility("hidden");
+      await fire();
+      expect(fetches()).toBe(before);
+      expect(screen.getByTestId("heartbeat").textContent).toBe("true");
+
+      visibility("visible");
+      await fire();
+      await waitFor(() => expect(screen.getByTestId("heartbeat").textContent).toBe("false"));
+      // The old snapshot stays on screen while the new one loads.
+      expect(screen.getByTestId("state").textContent).toBe("ready");
+    } finally {
+      visibility("visible");
+    }
+  });
+
+  it("keeps the settings on screen when the refresh on coming back fails", async () => {
+    // Waking from sleep, the tab is visible before the daemon answers. One
+    // failed refresh must not blank the model pill and every settings page.
+    const daemon = fakeDaemon({ GetSettings: { entries: ENTRIES } });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByTestId("heartbeat").textContent).toBe("true"));
+    const fetches = () => daemon.calls.filter((c) => c.method === "GetSettings").length;
+    const comeBack = async () => {
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    };
+
+    daemon.answer("GetSettings", new BorgError(GrpcStatus.Unavailable, "daemon waking"));
+    const before = fetches();
+    await comeBack();
+    await waitFor(() => expect(fetches()).toBe(before + 1));
+    expect(screen.getByTestId("state").textContent).toBe("ready");
+    expect(screen.getByTestId("heartbeat").textContent).toBe("true");
+
+    // The next return, with the daemon up, still brings the change in.
+    daemon.answer("GetSettings", { entries: [{ ...ENTRIES[0], value: "false" }, ENTRIES[1]] });
+    await comeBack();
+    await waitFor(() => expect(screen.getByTestId("heartbeat").textContent).toBe("false"));
+  });
+
   it("refuses to run outside the provider", () => {
     expect(() => renderApp(<Probe />)).toThrow(/SettingsProvider/);
   });

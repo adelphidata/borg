@@ -190,6 +190,10 @@ const PROVIDER_KEY: &str = "provider";
 /// the user set it.
 const BASE_URL_KEY: &str = "llm.base_url";
 
+/// The variable the LLM key is read from. Onboarding names the chosen
+/// provider's own variable here, so it belongs to that provider too.
+const API_KEY_ENV_KEY: &str = "llm.api_key_env";
+
 /// True when a write of `new` over `prior` moves to a different provider.
 /// A first selection (no prior provider) is not a change: a fresh install
 /// has no endpoint of an earlier provider to clear.
@@ -232,14 +236,16 @@ impl SettingsResolver {
     ///
     /// # Write order
     ///
-    /// A write of `provider` that moves to a different provider resets
-    /// `llm.base_url` to its default. A caller that sets both must write
-    /// `provider` first and `llm.base_url` second. In the opposite order the
-    /// provider write removes the endpoint that the caller just stored.
+    /// A write of `provider` that moves to a different provider resets the
+    /// route of the old one (`llm.base_url`, `llm.api_key`, `llm.api_keys`,
+    /// `llm.api_key_env`; see [`Self::reset_route_on_provider_change`]). A
+    /// caller that sets the provider and one of those must write `provider`
+    /// first. In the opposite order the provider write removes what the
+    /// caller just stored.
     ///
-    /// The reset is written before the provider row. If one of the two
-    /// writes fails, the new provider is never stored with the endpoint of
-    /// the old one.
+    /// The reset is written before the provider row. If one of the writes
+    /// fails, the new provider is never stored with the route of the old
+    /// one.
     pub async fn set(&self, key: &str, value: &str) -> Result<String> {
         // Validate by applying to a throwaway config
         let mut scratch = Config::default();
@@ -249,7 +255,7 @@ impl SettingsResolver {
         }
         let prev = self.read_prior(key).await?;
         if key == PROVIDER_KEY {
-            self.clear_base_url_on_provider_change(prev.as_deref(), value)
+            self.reset_route_on_provider_change(prev.as_deref(), value)
                 .await?;
         }
         self.db.set_setting(key, value).await?;
@@ -274,14 +280,15 @@ impl SettingsResolver {
     /// keeping the settings table as the complete source of truth.
     ///
     /// An unset of `provider` follows the write-order contract of
-    /// [`Self::set`]: it resets `llm.base_url` when the provider changes.
+    /// [`Self::set`]: it resets the old provider's route when the provider
+    /// changes.
     pub async fn unset(&self, key: &str) -> Result<()> {
         let defaults = Config::default();
         let default_value = config_value_for_key(&defaults, key)
             .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))?;
         let prev = self.read_prior(key).await?;
         if key == PROVIDER_KEY {
-            self.clear_base_url_on_provider_change(prev.as_deref(), &default_value)
+            self.reset_route_on_provider_change(prev.as_deref(), &default_value)
                 .await?;
         }
         self.db.set_setting(key, &default_value).await?;
@@ -297,21 +304,32 @@ impl SettingsResolver {
         Ok(())
     }
 
-    /// Reset `llm.base_url` to its default when the provider is about to
-    /// change. The caller does this before it writes the provider row: a
-    /// failure here leaves the old provider with its own endpoint, and a
-    /// failure of the provider write leaves the old provider with the
-    /// default endpoint. The opposite order can leave the new provider with
-    /// the endpoint of the old one.
+    /// Re-point the stored LLM route at the new provider before its row is
+    /// written: `llm.base_url`, `llm.api_key` and `llm.api_keys` go back to
+    /// their defaults and `llm.api_key_env` names the new provider's own
+    /// variable. The caller does this before it writes the provider row: a
+    /// failure here leaves the old provider with (at most) fewer of its own
+    /// overrides, and a failure of the provider write leaves the old provider
+    /// on the defaults. The opposite order can leave the new provider with
+    /// the route of the old one.
     ///
-    /// The endpoint override has precedence over the provider default for
-    /// every provider. If it stays after a change of provider, the requests
-    /// of the new provider, with the new API key, go to the host of the old
-    /// one. A failure is propagated, not logged: a stale endpoint is the
-    /// defect, so the caller must not report success.
+    /// Every one of these outranks the new provider's defaults. A stale
+    /// endpoint sends the new provider's requests to the old host. A stale
+    /// key, or `api_key_env` naming the old provider's variable (onboarding
+    /// writes `ANTHROPIC_API_KEY` there), sends the old key along, and
+    /// `correct_provider_from_key` then routes the turn straight back to the
+    /// old provider with the new provider's model: the switch looks applied
+    /// and every turn fails. The keys saved per provider
+    /// (`credentials.{provider}`) are not touched: the new provider's row is
+    /// the one that applies once `llm.api_key` is clear. This is
+    /// [`crate::config::LlmConfig::route_to_provider`] for the stored rows.
     ///
-    /// A flow that sets both must write the provider first, then the URL.
-    async fn clear_base_url_on_provider_change(
+    /// A failure is propagated, not logged: a stale route is the defect, so
+    /// the caller must not report success.
+    ///
+    /// A flow that sets the provider and any of these must write the
+    /// provider first.
+    async fn reset_route_on_provider_change(
         &self,
         prior_provider: Option<&str>,
         new_provider: &str,
@@ -319,25 +337,79 @@ impl SettingsResolver {
         if !provider_changed(prior_provider, new_provider) {
             return Ok(());
         }
-        let stale = self.db.get_setting(BASE_URL_KEY).await?;
-        let Some(stale) = stale.filter(|url| !url.trim().is_empty()) else {
-            return Ok(());
+        let defaults = Config::default();
+        let default_of = |key: &str| {
+            config_value_for_key(&defaults, key)
+                .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))
         };
-        let default_value = config_value_for_key(&Config::default(), BASE_URL_KEY)
-            .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {BASE_URL_KEY}"))?;
-        self.db
-            .set_setting(BASE_URL_KEY, &default_value)
-            .await
-            .with_context(|| {
-                format!("Failed to clear {BASE_URL_KEY}; the {PROVIDER_KEY} is not changed")
+        let key_env = new_provider
+            .trim()
+            .parse::<crate::llm::provider::Provider>()
+            .map(|p| p.default_env_var().to_string())
+            .or_else(|_| default_of(API_KEY_ENV_KEY))?;
+        self.keep_key_for_provider(prior_provider).await?;
+        // The endpoint first: of the four it is the one that sends traffic
+        // to another host, so it is the last one a failure may leave behind.
+        let targets = [
+            (BASE_URL_KEY, default_of(BASE_URL_KEY)?),
+            ("llm.api_key", default_of("llm.api_key")?),
+            ("llm.api_keys", default_of("llm.api_keys")?),
+            (API_KEY_ENV_KEY, key_env),
+        ];
+        for (key, target) in targets {
+            let Some(stale) = self.db.get_setting(key).await? else {
+                continue;
+            };
+            if stale == target {
+                continue;
+            }
+            self.db.set_setting(key, &target).await.with_context(|| {
+                format!("Failed to reset {key}; the {PROVIDER_KEY} is not changed")
             })?;
-        emit_settings_changed_if_relevant(BASE_URL_KEY, Some(&stale), Some(&default_value)).await;
+            emit_settings_changed_if_relevant(key, Some(&stale), Some(&target)).await;
+        }
         tracing::info!(
             from = prior_provider.unwrap_or_default(),
             to = new_provider,
-            "settings: provider changed; cleared the endpoint override of the previous provider"
+            "settings: provider changed; reset the endpoint and key routing of the previous provider"
         );
         Ok(())
+    }
+
+    /// Keep the key the route is about to drop as the previous provider's
+    /// saved key (`credentials.{provider}`), which `Config::load_from_db`
+    /// folds back in when that provider is picked again, so a switch away
+    /// and back (one arrow press too far in Settings) does not lose it.
+    /// A key already saved for that provider is left as it is; a key that
+    /// names its own source (an environment variable, a file) needs no copy.
+    async fn keep_key_for_provider(&self, prior_provider: Option<&str>) -> Result<()> {
+        let Some(prior) = prior_provider.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let Some(stale) = self.db.get_setting("llm.api_key").await? else {
+            return Ok(());
+        };
+        let Ok(secret) =
+            serde_json::from_str::<crate::security::secrets_resolve::SecretRef>(&stale)
+        else {
+            return Ok(());
+        };
+        let Some(routing) = crate::security::secrets_resolve::ApiKeyRouting::from_secret(&secret)
+        else {
+            return Ok(());
+        };
+        let row = format!(
+            "{}{}",
+            crate::config::STORED_API_KEY_PREFIX,
+            prior.to_ascii_lowercase()
+        );
+        if self.db.get_setting(&row).await?.is_some() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(&routing).context("Failed to encode the saved key")?;
+        self.db.set_setting(&row, &json).await.with_context(|| {
+            format!("Failed to keep the {prior} key; the {PROVIDER_KEY} is not changed")
+        })
     }
 
     /// Best-effort delete of `llm.aux.model` / `llm.aux.fallback` rows so
@@ -716,6 +788,98 @@ mod tests {
         for (name, steps, expected) in cases {
             assert_eq!(base_url_after(steps).await.as_deref(), *expected, "{name}");
         }
+    }
+
+    /// Spec: after a switch, nothing stored for the old provider's key still
+    /// routes the new provider's turns. Found in QA: onboarding with
+    /// Anthropic stores `llm.api_key_env = ANTHROPIC_API_KEY`; a later switch
+    /// to OpenAI kept it, the Anthropic key was sent, the key prefix routed
+    /// the turn back to Anthropic, and every turn failed with "anthropic
+    /// returned 404 (model not found): gpt-5.5".
+    #[tokio::test]
+    async fn a_provider_change_points_the_key_at_the_new_provider() {
+        let keychain = r#"{"source":"keychain","service":"borg-anthropic","account":"borg"}"#;
+        let onboarded = |resolver: SettingsResolver| async move {
+            resolver.set("provider", "anthropic").await.unwrap();
+            resolver
+                .set("llm.api_key_env", "ANTHROPIC_API_KEY")
+                .await
+                .unwrap();
+            resolver.set("llm.api_key", keychain).await.unwrap();
+            resolver
+                .set(
+                    "llm.api_keys",
+                    r#"[{"source":"env","var":"ANTHROPIC_KEY_2"}]"#,
+                )
+                .await
+                .unwrap();
+            resolver
+        };
+
+        for (switch_to, env) in [
+            ("openai", "OPENAI_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("not-a-provider", crate::constants::DEFAULT_LLM_API_KEY_ENV),
+        ] {
+            let resolver = onboarded(test_resolver().await).await;
+            resolver.set("provider", switch_to).await.unwrap();
+            let llm = resolver.resolve().await.unwrap().llm;
+            assert_eq!(llm.api_key_env, env, "{switch_to}");
+            assert!(llm.api_key.is_none(), "{switch_to}: {:?}", llm.api_key);
+            assert!(llm.api_keys.is_empty(), "{switch_to}: {:?}", llm.api_keys);
+        }
+
+        // Away and back (one arrow press too far in Settings): the key the
+        // switch dropped comes back with its provider, and only with it.
+        let resolver = onboarded(test_resolver().await).await;
+        resolver.set("provider", "openai").await.unwrap();
+        resolver.set("provider", "anthropic").await.unwrap();
+        let back = resolver.resolve().await.unwrap().llm;
+        let key = back
+            .api_key
+            .as_ref()
+            .map(|k| serde_json::to_string(k).unwrap());
+        assert_eq!(key.as_deref(), Some(keychain));
+        assert_eq!(back.api_key_env, "ANTHROPIC_API_KEY");
+
+        // A key already saved for that provider is not replaced.
+        let resolver = onboarded(test_resolver().await).await;
+        let saved = r#"{"type":"keychain","service":"borg-anthropic","account":"other"}"#;
+        resolver
+            .db
+            .set_setting("credentials.anthropic", saved)
+            .await
+            .unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        assert_eq!(
+            resolver
+                .db
+                .get_setting("credentials.anthropic")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(saved)
+        );
+
+        // Same provider again keeps the operator's routing.
+        let resolver = onboarded(test_resolver().await).await;
+        resolver.set("provider", " Anthropic ").await.unwrap();
+        let llm = resolver.resolve().await.unwrap().llm;
+        assert_eq!(llm.api_key_env, "ANTHROPIC_API_KEY");
+        assert!(llm.api_key.is_some());
+        assert_eq!(llm.api_keys.len(), 1);
+
+        // Provider first, then its key: the order every flow writes in.
+        let resolver = onboarded(test_resolver().await).await;
+        resolver.set("provider", "openai").await.unwrap();
+        resolver
+            .set("llm.api_key_env", "MY_OPENAI_KEY")
+            .await
+            .unwrap();
+        assert_eq!(
+            resolver.resolve().await.unwrap().llm.api_key_env,
+            "MY_OPENAI_KEY"
+        );
     }
 
     #[tokio::test]

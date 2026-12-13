@@ -481,6 +481,12 @@ pub struct Agent {
     /// tell "the model chose to answer in text" apart from "the model
     /// signalled a tool call whose payload never arrived".
     pub(super) tool_intent_signalled: bool,
+    /// A provider-side filter stopped the current stream's answer
+    /// (`refusal`, `content_filter`); its notice is already on screen.
+    /// Scoped like [`Self::tool_intent_signalled`]. An empty answer then is
+    /// the filter's, not the model's: nudging asks a model that just refused
+    /// to answer anyway, and the empty-response notice would misname it.
+    pub(super) content_filtered: bool,
     /// UTF-8 length of the text deltas sent to consumers in the current
     /// iteration and not retracted. It is the size of the retraction when
     /// the iteration's output is discarded.
@@ -698,6 +704,7 @@ impl Agent {
             turn_reasoning_content: String::new(),
             turn_reasoning_model: None,
             tool_intent_signalled: false,
+            content_filtered: false,
             emitted_text_bytes: 0,
             nudged_for_dropped_tools: false,
             pending_request_hint: None,
@@ -1620,6 +1627,7 @@ impl Agent {
             // Tool intent is likewise per-stream: a prior iteration's signal
             // must not make this iteration's text-only answer look dropped.
             self.tool_intent_signalled = false;
+            self.content_filtered = false;
             let llm_start = Instant::now();
             self.metrics.llm_requests.add(1, &[]);
             let (stream_tx, mut stream_rx) = mpsc::channel::<StreamEvent>(256);

@@ -170,6 +170,43 @@ const BORG_DIR_DENY_READ: &[&str] = &[
     "checkpoints",
 ];
 
+/// The data dirs whose secret stores a sandbox denies: `~/.borg`, and the
+/// one `BORG_HOME` names when that is a different directory. A relative
+/// `BORG_HOME` is where Borg keeps its data relative to `cwd`, so it is
+/// placed there rather than skipped.
+fn data_dirs(
+    home: Option<&std::path::Path>,
+    borg_home: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Vec<String> {
+    let default = home
+        .map(|h| format!("{}/.borg", h.display()))
+        .unwrap_or_else(|| "~/.borg".to_string());
+    let mut dirs = vec![default];
+    // By the letter, not through `Path`: a policy path keeps its `/` on every
+    // platform, and `/srv/borg` (no drive) counts as absolute on Windows too.
+    let moved = borg_home
+        .map(|p| p.trim().trim_end_matches(['/', '\\']))
+        .filter(|p| !p.is_empty())
+        .and_then(|p| {
+            let placed = if p.starts_with('/') || std::path::Path::new(p).is_absolute() {
+                p.to_string()
+            } else {
+                let cwd = cwd?.display().to_string();
+                format!("{}/{p}", cwd.trim_end_matches(['/', '\\']))
+            };
+            // `./data` and `data` are one directory: drop the `.` parts.
+            let clean: Vec<&str> = placed.split('/').filter(|part| *part != ".").collect();
+            Some(clean.join("/"))
+        });
+    if let Some(moved) = moved {
+        if !dirs.contains(&moved) {
+            dirs.push(moved);
+        }
+    }
+    dirs
+}
+
 /// Names in `borg_dir` that belong to the DB family beyond the fixed ones: a
 /// quarantined `borg.db.corrupt-<ts>` and its WAL/SHM. Read from disk when
 /// the policy is built; a directory that cannot be listed adds nothing.
@@ -451,19 +488,34 @@ impl SandboxPolicy {
     ///
     /// `checkpoints/` holds the undo points: a copy of every file in each
     /// snapshotted workspace, including the ones `blocked_paths` hides.
+    ///
+    /// A data dir moved with `BORG_HOME` (or `borgd --borg-home`, which sets
+    /// it) holds the same stores and gets the same rules; `~/.borg` keeps its
+    /// own, since it may still hold the user's main install.
     pub fn with_borg_dir_protected(mut self) -> Self {
-        let borg_dir = dirs::home_dir()
-            .map(|h| format!("{}/.borg", h.display()))
-            .unwrap_or_else(|| {
-                tracing::warn!("Could not determine home directory; using literal '~/.borg' which may not resolve");
-                "~/.borg".to_string()
-            });
+        let home = dirs::home_dir();
+        if home.is_none() {
+            tracing::warn!(
+                "Could not determine home directory; using literal '~/.borg' which may not resolve"
+            );
+        }
+        let borg_home = std::env::var("BORG_HOME").ok();
+        for borg_dir in data_dirs(
+            home.as_deref(),
+            borg_home.as_deref(),
+            std::env::current_dir().ok().as_deref(),
+        ) {
+            self = self.with_data_dir_protected(&borg_dir);
+        }
+        self
+    }
 
-        if !self.deny_write.iter().any(|p| p == &borg_dir) {
-            self.deny_write.push(borg_dir.clone());
+    fn with_data_dir_protected(mut self, borg_dir: &str) -> Self {
+        if !self.deny_write.iter().any(|p| p == borg_dir) {
+            self.deny_write.push(borg_dir.to_string());
         }
 
-        let db_family = borg_db_family(std::path::Path::new(&borg_dir));
+        let db_family = borg_db_family(std::path::Path::new(borg_dir));
         for sensitive in BORG_DIR_DENY_READ
             .iter()
             .map(|name| (*name).to_string())
@@ -1148,6 +1200,42 @@ mod tests {
         assert!(!is_path_blocked("/home/user/.aws_backup/data", &blocked));
         // `.aws` itself should still be blocked
         assert!(is_path_blocked("/home/user/.aws/config", &blocked));
+    }
+
+    #[test]
+    fn a_moved_data_dir_is_protected_as_well_as_the_default() {
+        let home = std::path::Path::new("/home/u");
+        let cwd = Some(std::path::Path::new("/work"));
+        assert_eq!(data_dirs(Some(home), None, cwd), vec!["/home/u/.borg"]);
+        assert_eq!(
+            data_dirs(Some(home), Some("/srv/borg/"), cwd),
+            vec!["/home/u/.borg", "/srv/borg"]
+        );
+        // A relative BORG_HOME is the data dir under the working directory.
+        for relative in ["borg-data", "./borg-data", "borg-data/"] {
+            assert_eq!(
+                data_dirs(Some(home), Some(relative), cwd),
+                vec!["/home/u/.borg", "/work/borg-data"],
+                "{relative}"
+            );
+        }
+        // Same dir, the root, or a relative path with no known cwd add nothing.
+        for (same, cwd) in [("/home/u/.borg", cwd), ("/", cwd), ("borg-data", None)] {
+            assert_eq!(
+                data_dirs(Some(home), Some(same), cwd),
+                vec!["/home/u/.borg"],
+                "{same}"
+            );
+        }
+        let policy = SandboxPolicy::default().with_data_dir_protected("/srv/borg");
+        assert!(policy.deny_write.contains(&"/srv/borg".to_string()));
+        for store in ["/srv/borg/secrets", "/srv/borg/borg.db", "/srv/borg/.env"] {
+            assert!(
+                policy.deny_read.iter().any(|p| p == store),
+                "{store}: {:?}",
+                policy.deny_read
+            );
+        }
     }
 
     #[test]
