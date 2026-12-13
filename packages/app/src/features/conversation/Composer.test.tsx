@@ -547,7 +547,66 @@ describe("the composer's slash menu", () => {
     expect(undo).not.toHaveBeenCalled();
   });
 
-  it("sends a slash sentence that begins like a conversation's title", () => {
+  it("sends a slash word whose letters are only scattered through a row's name", () => {
+    // Found in desktop QA: "/notacommand" offered `tunnel.custom.start_command`
+    // and Enter opened that setting instead of sending the line.
+    const open = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [
+      command("setting:tunnel.custom.start_command", "tunnel.custom.start_command", open),
+    ];
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    type("/notacommand");
+    expect(screen.queryByRole("option")).toBeNull();
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/notacommand", []);
+  });
+
+  it("offers the row again once a restored slash line is edited", () => {
+    // Found in desktop QA: the hold a restored draft puts on the menu outlived
+    // the first keystroke, so "/plan" restored and typed on to "/plan mode"
+    // was sent to the model as a message.
+    const plan = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [command("action:plan", "Plan mode", plan)];
+    sessionStorage.setItem(draftKeyFor("other"), "/plan");
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("other")}
+        conversationKey="other"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    expect(screen.queryByRole("listbox")).toBeNull();
+    type("/plan ");
+    type("/plan mode");
+    expect(screen.getByRole("option", { name: /Plan mode/ })).toBeTruthy();
+    enter();
+    expect(plan).toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Typed again later, the restored line is a fresh request too.
+    type("");
+    type("/plan");
+    expect(screen.getByRole("option", { name: /Plan mode/ })).toBeTruthy();
+  });
+
+  it("sends a slash line that begins like a conversation's title", () => {
     const open = vi.fn();
     const onSend = vi.fn();
     registry.commands = [command("session:abc", "Fix the login bug", open)];
@@ -567,6 +626,15 @@ describe("the composer's slash menu", () => {
     enter();
     expect(open).not.toHaveBeenCalled();
     expect(onSend).toHaveBeenCalledWith("/fix the login", []);
+
+    // One word too (found in desktop QA: "/notacommand" opened the
+    // conversation an earlier "/notacommand" message had started).
+    registry.commands = [command("session:def", "/tmp is full", open)];
+    type("/tmp");
+    expect(screen.queryByRole("option")).toBeNull();
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/tmp", []);
   });
 
   it("sends a slash token that matches nothing, rather than swallowing it", () => {

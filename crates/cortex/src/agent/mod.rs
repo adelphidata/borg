@@ -1414,7 +1414,10 @@ impl Agent {
             gate.open();
         }
         let leftover_tx = event_tx.clone();
-        let result = self.run_agent_loop_inner(event_tx, cancel.clone()).await;
+        // Boxed: the turn's state machine is the largest future in the crate,
+        // and kept inline it sat within a few hundred bytes of a 2 MiB test
+        // thread's stack, so any field added to `Config` overflowed it.
+        let result = Box::pin(self.run_agent_loop_inner(event_tx, cancel.clone())).await;
         // A normal end already closed the gate at its last check. An error or
         // a stop did not: close it, and keep what was queued in the history
         // rather than leave it for some later turn to inject out of place.
@@ -2186,10 +2189,17 @@ impl Agent {
         let (actual_usd, rate_card_effective_at) =
             match crate::budgets::RateCard::lookup(db, &provider_id, &usage.model, now).await {
                 Ok(Some(row)) => {
-                    let priced = crate::budgets::RateCard::price(
+                    let tokens = crate::budgets::CallTokens {
+                        prompt: usage.prompt_tokens,
+                        completion: usage.completion_tokens,
+                        cache_read: usage.cached_input_tokens,
+                        cache_write: usage.cache_creation_tokens,
+                    };
+                    let priced = crate::budgets::RateCard::price_call(
                         &row,
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
+                        &tokens,
+                        crate::llm::counts_cache_outside_prompt(&usage.provider),
+                        cache_ttl,
                     );
                     (priced, Some(row.effective_at))
                 }

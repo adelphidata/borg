@@ -95,3 +95,29 @@ async fn hard_cap_refusal_sends_an_error_before_the_turn_completes() {
         ]
     );
 }
+
+/// Regression (QA): the dollar cap only counted the uncached prompt and the
+/// reply, so an Anthropic session that read most of its prompt from the cache
+/// reached its cap at a fraction of its real spend.
+#[tokio::test]
+async fn a_cached_anthropic_call_is_charged_to_the_budget_in_full() {
+    let db = crate::db::Database::test_db().await;
+    let usage = crate::llm::UsageData {
+        prompt_tokens: 1_000,
+        completion_tokens: 100,
+        total_tokens: 1_100,
+        cached_input_tokens: 100_000,
+        cache_creation_tokens: 10_000,
+        provider: "anthropic".into(),
+        model: "claude-fable-5-2".into(),
+        ..Default::default()
+    };
+    super::Agent::log_usage(&db, &usage, None, crate::config::CacheTtl::FiveMin).await;
+    let spent = crate::budgets::BudgetEngine::status_snapshot(&db, None)
+        .await
+        .unwrap()
+        .expect("the default budget row is seeded")
+        .spent;
+    // 1 000 × $8 + 100 000 × $0.80 + 10 000 × $10 + 100 × $40, per million.
+    assert_eq!(spent, crate::budgets::Usd::parse("0.192").unwrap());
+}

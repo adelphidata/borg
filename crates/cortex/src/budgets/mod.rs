@@ -18,5 +18,5 @@ mod tests;
 
 pub use engine::{BudgetEngine, PreFlightDecision};
 pub use hook::BudgetHook;
-pub use rate_card::{RateCard, RateRow};
+pub use rate_card::{CallTokens, RateCard, RateRow};
 pub use usd::Usd;

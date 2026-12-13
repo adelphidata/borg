@@ -260,6 +260,10 @@ impl SettingsResolver {
         }
         self.db.set_setting(key, value).await?;
         emit_settings_changed_if_relevant(key, prev.as_deref(), Some(value)).await;
+        if key == PROVIDER_KEY {
+            self.restore_route_on_provider_change(prev.as_deref(), value)
+                .await?;
+        }
         // Clearing a parent blob (`llm.aux = ""`) must also wipe its
         // sub-key rows. Settings replay applies all rows in lex order, so
         // a leftover `llm.aux.model = "<old>"` would auto-resurrect aux
@@ -293,6 +297,10 @@ impl SettingsResolver {
         }
         self.db.set_setting(key, &default_value).await?;
         emit_settings_changed_if_relevant(key, prev.as_deref(), Some(&default_value)).await;
+        if key == PROVIDER_KEY {
+            self.restore_route_on_provider_change(prev.as_deref(), &default_value)
+                .await?;
+        }
         // `unset llm.aux` writes the default ("") for the parent and must
         // cascade — see the matching path in `set` for rationale.
         if key == "llm.aux" {
@@ -342,12 +350,13 @@ impl SettingsResolver {
             config_value_for_key(&defaults, key)
                 .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))
         };
-        let key_env = new_provider
-            .trim()
-            .parse::<crate::llm::provider::Provider>()
-            .map(|p| p.default_env_var().to_string())
-            .or_else(|_| default_of(API_KEY_ENV_KEY))?;
         self.keep_key_for_provider(prior_provider).await?;
+        self.keep_route_for_provider(prior_provider).await?;
+        // The new provider's own saved route and model are written only
+        // after the provider row (`restore_route_on_provider_change`): a
+        // failure before then must leave the old provider on the defaults,
+        // never on the new provider's endpoint or keys.
+        let key_env = crate::config::default_key_env(new_provider).to_string();
         // The endpoint first: of the four it is the one that sends traffic
         // to another host, so it is the last one a failure may leave behind.
         let targets = [
@@ -374,6 +383,52 @@ impl SettingsResolver {
             "settings: provider changed; reset the endpoint and key routing of the previous provider"
         );
         Ok(())
+    }
+
+    /// The second half of a provider switch, run once the provider row is
+    /// written: put back what the new provider's route held when it was last
+    /// left ([`Self::keep_route_for_provider`]) and give it a model it
+    /// serves. Done after the provider write so a failure anywhere leaves
+    /// the old provider on the defaults, never on the new one's endpoint,
+    /// keys or model; a failure here leaves the new provider on the defaults.
+    async fn restore_route_on_provider_change(
+        &self,
+        prior_provider: Option<&str>,
+        new_provider: &str,
+    ) -> Result<()> {
+        if !provider_changed(prior_provider, new_provider) {
+            return Ok(());
+        }
+        if let Some(saved) = self.saved_route(new_provider).await? {
+            let mut targets = Vec::new();
+            if let Some(url) = &saved.base_url {
+                targets.push((BASE_URL_KEY, url.clone()));
+            }
+            if let Some(key) = &saved.api_key {
+                let json = serde_json::to_string(key).context("Failed to encode the saved key")?;
+                targets.push(("llm.api_key", json));
+            }
+            if !saved.api_keys.is_empty() {
+                let json = serde_json::to_string(&saved.api_keys)
+                    .context("Failed to encode the saved keys")?;
+                targets.push(("llm.api_keys", json));
+            }
+            if let Some(env) = &saved.api_key_env {
+                targets.push((API_KEY_ENV_KEY, env.clone()));
+            }
+            for (key, target) in targets {
+                let stale = self.db.get_setting(key).await?;
+                if stale.as_deref() == Some(target.as_str()) {
+                    continue;
+                }
+                self.db
+                    .set_setting(key, &target)
+                    .await
+                    .with_context(|| format!("Failed to restore {key} for {new_provider}"))?;
+                emit_settings_changed_if_relevant(key, stale.as_deref(), Some(&target)).await;
+            }
+        }
+        self.reset_model_on_provider_change(new_provider).await
     }
 
     /// Keep the key the route is about to drop as the previous provider's
@@ -410,6 +465,97 @@ impl SettingsResolver {
         self.db.set_setting(&row, &json).await.with_context(|| {
             format!("Failed to keep the {prior} key; the {PROVIDER_KEY} is not changed")
         })
+    }
+
+    /// Keep the rest of the route the switch is about to drop (endpoint,
+    /// key pool, a key that names its own source, a non-default key
+    /// variable) as `saved_route.{provider}`, which [`Self::saved_route`]
+    /// hands back when that provider is picked again. A route with none of
+    /// them clears the row, so an old pool does not come back after the
+    /// user removed it.
+    async fn keep_route_for_provider(&self, prior_provider: Option<&str>) -> Result<()> {
+        let Some(prior) = prior_provider.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut cfg = Config::default();
+        for key in [BASE_URL_KEY, "llm.api_key", "llm.api_keys", API_KEY_ENV_KEY] {
+            if let Some(value) = self.db.get_setting(key).await? {
+                if let Err(e) = cfg.apply_setting(key, &value) {
+                    tracing::warn!(%key, error = %e, "settings: {key} is not kept for {prior}");
+                }
+            }
+        }
+        if self.db.get_setting(API_KEY_ENV_KEY).await?.is_none() {
+            // No row is the route's own default, not the compiled one.
+            cfg.llm.api_key_env = crate::config::default_key_env(prior).to_string();
+        }
+        let row = format!(
+            "{}{}",
+            crate::config::SAVED_ROUTE_PREFIX,
+            crate::config::route_id(prior)
+        );
+        let failed =
+            || format!("Failed to keep the {prior} keys; the {PROVIDER_KEY} is not changed");
+        match crate::config::SavedRoute::capture(&cfg.llm, prior) {
+            Some(route) => {
+                let json =
+                    serde_json::to_string(&route).context("Failed to encode the saved route")?;
+                self.db.set_setting(&row, &json).await.with_context(failed)
+            }
+            None => self
+                .db
+                .delete_setting(&row)
+                .await
+                .map(|_| ())
+                .with_context(failed),
+        }
+    }
+
+    /// A model belongs to its provider. Found in QA: `borg settings set
+    /// provider anthropic` kept `openai/gpt-4o-mini`, and every turn failed
+    /// with "anthropic returned 404 (model not found)". When the new
+    /// provider's list does not carry the stored model, the model becomes
+    /// that provider's default, as the settings page does on a pick. A
+    /// provider with no list (a custom endpoint) keeps the model, which is
+    /// typed for it; a flow that picks a model writes it after the provider,
+    /// so its choice still wins.
+    async fn reset_model_on_provider_change(&self, new_provider: &str) -> Result<()> {
+        // The catalog lists by canonical name: `grok` is `xai`'s list.
+        let provider = crate::config::route_id(new_provider);
+        let listed = crate::llm::model_catalog::curated(&provider);
+        let Some(default) = crate::llm::model_catalog::default_model(&provider) else {
+            return Ok(());
+        };
+        let model = self.db.get_setting("model").await?.unwrap_or_default();
+        // An empty model already runs as the provider's default.
+        if model.is_empty() || listed.is_empty() || listed.iter().any(|(id, _)| *id == model) {
+            return Ok(());
+        }
+        self.db
+            .set_setting("model", &default)
+            .await
+            .with_context(|| format!("Failed to set the {provider} default model"))
+    }
+
+    /// The route [`Self::keep_route_for_provider`] kept for `provider`. An
+    /// unreadable row is logged and ignored: the switch then starts from the
+    /// provider's defaults, as it did before routes were kept.
+    async fn saved_route(&self, provider: &str) -> Result<Option<crate::config::SavedRoute>> {
+        let row = format!(
+            "{}{}",
+            crate::config::SAVED_ROUTE_PREFIX,
+            crate::config::route_id(provider)
+        );
+        let Some(json) = self.db.get_setting(&row).await? else {
+            return Ok(None);
+        };
+        match serde_json::from_str(&json) {
+            Ok(route) => Ok(Some(route)),
+            Err(e) => {
+                tracing::warn!(%row, error = %e, "settings: saved route is unreadable; using defaults");
+                Ok(None)
+            }
+        }
     }
 
     /// Best-effort delete of `llm.aux.model` / `llm.aux.fallback` rows so
@@ -507,6 +653,43 @@ impl SettingsResolver {
     pub fn database(&self) -> &Database {
         &self.db
     }
+}
+
+/// Drop the key a switch away kept for `provider` in its saved route
+/// (`saved_route.{provider}`), for a write of that provider's own key
+/// (`Admin.SetApiKey` / `UnsetApiKey`): the key the user saved or removed
+/// last must be the one a switch back applies, not the older key source
+/// the route was left with. The rest of the route stays.
+pub async fn forget_saved_route_key(db: &Database, provider: &str) -> Result<()> {
+    let row = format!(
+        "{}{}",
+        crate::config::SAVED_ROUTE_PREFIX,
+        crate::config::route_id(provider)
+    );
+    let Some(json) = db.get_setting(&row).await? else {
+        return Ok(());
+    };
+    let mut route = match serde_json::from_str::<crate::config::SavedRoute>(&json) {
+        Ok(route) => route,
+        Err(e) => {
+            // An unreadable route is ignored on a switch back anyway.
+            tracing::warn!(%row, error = %e, "settings: saved route is unreadable; removing it");
+            db.delete_setting(&row).await?;
+            return Ok(());
+        }
+    };
+    if route.api_key.take().is_none() {
+        return Ok(());
+    }
+    let empty =
+        route.base_url.is_none() && route.api_keys.is_empty() && route.api_key_env.is_none();
+    if empty {
+        db.delete_setting(&row).await?;
+    } else {
+        let json = serde_json::to_string(&route).context("Failed to encode the saved route")?;
+        db.set_setting(&row, &json).await?;
+    }
+    Ok(())
 }
 
 /// Extract the current string value of a config key.
@@ -909,6 +1092,292 @@ mod tests {
             resolver.resolve().await.unwrap().llm.api_key_env,
             "MY_OPENAI_KEY"
         );
+    }
+
+    /// Spec: a switch away and back gives the provider its whole route
+    /// again (endpoint, key pool, a key that names its own source, its key
+    /// variable), not only a plain or keychain key. Found in QA: a pool of
+    /// Anthropic keys was gone after Settings went to OpenAI and back. The
+    /// provider in between starts clean, and a pool the user removed does
+    /// not come back.
+    #[tokio::test]
+    async fn a_switch_away_and_back_restores_the_whole_route() {
+        let pool = r#"[{"source":"env","var":"ANTHROPIC_KEY_2"},{"source":"env","var":"ANTHROPIC_KEY_3"}]"#;
+        let file_key = r#"{"source":"file","path":"/home/u/anthropic.key"}"#;
+        let resolver = test_resolver().await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("llm.base_url", CUSTOM_URL).await.unwrap();
+        resolver.set("llm.api_key", file_key).await.unwrap();
+        resolver.set("llm.api_keys", pool).await.unwrap();
+        resolver
+            .set("llm.api_key_env", "MY_ANTHROPIC_KEY")
+            .await
+            .unwrap();
+
+        resolver.set("provider", "openai").await.unwrap();
+        let away = resolver.resolve().await.unwrap().llm;
+        assert_eq!(away.base_url, None);
+        assert!(away.api_key.is_none(), "{:?}", away.api_key);
+        assert!(away.api_keys.is_empty(), "{:?}", away.api_keys);
+        assert_eq!(away.api_key_env, "OPENAI_API_KEY");
+
+        resolver.set("provider", "anthropic").await.unwrap();
+        let back = resolver.resolve().await.unwrap().llm;
+        assert_eq!(back.base_url.as_deref(), Some(CUSTOM_URL));
+        let json =
+            |k: &crate::security::secrets_resolve::SecretRef| serde_json::to_string(k).unwrap();
+        assert_eq!(back.api_key.as_ref().map(json).as_deref(), Some(file_key));
+        assert_eq!(serde_json::to_string(&back.api_keys).unwrap(), pool);
+        assert_eq!(back.api_key_env, "MY_ANTHROPIC_KEY");
+        // The daemon's in-memory switch (the TUI pickers) lands on the same
+        // route as the stored one.
+        let mut memory = resolver.resolve().await.unwrap();
+        memory.select_provider("openai");
+        memory.select_provider("anthropic");
+        assert_eq!(memory.llm.base_url.as_deref(), Some(CUSTOM_URL));
+        assert_eq!(memory.llm.api_keys.len(), 2);
+        assert_eq!(memory.llm.api_key_env, "MY_ANTHROPIC_KEY");
+
+        // The user removes the pool and the endpoint, then switches away and
+        // back: they stay removed.
+        resolver.set("llm.api_keys", "[]").await.unwrap();
+        resolver.set("llm.base_url", "").await.unwrap();
+        resolver.set("llm.api_key", "").await.unwrap();
+        resolver
+            .set("llm.api_key_env", "ANTHROPIC_API_KEY")
+            .await
+            .unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        resolver.set("provider", "anthropic").await.unwrap();
+        let cleared = resolver.resolve().await.unwrap().llm;
+        assert_eq!(cleared.base_url, None);
+        assert!(cleared.api_key.is_none(), "{:?}", cleared.api_key);
+        assert!(cleared.api_keys.is_empty(), "{:?}", cleared.api_keys);
+        assert_eq!(cleared.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(
+            resolver
+                .db
+                .get_setting("saved_route.anthropic")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // An unreadable saved route is ignored: the switch starts clean.
+        resolver
+            .db
+            .set_setting("saved_route.openai", "not json")
+            .await
+            .unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        let clean = resolver.resolve().await.unwrap().llm;
+        assert_eq!(clean.api_key_env, "OPENAI_API_KEY");
+        assert!(clean.api_keys.is_empty());
+
+        // A route left under an alias comes back under the provider's name.
+        resolver.set("provider", "grok").await.unwrap();
+        resolver.set("llm.base_url", CUSTOM_URL).await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        resolver.set("provider", "xai").await.unwrap();
+        assert_eq!(
+            resolver.resolve().await.unwrap().llm.base_url.as_deref(),
+            Some(CUSTOM_URL)
+        );
+    }
+
+    /// Spec: until the provider row is written, nothing of the new
+    /// provider's saved route or model is stored, so a failed provider write
+    /// leaves the old provider on the defaults rather than on the new
+    /// provider's endpoint and keys.
+    #[tokio::test]
+    async fn the_new_provider_route_is_written_only_after_the_provider_row() {
+        let resolver = test_resolver().await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("llm.base_url", CUSTOM_URL).await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        resolver.set("model", "gpt-5").await.unwrap();
+
+        // The first half of a switch back, as `set` runs it before the
+        // provider row.
+        resolver
+            .reset_route_on_provider_change(Some("openai"), "anthropic")
+            .await
+            .unwrap();
+        let held = resolver.resolve().await.unwrap();
+        assert_eq!(held.llm.base_url, None);
+        assert_eq!(held.llm.model, "gpt-5");
+
+        resolver.set("provider", "anthropic").await.unwrap();
+        let back = resolver.resolve().await.unwrap().llm;
+        assert_eq!(back.base_url.as_deref(), Some(CUSTOM_URL));
+    }
+
+    /// Spec: a key the user saves or removes for a provider is the one a
+    /// switch back applies; a key source the route was left with does not
+    /// outrank it. The rest of the kept route still comes back.
+    #[tokio::test]
+    async fn a_key_saved_for_a_provider_wins_over_its_kept_route_key() {
+        let file_key = r#"{"source":"file","path":"/home/u/anthropic.key"}"#;
+        let resolver = test_resolver().await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("llm.base_url", CUSTOM_URL).await.unwrap();
+        resolver.set("llm.api_key", file_key).await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+
+        // What `Admin.SetApiKey` does for Anthropic while OpenAI is active.
+        resolver
+            .db
+            .set_setting(
+                "credentials.anthropic",
+                r#"{"type":"literal","value":"sk-ant-new"}"#,
+            )
+            .await
+            .unwrap();
+        forget_saved_route_key(&resolver.db, "anthropic")
+            .await
+            .unwrap();
+
+        resolver.set("provider", "anthropic").await.unwrap();
+        assert_eq!(
+            resolver
+                .db
+                .get_setting("llm.api_key")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "the file key must not be put back over the saved one"
+        );
+        let back = resolver.resolve().await.unwrap().llm;
+        assert_eq!(back.base_url.as_deref(), Some(CUSTOM_URL));
+
+        // With only the key kept, forgetting it removes the row.
+        resolver.set("llm.base_url", "").await.unwrap();
+        resolver.set("llm.api_key", file_key).await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        forget_saved_route_key(&resolver.db, "anthropic")
+            .await
+            .unwrap();
+        assert_eq!(
+            resolver
+                .db
+                .get_setting("saved_route.anthropic")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Spec: a key variable that is another provider's default is that
+    /// provider's key, not this route's: a switch away and back does not
+    /// bring it back. Found in review: an OpenAI route left on
+    /// `ANTHROPIC_API_KEY` by an older switch was kept and restored, which
+    /// sends the Anthropic key to OpenAI again.
+    #[tokio::test]
+    async fn another_providers_key_variable_is_not_kept_for_a_route() {
+        let resolver = test_resolver().await;
+        resolver.set("provider", "openai").await.unwrap();
+        resolver
+            .db
+            .set_setting("llm.api_key_env", "ANTHROPIC_API_KEY")
+            .await
+            .unwrap();
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        assert_eq!(
+            resolver.resolve().await.unwrap().llm.api_key_env,
+            "OPENAI_API_KEY"
+        );
+
+        // The in-memory twin, from a config whose variable is the compiled
+        // default (no row).
+        let mut memory = Config::default();
+        memory.select_provider("anthropic");
+        memory.select_provider("openai");
+        memory.select_provider("anthropic");
+        assert_eq!(memory.llm.api_key_env, "ANTHROPIC_API_KEY");
+    }
+
+    /// Spec: after a provider switch the stored model is one the new
+    /// provider serves. Found in QA: `borg settings set provider anthropic`
+    /// after OpenRouter kept `openai/gpt-4o-mini` and every turn was a 404.
+    #[tokio::test]
+    async fn a_provider_change_takes_the_new_provider_default_model() {
+        let default_of = |p: &str| crate::llm::model_catalog::default_model(p).unwrap();
+        let listed_openai = crate::llm::model_catalog::curated("openai")
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| *id != default_of("openai"))
+            .expect("openai lists more than its default");
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(&str, Vec<(&str, String)>, String)> = vec![
+            (
+                "a model the new provider does not list",
+                vec![
+                    ("provider", "openrouter".into()),
+                    ("model", "openai/gpt-4o-mini".into()),
+                    ("provider", "anthropic".into()),
+                ],
+                default_of("anthropic"),
+            ),
+            (
+                "a model the new provider lists is kept",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", listed_openai.clone()),
+                    ("provider", "openai".into()),
+                ],
+                listed_openai.clone(),
+            ),
+            (
+                "a model picked after the provider wins",
+                vec![
+                    ("provider", "openrouter".into()),
+                    ("model", "openai/gpt-4o-mini".into()),
+                    ("provider", "anthropic".into()),
+                    ("model", "claude-custom".into()),
+                ],
+                "claude-custom".into(),
+            ),
+            (
+                "same provider again keeps any model",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", "claude-custom".into()),
+                    ("provider", "anthropic".into()),
+                ],
+                "claude-custom".into(),
+            ),
+            (
+                "a provider with no list keeps the typed model",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", "my-local-model".into()),
+                    ("provider", "custom".into()),
+                ],
+                "my-local-model".into(),
+            ),
+            (
+                "a provider named by an alias takes its default too",
+                vec![
+                    ("provider", "anthropic".into()),
+                    ("model", "claude-custom".into()),
+                    ("provider", "grok".into()),
+                ],
+                default_of("xai"),
+            ),
+        ];
+        for (name, steps, expected) in cases {
+            let resolver = test_resolver().await;
+            for (key, value) in &steps {
+                resolver.set(key, value).await.unwrap();
+            }
+            assert_eq!(
+                resolver.resolve().await.unwrap().llm.model,
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]

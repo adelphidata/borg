@@ -46,6 +46,19 @@ fn vendor_card(model: &str) -> Option<(&'static str, String)> {
     ))
 }
 
+/// One call's token counts, as the provider reported them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallTokens {
+    /// Prompt tokens (on Anthropic's wire, the uncached ones only).
+    pub prompt: u64,
+    /// Completion tokens.
+    pub completion: u64,
+    /// Prompt tokens read from the cache.
+    pub cache_read: u64,
+    /// Prompt tokens written to the cache.
+    pub cache_write: u64,
+}
+
 /// Rate-card resolver.
 pub struct RateCard;
 
@@ -114,6 +127,45 @@ impl RateCard {
         }))
     }
 
+    /// What one call cost, cache reads and writes included, from the rate
+    /// row in effect and the counts the provider reported.
+    ///
+    /// Anthropic (and Bedrock) count cache reads and writes outside
+    /// `prompt_tokens`: pricing the prompt alone left a heavily cached
+    /// session at a fraction of its spend, so the dollar cap was reached
+    /// late. They bill a read at 0.1× the input rate (or the row's cached
+    /// rate) and a write at 1.25× (five-minute cache) or 2× (one hour).
+    /// Every other wire counts cached reads inside `prompt_tokens`; those
+    /// are discounted only when the row has a cached rate. The multipliers
+    /// are fixed, so a replay from the audit chain prices the same.
+    pub fn price_call(
+        row: &RateRow,
+        tokens: &CallTokens,
+        cache_outside_prompt: bool,
+        cache_ttl: crate::config::CacheTtl,
+    ) -> Usd {
+        let input = row.prompt_per_mtok;
+        let output = Usd::from_tokens_at_rate(tokens.completion, row.completion_per_mtok);
+        if cache_outside_prompt {
+            let read_rate = row.cached_per_mtok.unwrap_or_else(|| input.scaled(1, 10));
+            let write_rate = match cache_ttl {
+                crate::config::CacheTtl::OneHour => input.scaled(2, 1),
+                crate::config::CacheTtl::Auto | crate::config::CacheTtl::FiveMin => {
+                    input.scaled(5, 4)
+                }
+            };
+            return Usd::from_tokens_at_rate(tokens.prompt, input)
+                + Usd::from_tokens_at_rate(tokens.cache_read, read_rate)
+                + Usd::from_tokens_at_rate(tokens.cache_write, write_rate)
+                + output;
+        }
+        let cached = tokens.cache_read.min(tokens.prompt);
+        let read_rate = row.cached_per_mtok.unwrap_or(input);
+        Usd::from_tokens_at_rate(tokens.prompt - cached, input)
+            + Usd::from_tokens_at_rate(cached, read_rate)
+            + output
+    }
+
     /// Compute USD cost for a call given a rate row + token counts.
     pub fn price(row: &RateRow, prompt_tokens: u64, completion_tokens: u64) -> Usd {
         Usd::from_tokens_at_rate(prompt_tokens, row.prompt_per_mtok)
@@ -162,6 +214,109 @@ impl RateCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec: the budget charges what the call cost, cache included. On
+    /// Anthropic's wire the cache is counted outside the prompt, so a read
+    /// costs 0.1× the input rate and a write 1.25× (5 min) or 2× (1 h); on
+    /// every other wire the cached part of the prompt is discounted only to
+    /// a known cached rate.
+    #[test]
+    fn a_call_is_priced_with_its_cache_reads_and_writes() {
+        use crate::config::CacheTtl;
+        let row = |cached: Option<&str>| RateRow {
+            effective_at: 0,
+            prompt_per_mtok: Usd::parse("8.00").unwrap(),
+            completion_per_mtok: Usd::parse("40.00").unwrap(),
+            cached_per_mtok: cached.map(|c| Usd::parse(c).unwrap()),
+            source: "bundled".into(),
+        };
+        let anthropic = CallTokens {
+            prompt: 1_000,
+            completion: 100,
+            cache_read: 100_000,
+            cache_write: 10_000,
+        };
+        let inside = CallTokens {
+            prompt: 101_000,
+            completion: 100,
+            cache_read: 100_000,
+            cache_write: 0,
+        };
+        let cases = [
+            // 0.008 input + 0.08 reads + 0.10 writes + 0.004 output.
+            (
+                "anthropic, 5 min cache",
+                row(None),
+                anthropic,
+                true,
+                CacheTtl::FiveMin,
+                "0.192",
+            ),
+            (
+                "anthropic, auto ttl",
+                row(None),
+                anthropic,
+                true,
+                CacheTtl::Auto,
+                "0.192",
+            ),
+            // Writes at 2×: 0.16.
+            (
+                "anthropic, 1 h cache",
+                row(None),
+                anthropic,
+                true,
+                CacheTtl::OneHour,
+                "0.252",
+            ),
+            // A row's own cached rate wins over the 0.1× default: 0.05 reads.
+            (
+                "anthropic, row cached rate",
+                row(Some("0.50")),
+                anthropic,
+                true,
+                CacheTtl::FiveMin,
+                "0.162",
+            ),
+            // No cached rate: the whole prompt at the input rate.
+            (
+                "prompt includes cache, no rate",
+                row(None),
+                inside,
+                false,
+                CacheTtl::FiveMin,
+                "0.812",
+            ),
+            // 1 000 uncached at 8.00, 100 000 cached at 0.80.
+            (
+                "prompt includes cache, rate",
+                row(Some("0.80")),
+                inside,
+                false,
+                CacheTtl::FiveMin,
+                "0.092",
+            ),
+        ];
+        for (name, row, tokens, outside, ttl, expected) in cases {
+            assert_eq!(
+                RateCard::price_call(&row, &tokens, outside, ttl),
+                Usd::parse(expected).unwrap(),
+                "{name}"
+            );
+        }
+        // Without cache tokens it is the plain prompt + reply price.
+        let plain = CallTokens {
+            prompt: 1_000,
+            completion: 100,
+            ..CallTokens::default()
+        };
+        for outside in [true, false] {
+            assert_eq!(
+                RateCard::price_call(&row(None), &plain, outside, CacheTtl::FiveMin),
+                RateCard::price(&row(None), 1_000, 100)
+            );
+        }
+    }
 
     /// The aggregator's own id resolves to the vendor's bundled card, so the
     /// dollar cap counts calls made through it.
