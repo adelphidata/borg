@@ -110,6 +110,8 @@ pub const HOSTED_ALLOWED: &[&str] = &[
     "borg.admin.v1.Admin/SubscribeGoalEvents",
     "borg.admin.v1.Admin/MutateGoalGates",
     "borg.admin.v1.Admin/MutateSessionHeartbeat",
+    // One model call over the conversation so far, with no tools.
+    "borg.admin.v1.Admin/AskAside",
     "borg.admin.v1.Admin/GetSubprocesses",
     "borg.admin.v1.Admin/SetSubprocessPinned",
     "borg.admin.v1.Admin/Reload",
