@@ -510,6 +510,65 @@ describe("the composer's slash menu", () => {
     expect(onSend).toHaveBeenCalledWith("/tmp is full of old logs", []);
   });
 
+  it("keeps a dismissed menu shut as the slash line grows into a row's name", () => {
+    const undo = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [command("action:rollback", "Undo file changes", undo)];
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    type("/undo");
+    act(() => void dispatchKeybind("cancel-turn"));
+    type("/undo ");
+    type("/undo file");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    enter();
+    expect(undo).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/undo file", []);
+  });
+
+  it("does not offer a row for words restored from another conversation", () => {
+    const undo = vi.fn();
+    registry.commands = [command("action:rollback", "Undo file changes", undo)];
+    sessionStorage.setItem(draftKeyFor("other"), "/undo file");
+    setup({ draftKey: draftKeyFor("other"), conversationKey: "other" });
+
+    expect(screen.getByRole("textbox")).toHaveProperty("value", "/undo file");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    enter();
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it("sends a slash sentence that begins like a conversation's title", () => {
+    const open = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [command("session:abc", "Fix the login bug", open)];
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    type("/fix the login");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/fix the login", []);
+  });
+
   it("sends a slash token that matches nothing, rather than swallowing it", () => {
     // `/tmp` and `/etc/hosts` are things people say. With no row on offer the
     // token is ordinary text, and Enter must not be a silent no-op.
