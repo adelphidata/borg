@@ -2,7 +2,7 @@ name: Hosted image
 
 # The hosted borgd image (deploy/Dockerfile, docs/hosted.md). Every commit to
 # main that changes what the daemon is built from publishes
-# ghcr.io/adelphidata/borg-hosted:<commit sha>. A hosting platform copies it
+# ghcr.io/adelphidata/borg:<commit sha>. A hosting platform copies it
 # by digest into its own registry and signs it there; nothing deploys from
 # this registry directly. A pull request that changes the image's recipe
 # builds it without publishing, so a broken Dockerfile is a red check.
@@ -44,12 +44,18 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/borg-hosted
+      # The repository's own package: the workflow token may create and write
+      # only a package linked to this repository, which the source label
+      # below does.
+      IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Build
-        run: docker build -f deploy/Dockerfile -t "$IMAGE:$GITHUB_SHA" .
+        run: |
+          docker build -f deploy/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "$IMAGE:$GITHUB_SHA" .
 
       # The contract docs/hosted.md states, checked on the image itself: it
       # runs as a non-root user and its binary starts.
