@@ -312,8 +312,31 @@ mod hosted_tests {
         }
     }
 
-    #[test]
-    fn the_shell_and_the_hosts_controls_are_refused() {
+    /// The gate itself, not the lists: a refused method never reaches the
+    /// service and answers PERMISSION_DENIED; an allowed one goes through.
+    #[tokio::test]
+    async fn the_gate_stops_the_shell_and_the_hosts_controls_and_passes_the_rest() {
+        use tower::ServiceExt as _;
+        let router = axum::Router::new()
+            .fallback(|| async { "reached" })
+            .layer(axum::middleware::from_fn(super::hosted_method_gate));
+        let call = |method: &str| {
+            let request = axum::http::Request::post(format!("/{method}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response
+                    .headers()
+                    .get("grpc-status")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                let body = axum::body::to_bytes(response.into_body(), 1024)
+                    .await
+                    .unwrap();
+                (status, body)
+            }
+        };
         for method in [
             "borg.session.v1.Session/ExecShell",
             "borg.session.v1.Session/ListPaths",
@@ -322,8 +345,15 @@ mod hosted_tests {
             "borg.admin.v1.Admin/IssueClientToken",
             "borg.admin.v1.Admin/GetApiKey",
             "borg.admin.v1.Admin/PluginInstall",
+            "borg.admin.v1.Admin/NoSuchMethod",
         ] {
-            assert!(HOSTED_REFUSED.contains(&method), "{method}");
+            let (status, body) = call(method).await;
+            assert_eq!(status.as_deref(), Some("7"), "{method}");
+            assert!(body.is_empty(), "{method} reached the service");
         }
+        let allowed = HOSTED_ALLOWED[0];
+        let (status, body) = call(allowed).await;
+        assert_eq!(status, None, "{allowed}");
+        assert_eq!(&body[..], b"reached", "{allowed}");
     }
 }

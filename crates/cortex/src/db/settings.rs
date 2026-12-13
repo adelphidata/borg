@@ -72,7 +72,7 @@ impl Database {
 
     /// Refuse a write of `value` (`None`: a delete) to a managed key that
     /// would change it.
-    fn check_managed_write(&self, key: &str, value: Option<&str>) -> Result<()> {
+    pub(crate) fn check_managed_write(&self, key: &str, value: Option<&str>) -> Result<()> {
         match &self.managed {
             Some(managed) => Ok(managed.check_write(key, value)?),
             None => Ok(()),
@@ -98,9 +98,8 @@ impl Database {
     /// Store `value` for `key`. A managed key accepts only its managed
     /// value, which it already reads as, so that write is not stored.
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.check_managed_write(key, Some(value))?;
-        if self.managed.as_ref().is_some_and(|m| m.is_managed(key)) {
-            return Ok(());
+        if let Some(managed) = self.managed.as_ref().filter(|m| m.is_managed(key)) {
+            return Ok(managed.check_write(key, Some(value))?);
         }
         let now = chrono::Utc::now().timestamp();
         self.conn

@@ -213,12 +213,7 @@ impl GatewayServer {
             shutdown: self.shutdown.clone(),
         });
 
-        // A managed config that cannot be read never gets this far: the
-        // daemon cannot open its database without it.
-        let hosted = cortex::managed::current()
-            .ok()
-            .flatten()
-            .and_then(|m| m.hosted().cloned());
+        let hosted = cortex::managed::hosted()?;
         let app = build_router(state.clone(), &self.config, self.grpc_web.clone(), hosted);
 
         // Probe before bind: another borgd already serving this port is an
@@ -1075,19 +1070,18 @@ fn build_router(
         .map(|slot| crate::webui::router(slot, db_open_factory(), hosted.clone()))
         .unwrap_or_default();
 
+    let probes = Router::new()
+        .route("/healthz", get(health_handler))
+        .route("/readyz", get(readyz_handler));
     if hosted.is_some() {
-        return Router::new()
-            .route("/healthz", get(health_handler))
-            .route("/readyz", get(readyz_handler))
+        return probes
             .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
             .with_state(state)
             .merge(web_surface);
     }
 
-    Router::new()
+    probes
         .route("/health", get(health_handler))
-        .route("/healthz", get(health_handler))
-        .route("/readyz", get(readyz_handler))
         .route("/health/channels", get(channel_health_handler))
         .route("/channels", get(list_channels_handler))
         .route("/internal/poke", post(poke_handler))

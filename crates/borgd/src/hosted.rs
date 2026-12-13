@@ -4,21 +4,27 @@
 //! machine it runs on: the pod's disk is a cache that is gone when the pod is.
 //! At start the Borg asks the platform for its KEK passphrase and the address
 //! of its latest snapshot, and restores that snapshot into an empty home.
-//! While it runs it uploads a new snapshot whenever the home has changed, at
-//! most once per `snapshot_interval`, and once more after the daemon stops.
+//! While it runs it snapshots the home once per `snapshot_interval`, and once
+//! more after the daemon stops, uploading only a snapshot whose content
+//! differs from the last one the store holds.
 //!
 //! The platform authenticates every call by the pod's projected workload
 //! token and answers with presigned object-store URLs, so snapshot bytes go
 //! straight to the store and the Borg holds no store credential.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use cortex::managed::HostedPlatform;
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+/// How long the final snapshot after a stop may take before it is abandoned.
+const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
 
 /// What the platform tells a Borg at start.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -50,11 +56,7 @@ pub struct PlatformHome {
 impl PlatformHome {
     /// The platform home of this process, when its managed config names one.
     pub fn from_managed(home: &Path) -> Result<Option<Self>> {
-        let managed = cortex::managed::current()?;
-        let platform = managed
-            .as_deref()
-            .and_then(|m| m.hosted())
-            .and_then(|h| h.platform.clone());
+        let platform = cortex::managed::hosted()?.and_then(|h| h.platform);
         Ok(platform.map(|platform| Self {
             platform,
             home: home.to_path_buf(),
@@ -98,7 +100,7 @@ impl PlatformHome {
             tracing::info!("hosted: no snapshot yet, starting a new home");
             return Ok(());
         };
-        let response = transfer_client()
+        let response = cortex::http::downloads()
             .get(url)
             .send()
             .await
@@ -110,29 +112,87 @@ impl PlatformHome {
             tracing::info!("hosted: the store holds no snapshot yet, starting a new home");
             return Ok(());
         }
-        let bytes = response
+        let mut response = response
             .error_for_status()
-            .context("hosted restore: download the snapshot")?
-            .bytes()
-            .await
-            .context("hosted restore: read the snapshot")?;
+            .context("hosted restore: download the snapshot")?;
         let scratch = scratch_dir(&self.home)?;
         let file = scratch.path().join("snapshot.tar.zst");
-        tokio::fs::write(&file, &bytes)
+        let mut out = tokio::fs::File::create(&file)
+            .await
+            .context("hosted restore: create the snapshot file")?;
+        let mut size = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .context("hosted restore: read the snapshot")?
+        {
+            out.write_all(&chunk)
+                .await
+                .context("hosted restore: write the snapshot")?;
+            size += chunk.len() as u64;
+        }
+        out.flush()
             .await
             .context("hosted restore: write the snapshot")?;
-        cortex::backup::restore_backup(&file, &self.home, false)
+        // No database means the snapshot is the home. Whatever else the
+        // cache holds (skills or blobs left by a start that never opened the
+        // database) is set aside as `<home>.bak.<time>` rather than refusing
+        // the restore, which would refuse every start after it.
+        cortex::backup::restore_backup(&file, &self.home, true)
             .await
             .context("hosted restore")?;
-        tracing::info!(
-            bytes = bytes.len(),
-            "hosted: home restored from its snapshot"
-        );
+        tracing::info!(bytes = size, "hosted: home restored from its snapshot");
         Ok(())
     }
 
-    /// Upload a snapshot of the home now.
+    /// Run `daemon` with the home snapshotted every `snapshot_interval` while
+    /// it runs and once more after it stops, within `FINAL_SNAPSHOT_BUDGET`.
+    /// Returns the daemon's own outcome.
+    pub async fn around(&self, daemon: impl Future<Output = Result<()>>) -> Result<()> {
+        let stop = CancellationToken::new();
+        let (outcome, ()) = tokio::join!(
+            async {
+                let outcome = daemon.await;
+                stop.cancel();
+                outcome
+            },
+            self.keep_snapshots(&stop),
+        );
+        match tokio::time::timeout(FINAL_SNAPSHOT_BUDGET, self.snapshot()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!(error = %format!("{e:#}"), "hosted: final snapshot failed")
+            }
+            Err(_) => tracing::error!("hosted: final snapshot timed out"),
+        }
+        outcome
+    }
+
+    /// Snapshot the home every `snapshot_interval` until `stop`. A failed
+    /// snapshot is retried at the next tick, so one store outage costs one
+    /// interval of changes, not the session.
+    async fn keep_snapshots(&self, stop: &CancellationToken) {
+        let mut ticker = tokio::time::interval(self.platform.snapshot_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            if let Err(e) = self.snapshot().await {
+                tracing::warn!(error = %format!("{e:#}"), "hosted: snapshot failed");
+            }
+        }
+    }
+
+    /// Snapshot the home now, and upload it unless the store already holds
+    /// the same content. A home with no database (a daemon that never
+    /// started) has nothing to snapshot.
     pub async fn snapshot(&self) -> Result<()> {
+        if !cortex::paths::db_path(&self.home).exists() {
+            return Ok(());
+        }
         let schema = cortex::backup::live_schema_version()
             .await
             .context("hosted snapshot: schema version")?;
@@ -156,17 +216,25 @@ impl PlatformHome {
             tracing::debug!("hosted: snapshot holds nothing new, not uploaded");
             return Ok(());
         }
-        let bytes = tokio::fs::read(file)
-            .await
-            .context("hosted snapshot: read")?;
-        let size = bytes.len();
         let target: SnapshotTarget = self
             .call("v1/agents/self/snapshot")
             .await
             .context("hosted snapshot: upload address")?;
-        transfer_client()
+        let archive = tokio::fs::File::open(file)
+            .await
+            .context("hosted snapshot: open")?;
+        let size = archive
+            .metadata()
+            .await
+            .context("hosted snapshot: size")?
+            .len();
+        // A presigned PUT needs its length up front; a streamed body has none.
+        cortex::http::downloads()
             .put(&target.upload_url)
-            .body(bytes)
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(reqwest::Body::wrap_stream(
+                tokio_util::io::ReaderStream::new(archive),
+            ))
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -181,40 +249,6 @@ impl PlatformHome {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Snapshot the home whenever it has changed since `taken_at`, until
-    /// `stop`; returns when the last snapshot it took started (or `taken_at`
-    /// when it took none). A failed snapshot is retried at the next tick, so
-    /// one store outage costs one interval of changes, not the session.
-    pub async fn keep_snapshots(
-        &self,
-        mut taken_at: SystemTime,
-        stop: CancellationToken,
-    ) -> SystemTime {
-        let mut ticker = tokio::time::interval(self.platform.snapshot_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return taken_at,
-                _ = ticker.tick() => {}
-            }
-            if !changed_since(&self.home, taken_at) {
-                continue;
-            }
-            let started = SystemTime::now();
-            match self.snapshot().await {
-                Ok(()) => taken_at = started,
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), "hosted: snapshot failed"),
-            }
-        }
-    }
-
-    /// Whether the home has changed since `at`, so that a snapshot would
-    /// carry something new.
-    pub fn changed_since(&self, at: SystemTime) -> bool {
-        changed_since(&self.home, at)
     }
 
     async fn call<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -236,7 +270,7 @@ impl PlatformHome {
             let body = response.text().await.unwrap_or_default();
             bail!(
                 "POST {url}: {status} {}",
-                body.chars().take(300).collect::<String>()
+                cortex::util::truncate::truncate_with_ellipsis(&body, 300, "…")
             );
         }
         response
@@ -244,12 +278,6 @@ impl PlatformHome {
             .await
             .with_context(|| format!("POST {url}: response"))
     }
-}
-
-/// Snapshots and restores move the whole home, so they get the long-transfer
-/// client rather than the shared one's request timeout.
-fn transfer_client() -> &'static reqwest::Client {
-    cortex::http::downloads()
 }
 
 /// A scratch directory beside the home, on its filesystem, removed on drop.
@@ -260,43 +288,6 @@ fn scratch_dir(home: &Path) -> Result<tempfile::TempDir> {
         .tempdir_in(parent)
         .with_context(|| format!("create a scratch dir in {}", parent.display()))
 }
-
-/// True when any file in the home that a snapshot carries was modified at or
-/// after `since`.
-fn changed_since(home: &Path, since: SystemTime) -> bool {
-    latest_change(home).is_some_and(|at| at >= since)
-}
-
-fn latest_change(dir: &Path) -> Option<SystemTime> {
-    const SKIPPED: &[&str] = &["logs", "backups", "cache"];
-    let mut latest: Option<SystemTime> = None;
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(current) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                let skip = current == dir
-                    && SKIPPED
-                        .iter()
-                        .any(|s| entry.file_name() == std::ffi::OsStr::new(s));
-                if !skip {
-                    pending.push(entry.path());
-                }
-                continue;
-            }
-            if let Ok(modified) = meta.modified() {
-                latest = Some(latest.map_or(modified, |l| l.max(modified)));
-            }
-        }
-    }
-    latest
-}
-
-/// How long the final snapshot after a stop may take before it is abandoned.
-pub const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests {
@@ -466,27 +457,58 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn a_change_is_seen_and_logs_are_not() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join("logs")).unwrap();
-        std::fs::create_dir_all(home.path().join("skills/a")).unwrap();
-        std::fs::write(home.path().join("skills/a/SKILL.md"), "x").unwrap();
-        let after_write = SystemTime::now() + Duration::from_secs(1);
-        assert!(!changed_since(home.path(), after_write));
-        assert!(changed_since(home.path(), SystemTime::UNIX_EPOCH));
-
-        // A log line alone is not a reason to snapshot.
-        let marker = SystemTime::now() + Duration::from_secs(5);
-        let log = std::fs::File::create(home.path().join("logs/daemon.log")).unwrap();
-        log.set_modified(marker + Duration::from_secs(5)).unwrap();
-        assert!(!changed_since(home.path(), marker));
-
-        let skill = std::fs::File::options()
-            .write(true)
-            .open(home.path().join("skills/a/SKILL.md"))
+    /// A cache that lost its database but kept other state (skills here)
+    /// must still take the snapshot, or every later start fails.
+    #[tokio::test]
+    async fn a_home_without_its_database_takes_the_snapshot_over_leftovers() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        drop(
+            cortex::db::Database::open_at(&cortex::paths::db_path(&source))
+                .await
+                .unwrap(),
+        );
+        let archive = cortex::backup::create_backup(&source, &dir.path().join("out"), 1)
+            .await
             .unwrap();
-        skill.set_modified(marker + Duration::from_secs(5)).unwrap();
-        assert!(changed_since(home.path(), marker));
+        Mock::given(method("GET"))
+            .and(path("/snapshot"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(std::fs::read(&archive).unwrap()),
+            )
+            .mount(&server)
+            .await;
+
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(home_dir.join("skills/left")).unwrap();
+        let home = home_on(&server, &home_dir, &dir.path().join("token"));
+        home.restore(Some(&format!("{}/snapshot", server.uri())))
+            .await
+            .unwrap();
+        assert!(cortex::paths::db_path(&home_dir).exists());
+        assert!(!home_dir.join("skills/left").exists());
+    }
+
+    /// A daemon that never opened its database (one that failed to start
+    /// on a new home) has nothing to snapshot, and must not ask for an
+    /// upload address or create a database by trying.
+    #[tokio::test]
+    async fn a_home_without_a_database_is_not_snapshotted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(home_dir.join("skills")).unwrap();
+        home_on(&server, &home_dir, &dir.path().join("token"))
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(!cortex::paths::db_path(&home_dir).exists());
     }
 }

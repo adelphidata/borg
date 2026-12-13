@@ -65,13 +65,13 @@ base64 = { workspace = true }
 mdns-sd = "0.22"
 hostname = "0.4"
 which = { workspace = true }
+# A hosted Borg's snapshots: transfers to presigned store URLs, staged on disk.
+reqwest = { workspace = true }
+tempfile = { workspace = true }
 
 # Meeting detection reads which apps hold the microphone from CoreAudio's
 # process objects. Pre-generated bindings (no bindgen), already in the lock
 # through cpal.
-reqwest = { workspace = true }
-tempfile = { workspace = true }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString"] }

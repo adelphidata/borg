@@ -216,23 +216,21 @@ pub async fn create_backup(
     Ok(dest)
 }
 
-/// Verify a `tar.zst` produced by [`create_backup`]. Extracts to a temp
-/// directory, confirms the SHA-256 of the inner tar matches the manifest,
-/// opens the embedded SQLite, runs `verify_audit_chain`, and reports the
-/// outcome. Returns `Err` on any check that disqualifies the tarball from
-/// being restorable.
 /// A digest of what a backup holds rather than of how it was written: every
 /// file's archive path and bytes, sorted by path, without the archive's own
-/// timestamps, and with the database's daemon-lock liveness stamp cleared.
+/// timestamps, and with the database's daemon lock left out.
 ///
-/// A running daemon rewrites that stamp every minute to prove it is alive, so
-/// two backups of a home where nothing else happened differ byte for byte
-/// but have the same fingerprint. That is what lets a hosted daemon skip an
-/// upload that would carry nothing new.
+/// The lock says which process runs the home and that it is alive: a running
+/// daemon restamps it every minute and a restarted one takes it over. Two
+/// backups of a home where nothing else happened therefore differ byte for
+/// byte but have the same fingerprint. That is what lets a hosted daemon skip
+/// an upload that would carry nothing new.
 pub async fn content_fingerprint(file: &Path) -> Result<String> {
     let tmp = tempfile::tempdir().context("fingerprint: tempdir")?;
     let (_, body_tar) = extract_outer(file, tmp.path())?;
     let db_copy = tmp.path().join("fingerprint.db");
+    // Each file is hashed as it streams out of the archive, so a large home
+    // costs one read buffer, not the whole home in memory.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     {
         let f = fs::File::open(&body_tar).context("fingerprint: open body.tar")?;
@@ -247,38 +245,51 @@ pub async fn content_fingerprint(file: &Path) -> Result<String> {
                 .context("fingerprint: entry path")?
                 .to_string_lossy()
                 .into_owned();
-            let mut bytes = Vec::new();
-            entry
-                .read_to_end(&mut bytes)
-                .context("fingerprint: read entry")?;
-            if path == "borg_home/borg.db" {
-                fs::write(&db_copy, &bytes).context("fingerprint: stage database")?;
-                bytes.clear();
+            if path == FINGERPRINT_DB_PATH {
+                let mut out = fs::File::create(&db_copy).context("fingerprint: stage database")?;
+                io::copy(&mut entry, &mut out).context("fingerprint: stage database")?;
+                continue;
             }
-            files.push((path, bytes));
+            let digest = digest_reader(&mut entry).context("fingerprint: read entry")?;
+            files.push((path, digest));
         }
     }
     if db_copy.exists() {
-        clear_lock_heartbeat(&db_copy).await?;
-        let bytes = fs::read(&db_copy).context("fingerprint: read database")?;
-        if let Some(slot) = files.iter_mut().find(|(p, _)| p == "borg_home/borg.db") {
-            slot.1 = bytes;
-        }
+        drop_daemon_lock(&db_copy).await?;
+        let mut f = fs::File::open(&db_copy).context("fingerprint: read database")?;
+        let digest = digest_reader(&mut f).context("fingerprint: read database")?;
+        files.push((FINGERPRINT_DB_PATH.to_string(), digest));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut sha = Sha256::new();
-    for (path, bytes) in &files {
+    for (path, digest) in &files {
         // Length-prefixed, so no two different file sets hash alike.
         sha.update((path.len() as u64).to_be_bytes());
         sha.update(path.as_bytes());
-        sha.update((bytes.len() as u64).to_be_bytes());
-        sha.update(bytes);
+        sha.update(digest);
     }
     Ok(hex_encode(&sha.finalize()))
 }
 
-/// Zero the daemon lock's heartbeat in a database copy (never the live one).
-async fn clear_lock_heartbeat(copy: &Path) -> Result<()> {
+/// The database's path inside a backup body.
+const FINGERPRINT_DB_PATH: &str = "borg_home/borg.db";
+
+/// SHA-256 of everything `reader` yields, read in fixed-size chunks.
+fn digest_reader(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(sha.finalize().to_vec());
+        }
+        sha.update(&buf[..n]);
+    }
+}
+
+/// Drop the daemon lock from a database copy (never the live one) and
+/// rebuild the file, so the bytes left say nothing of which process held it.
+async fn drop_daemon_lock(copy: &Path) -> Result<()> {
     let db = libsql::Builder::new_local(copy.to_string_lossy().as_ref())
         .build()
         .await
@@ -296,13 +307,23 @@ async fn clear_lock_heartbeat(copy: &Path) -> Result<()> {
         .context("fingerprint: look for daemon_lock")?
         .is_some();
     if has_lock {
-        conn.execute("UPDATE daemon_lock SET heartbeat_at = 0", ())
+        conn.execute("DELETE FROM daemon_lock", ())
             .await
-            .context("fingerprint: clear the lock heartbeat")?;
+            .context("fingerprint: drop the daemon lock")?;
+        // A deleted row's bytes stay in its page; a rebuild leaves only what
+        // the tables hold.
+        conn.execute("VACUUM", ())
+            .await
+            .context("fingerprint: rebuild the database copy")?;
     }
     Ok(())
 }
 
+/// Verify a `tar.zst` produced by [`create_backup`]. Extracts to a temp
+/// directory, confirms the SHA-256 of the inner tar matches the manifest,
+/// opens the embedded SQLite, runs `verify_audit_chain`, and reports the
+/// outcome. Returns `Err` on any check that disqualifies the tarball from
+/// being restorable.
 pub async fn verify_backup(file: &Path) -> Result<BackupVerifyReport> {
     let tmp = tempfile::tempdir().context("verify: tempdir")?;
     let (manifest, body_tar) = extract_outer(file, tmp.path())?;
@@ -970,12 +991,11 @@ mod tests {
         assert_eq!(report.messages_count, 2);
     }
 
-    /// The daemon stamps its lock every minute; a hosted daemon must not ship
-    /// a whole new snapshot for that. A real change, a file or a row, must
-    /// still change the fingerprint, and so must anything only the daemon
-    /// lock row holds besides its heartbeat (the owner pid).
+    /// The daemon stamps its lock every minute and a restart takes it over; a
+    /// hosted daemon must not ship a whole new snapshot for either. A real
+    /// change, a file or a row, must still change the fingerprint.
     #[tokio::test]
-    async fn the_fingerprint_ignores_the_lock_heartbeat_and_nothing_else() {
+    async fn the_fingerprint_ignores_the_daemon_lock_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("borg_home");
         fs::create_dir_all(&home).unwrap();
@@ -1010,12 +1030,13 @@ mod tests {
         let with_file = fingerprint("d").await;
         assert_ne!(with_file, with_row, "a changed file is a change");
 
+        // A restart: another process takes the lock over, nothing else.
         db.release_daemon_lock(4242).await.unwrap();
         assert!(db.acquire_daemon_lock(77, 1_100).await.unwrap());
-        assert_ne!(
+        assert_eq!(
             fingerprint("e").await,
             with_file,
-            "a new lock owner is a change"
+            "a new lock owner is not a change"
         );
     }
 

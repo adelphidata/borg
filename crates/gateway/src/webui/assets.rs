@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
 use rust_embed::RustEmbed;
+use std::sync::Arc;
 
 /// The built `apps/web` SPA, embedded at compile time.
 ///
@@ -26,16 +27,19 @@ const ASSET_DIR: &str = "assets/";
 /// `token` (ask for a client token) or `proxy` (whatever serves this page
 /// signed the person in already).
 pub fn router(auth_mode: &'static str) -> Router {
-    let index = move || serve_index(auth_mode);
+    let index = IndexPage::build(auth_mode);
     Router::new()
         .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
-        .route("/ui/", get(move || async move { index() }))
+        .route("/ui/", {
+            let index = index.clone();
+            get(move || async move { index.response() })
+        })
         .route(
             "/ui/{*path}",
             get(move |uri: Uri| async move {
                 let path = uri.path().trim_start_matches("/ui/");
                 if path == INDEX {
-                    return index();
+                    return index.response();
                 }
                 if WebAssets::get(path).is_some() {
                     return serve(path);
@@ -47,27 +51,40 @@ pub fn router(auth_mode: &'static str) -> Router {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 // Anything else is a client-side route; let the SPA resolve it.
-                index()
+                index.response()
             }),
         )
 }
 
-/// `index.html` marked with the sign-in mode.
-fn serve_index(auth_mode: &str) -> Response {
-    let Some(file) = WebAssets::get(INDEX) else {
-        return not_bundled();
-    };
-    let html = mark_auth_mode(&String::from_utf8_lossy(&file.data), auth_mode);
-    let etag = format!("\"{:x}-{auth_mode}\"", content_hash(&file));
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::ETAG, etag.as_str()),
-        ],
-        html,
-    )
-        .into_response()
+/// `index.html` marked with the sign-in mode, built once with the router:
+/// the page and its ETag, or `None` when no web build is embedded.
+#[derive(Clone)]
+struct IndexPage(Option<Arc<(String, String)>>);
+
+impl IndexPage {
+    fn build(auth_mode: &str) -> Self {
+        Self(WebAssets::get(INDEX).map(|file| {
+            let html = mark_auth_mode(&String::from_utf8_lossy(&file.data), auth_mode);
+            let etag = format!("\"{:x}-{auth_mode}\"", content_hash(&file));
+            Arc::new((html, etag))
+        }))
+    }
+
+    fn response(&self) -> Response {
+        let Some(page) = &self.0 else {
+            return not_bundled();
+        };
+        let (html, etag) = page.as_ref();
+        (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+                (header::ETAG, etag.as_str()),
+            ],
+            html.clone(),
+        )
+            .into_response()
+    }
 }
 
 /// Put `<meta name="borg-auth" content="{mode}">` first in `<head>`.

@@ -165,21 +165,23 @@ mod tests {
     }
 }
 
-/// 401 carrying `grpc-status: 16`, so gRPC-Web clients surface a real
-/// UNAUTHENTICATED error instead of an opaque transport failure.
+/// 403 carrying `grpc-status: 7`: a signed-in person who is not this
+/// Borg's owner.
 fn permission_denied(message: &str) -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        [("grpc-status", "7"), ("grpc-message", "permission denied")],
-        message.to_owned(),
-    )
-        .into_response()
+    grpc_refusal(StatusCode::FORBIDDEN, "7", "permission denied", message)
 }
 
+/// 401 carrying `grpc-status: 16`.
 fn unauthenticated(message: &str) -> Response {
+    grpc_refusal(StatusCode::UNAUTHORIZED, "16", "unauthenticated", message)
+}
+
+/// A refusal that carries its gRPC status in the headers, so gRPC-Web
+/// clients surface the real error instead of an opaque transport failure.
+fn grpc_refusal(status: StatusCode, code: &str, label: &str, message: &str) -> Response {
     (
-        StatusCode::UNAUTHORIZED,
-        [("grpc-status", "16"), ("grpc-message", "unauthenticated")],
+        status,
+        [("grpc-status", code), ("grpc-message", label)],
         message.to_owned(),
     )
         .into_response()

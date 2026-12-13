@@ -333,10 +333,7 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     // Browser surface: a subset of the services above, wrapped for gRPC-Web.
     // See `grpc_web::build_grpc_web_router` for why Capability and Pki are out.
-    let hosted = cortex::managed::current()
-        .ok()
-        .flatten()
-        .is_some_and(|m| m.hosted().is_some());
+    let hosted = cortex::managed::hosted()?.is_some();
     grpc_web_slot.install(crate::grpc_web::build_grpc_web_router(&services, hosted));
 
     let served = serve_until_drained(
