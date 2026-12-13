@@ -158,6 +158,53 @@ pub(super) async fn mutate_session_heartbeat(
     Ok(Response::new(detail))
 }
 
+/// `/btw <question>` from the web and desktop: one tool-less call over the
+/// conversation so far (`cortex::agent::run_btw`, the same side agent the
+/// terminal and the channels use). Nothing is written: the question and its
+/// answer stay out of the session's messages and its turn is not touched.
+pub(super) async fn ask_aside(
+    req: Request<protocols::admin::AsideRequest>,
+) -> Result<Response<protocols::admin::AsideReply>, TStatus> {
+    let req = req.into_inner();
+    let question = req.question.trim().to_string();
+    if question.is_empty() {
+        return Err(TStatus::invalid_argument(
+            "Ask a question after /btw, for example: /btw what did we decide about the cache?",
+        ));
+    }
+    let (config, snapshot) = async {
+        let db = Database::open().await?;
+        let snapshot = match resolve_goal_session_id(&db, &req.session_id).await? {
+            Some(id) => aside_snapshot(&db.load_session_lineage_rows(&id).await?),
+            None => Vec::new(),
+        };
+        anyhow::Ok((cortex::config::Config::load_from_db().await?, snapshot))
+    }
+    .await
+    .map_err(map_internal("ask_aside"))?;
+    let answer = cortex::agent::run_btw(
+        config,
+        question,
+        snapshot,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "ask_aside: the side question failed");
+        TStatus::unavailable(cortex::error_format::format_friendly_error(&format!(
+            "{e:#}"
+        )))
+    })?;
+    Ok(Response::new(protocols::admin::AsideReply { answer }))
+}
+
+/// The conversation as the side agent reads it.
+fn aside_snapshot(rows: &[cortex::db::MessageRow]) -> Vec<cortex::types::Message> {
+    rows.iter()
+        .filter_map(gateway::btw_dispatch::message_row_to_message)
+        .collect()
+}
+
 /// Current heartbeat state for `session_id`, projected onto the wire type.
 async fn heartbeat_detail(
     db: &Database,

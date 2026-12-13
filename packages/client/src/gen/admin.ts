@@ -1442,6 +1442,16 @@ export interface SessionHeartbeatDetail {
   report: string;
 }
 
+export interface AsideRequest {
+  /** The agent session the question is about; empty asks without a transcript. */
+  sessionId: string;
+  question: string;
+}
+
+export interface AsideReply {
+  answer: string;
+}
+
 export interface SessionHeartbeatMutation {
   sessionId: string;
   op: SessionHeartbeatMutation_Op;
@@ -17289,6 +17299,162 @@ export const SessionHeartbeatDetail: MessageFns<SessionHeartbeatDetail> = {
   },
 };
 
+function createBaseAsideRequest(): AsideRequest {
+  return { sessionId: "", question: "" };
+}
+
+export const AsideRequest: MessageFns<AsideRequest> = {
+  encode(message: AsideRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.sessionId !== "") {
+      writer.uint32(10).string(message.sessionId);
+    }
+    if (message.question !== "") {
+      writer.uint32(18).string(message.question);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AsideRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseAsideRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.sessionId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.question = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): AsideRequest {
+    return {
+      sessionId: isSet(object.sessionId)
+        ? globalThis.String(object.sessionId)
+        : isSet(object.session_id)
+        ? globalThis.String(object.session_id)
+        : "",
+      question: isSet(object.question) ? globalThis.String(object.question) : "",
+    };
+  },
+
+  toJSON(message: AsideRequest): unknown {
+    const obj: any = {};
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
+    if (message.question !== "") {
+      obj.question = message.question;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AsideRequest>, I>>(base?: I): AsideRequest {
+    return AsideRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AsideRequest>, I>>(object: I): AsideRequest {
+    const message = createBaseAsideRequest();
+    message.sessionId = object.sessionId ?? "";
+    message.question = object.question ?? "";
+    return message;
+  },
+};
+
+function createBaseAsideReply(): AsideReply {
+  return { answer: "" };
+}
+
+export const AsideReply: MessageFns<AsideReply> = {
+  encode(message: AsideReply, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.answer !== "") {
+      writer.uint32(10).string(message.answer);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AsideReply {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseAsideReply();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.answer = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): AsideReply {
+    return { answer: isSet(object.answer) ? globalThis.String(object.answer) : "" };
+  },
+
+  toJSON(message: AsideReply): unknown {
+    const obj: any = {};
+    if (message.answer !== "") {
+      obj.answer = message.answer;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AsideReply>, I>>(base?: I): AsideReply {
+    return AsideReply.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AsideReply>, I>>(object: I): AsideReply {
+    const message = createBaseAsideReply();
+    message.answer = object.answer ?? "";
+    return message;
+  },
+};
+
 function createBaseSessionHeartbeatMutation(): SessionHeartbeatMutation {
   return { sessionId: "", op: 0, prompt: "", intervalSecs: 0 };
 }
@@ -21578,6 +21744,19 @@ export const AdminDefinition = {
       requestType: SessionHeartbeatMutation as typeof SessionHeartbeatMutation,
       requestStream: false,
       responseType: SessionHeartbeatDetail as typeof SessionHeartbeatDetail,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * `/btw <question>` from the web and desktop: a side question answered from
+     * the conversation so far by one call with no tools. Nothing is saved, and
+     * the conversation's own turn is not touched.
+     */
+    askAside: {
+      name: "AskAside",
+      requestType: AsideRequest as typeof AsideRequest,
+      requestStream: false,
+      responseType: AsideReply as typeof AsideReply,
       responseStream: false,
       options: {},
     },

@@ -1688,6 +1688,13 @@ impl Admin for AdminSvc {
         goals::mutate_session_heartbeat(req).await
     }
 
+    async fn ask_aside(
+        &self,
+        req: Request<protocols::admin::AsideRequest>,
+    ) -> Result<Response<protocols::admin::AsideReply>, TStatus> {
+        goals::ask_aside(req).await
+    }
+
     async fn clear_goal(&self, req: Request<GoalRef>) -> Result<Response<Empty>, TStatus> {
         goals::clear_goal(self, req).await
     }
