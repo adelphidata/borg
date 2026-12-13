@@ -296,6 +296,19 @@ impl Config {
     pub fn select_provider(&mut self, provider: &str) {
         let prior = self.llm.provider.as_deref().map(str::trim).unwrap_or("");
         if !prior.is_empty() && !prior.eq_ignore_ascii_case(provider.trim()) {
+            // The key the route is about to drop stays the old provider's
+            // saved key, as the stored switch keeps it
+            // (`keep_key_for_provider`), so picking it again finds it.
+            if let Some(routing) = self
+                .llm
+                .api_key
+                .as_ref()
+                .and_then(crate::security::secrets_resolve::ApiKeyRouting::from_secret)
+            {
+                self.stored_api_keys
+                    .entry(prior.to_ascii_lowercase())
+                    .or_insert(routing);
+            }
             self.route_llm_to_provider(provider);
             // The key Settings saved for the new provider, as the daemon's
             // load folds it in (`adopt_stored_api_key`).
@@ -1145,6 +1158,26 @@ mod route_llm_tests {
             );
             assert!(cfg.llm.base_url.is_some(), "{prior:?} -> {pick}");
         }
+    }
+
+    /// One arrow press too far in a picker: the key the switch dropped comes
+    /// back with its provider, as the stored switch keeps it, instead of the
+    /// picker asking for a key that is still saved.
+    #[test]
+    fn select_provider_away_and_back_keeps_the_key() {
+        let mut cfg = Config::default();
+        cfg.llm.provider = Some("anthropic".into());
+        cfg.llm.api_key = Some(SecretRef::Literal {
+            value: "sk-ant-kept".into(),
+        });
+        cfg.select_provider("openai");
+        assert!(cfg.llm.api_key.is_none(), "not sent to openai");
+        cfg.select_provider("anthropic");
+        assert!(
+            matches!(&cfg.llm.api_key, Some(SecretRef::Literal { value }) if value == "sk-ant-kept"),
+            "{:?}",
+            cfg.llm.api_key
+        );
     }
 
     fn routed_from_openai() -> Config {

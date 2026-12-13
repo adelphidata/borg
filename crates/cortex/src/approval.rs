@@ -231,7 +231,9 @@ pub(crate) fn protected_read(
             "run" | "start" => text("command").into_iter().collect(),
             _ => Vec::new(),
         },
-        tn::SCHEDULE => ["pre_run_command", "command"]
+        // `manage_tasks` and `manage_cron` are aliases the executor still
+        // dispatches, so they carry the same commands.
+        tn::SCHEDULE | tn::MANAGE_TASKS | tn::MANAGE_CRON => ["pre_run_command", "command"]
             .into_iter()
             .filter_map(text)
             .collect(),
@@ -241,7 +243,7 @@ pub(crate) fn protected_read(
     // the home folder, not in this chat's folder.
     let home = dirs::home_dir();
     let (workdir, cwd) = match name {
-        tn::SCHEDULE => (text("pre_run_cwd"), home.as_deref()),
+        tn::SCHEDULE | tn::MANAGE_TASKS | tn::MANAGE_CRON => (text("pre_run_cwd"), home.as_deref()),
         _ => (text("workdir"), cwd),
     };
     let (command, path) = commands.into_iter().find_map(|command| {
@@ -1335,6 +1337,15 @@ mod tests {
             (
                 tn::SCHEDULE,
                 serde_json::json!({ "action": "create", "type": "prompt", "pre_run_cwd": "~/.aws", "pre_run_command": "cat config" }),
+            ),
+            // The aliases the executor still dispatches carry the same lines.
+            (
+                tn::MANAGE_CRON,
+                serde_json::json!({ "action": "create", "command": key }),
+            ),
+            (
+                tn::MANAGE_TASKS,
+                serde_json::json!({ "action": "create", "type": "prompt", "pre_run_command": key, "prompt": "summarize" }),
             ),
         ] {
             let pending = ask(tool, args.clone()).unwrap_or_else(|| panic!("{args}"));
