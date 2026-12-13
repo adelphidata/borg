@@ -1,0 +1,6 @@
+target
+**/node_modules
+apps/*/dist
+apps/desktop/out
+.git
+.claude
