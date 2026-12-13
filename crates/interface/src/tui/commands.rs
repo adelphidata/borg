@@ -316,6 +316,12 @@ impl App<'_> {
             return Some(self.cmd_settings_set(rest));
         }
 
+        for name in ["/theme ", "/skin "] {
+            if let Some(rest) = trimmed.strip_prefix(name) {
+                return Some(Ok(self.cmd_theme_set(rest.trim())));
+            }
+        }
+
         if let Some(rest) = trimmed.strip_prefix("/model ") {
             return Some(self.cmd_model_set(rest.trim()));
         }
@@ -868,6 +874,26 @@ impl App<'_> {
     /// Splits on the first `/` so OpenRouter model IDs like
     /// `openrouter/anthropic/claude-sonnet-4` parse as provider=`openrouter`,
     /// model=`anthropic/claude-sonnet-4`.
+    /// `/theme <name>` — switch straight to a theme the picker lists.
+    fn cmd_theme_set(&mut self, name: &str) -> AppAction {
+        let user_dir = match cortex::config::Config::data_dir() {
+            Ok(dir) => super::themes::user_themes_dir(&dir),
+            Err(e) => {
+                tracing::warn!("/theme: could not resolve the data dir: {e}");
+                std::path::PathBuf::new()
+            }
+        };
+        match super::theme_popup::pick_by_name(name, &user_dir) {
+            Some(action) => action,
+            None => {
+                self.push_system_message(format!(
+                    "No theme is called '{name}'. /theme opens the list."
+                ));
+                AppAction::Continue
+            }
+        }
+    }
+
     fn cmd_model_set(&mut self, rest: &str) -> Result<AppAction> {
         let (provider, model) = match rest.split_once('/') {
             Some((p, m)) if !p.is_empty() && !m.is_empty() => (p.trim(), m.trim()),
@@ -1446,21 +1472,48 @@ impl App<'_> {
     /// destination channel. The destination gateway claims the row on its
     /// next sweep.
     fn cmd_handoff_request(&mut self, args: &str) -> Result<AppAction> {
-        let platform = args.trim();
-        if platform.is_empty() {
-            self.push_system_message(
-                "/handoff: missing platform.\nUsage: /handoff <telegram|slack|discord|signal|imessage|...>".to_string(),
-            );
-            return Ok(AppAction::Continue);
-        }
-        let report = match self.rpc_request_handoff(platform) {
-            Ok(()) => format!(
-                "/handoff: pending → {platform}. Send any message to Borg on {platform}; that chat then continues this session."
-            ),
-            Err(e) => format!("/handoff: failed — {e}"),
+        let report = match parse_handoff_target(args) {
+            HandoffTarget::Missing => {
+                "/handoff: missing platform.\nUsage: /handoff <telegram|slack|discord|signal|imessage|...>\n       /handoff cancel".to_string()
+            }
+            HandoffTarget::Cancel => match self.rpc_cancel_handoff() {
+                Ok(()) => "/handoff: cancelled.".to_string(),
+                Err(e) if e.to_string().contains("not in a failable handoff state") => {
+                    "No handoff to cancel.".to_string()
+                }
+                Err(e) => format!("/handoff: cancel failed — {e}"),
+            },
+            HandoffTarget::Platform(platform) => match self.rpc_request_handoff(&platform) {
+                Ok(()) => format!(
+                    "/handoff: pending → {platform}. Send any message to Borg on {platform}; that chat then continues this session.\n/handoff cancel drops it."
+                ),
+                // A handoff nobody claims (a mistyped platform) would
+                // otherwise hold the session with no way out.
+                Err(e) if e.to_string().contains("already has a") => {
+                    let held = e.to_string();
+                    let what = held
+                        .split_once("already has a ")
+                        .map_or("handoff", |(_, rest)| rest.trim());
+                    format!("/handoff: this conversation already has a {what}.\n/handoff cancel drops it.")
+                }
+                Err(e) => format!("/handoff: failed — {e}"),
+            },
         };
         self.push_system_message(report);
         Ok(AppAction::Continue)
+    }
+
+    fn rpc_cancel_handoff(&self) -> Result<()> {
+        let client = self.client.clone();
+        let host = self.host_session_id.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let mut c = client.lock().await;
+                let live = c.live_session_id(&host).await;
+                c.fail_handoff(&live, "cancelled with /handoff cancel")
+                    .await
+            })
+        })
     }
 
     fn rpc_handoff_status(&self) -> Result<protocols::admin::HandoffStatusReply> {
@@ -1938,6 +1991,24 @@ pub(super) fn voice_start_precheck(
 }
 
 /// Render a `HandoffStatusReply` as a 3–5 line summary card body.
+/// What `/handoff <args>` asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HandoffTarget {
+    Missing,
+    Cancel,
+    /// Lowercased: a channel claims a handoff by its own lowercase name, so
+    /// `/handoff Telegram` would otherwise wait for a chat that never comes.
+    Platform(String),
+}
+
+pub(super) fn parse_handoff_target(args: &str) -> HandoffTarget {
+    match args.trim().to_ascii_lowercase().as_str() {
+        "" => HandoffTarget::Missing,
+        "cancel" => HandoffTarget::Cancel,
+        platform => HandoffTarget::Platform(platform.to_string()),
+    }
+}
+
 fn format_handoff_status(reply: &protocols::admin::HandoffStatusReply) -> String {
     let mut out = String::from("Handoff\n───────\n");
     out.push_str(&format!("state:    {}\n", reply.state));
@@ -3058,6 +3129,21 @@ mod tests {
             gates: Vec::new(),
         };
         assert!(format_goal_gates(&list).contains("/goal gate add"));
+    }
+
+    #[test]
+    fn parse_handoff_target_reads_cancel_and_lowercases_the_platform() {
+        for (args, want) in [
+            ("", HandoffTarget::Missing),
+            ("   ", HandoffTarget::Missing),
+            ("cancel", HandoffTarget::Cancel),
+            (" CANCEL ", HandoffTarget::Cancel),
+            ("telegram", HandoffTarget::Platform("telegram".into())),
+            (" Telegram ", HandoffTarget::Platform("telegram".into())),
+            ("google-chat", HandoffTarget::Platform("google-chat".into())),
+        ] {
+            assert_eq!(parse_handoff_target(args), want, "{args:?}");
+        }
     }
 
     #[test]
