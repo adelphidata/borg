@@ -114,6 +114,8 @@ pub mod logging;
 /// Daily self-healing maintenance runner (doctor sweep, log/activity
 /// pruning, persistent-warning surfacing). Seeded as a scheduled task.
 pub mod maintenance;
+/// Settings an organization fixes for a Borg it runs (`BORG_MANAGED_CONFIG`).
+pub mod managed;
 /// MCP (Model Context Protocol) client adapter. Mirrors
 /// [`wasm_plugins`]'s shape: opt-in via `mcp.enabled`, contributes
 /// tool definitions to the agent loop, additive when disabled.

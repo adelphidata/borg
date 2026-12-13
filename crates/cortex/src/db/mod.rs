@@ -63,7 +63,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use libsql::{Builder, Cipher, Connection, EncryptionConfig, OpenFlags};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::instrument;
 
@@ -304,6 +304,10 @@ pub struct Database {
     /// True when this handle was opened via [`open_readonly`], whose
     /// connection SQLite opened with `SQLITE_OPEN_READ_ONLY`.
     read_only: bool,
+    /// Settings the organization running this Borg fixed
+    /// ([`crate::managed`]). Reads of these keys answer the managed value and
+    /// writes that would change one are refused.
+    managed: Option<Arc<crate::managed::ManagedSettings>>,
 }
 
 /// Records that the primary database was unreadable on open and had to be
@@ -538,6 +542,7 @@ impl Database {
             evolution_signing_key: Mutex::new(None),
             evolution_keystore_override: Mutex::new(None),
             read_only: true,
+            managed: crate::managed::current()?,
         };
         let stored = db.get_meta("hmac_salt").await?;
         if let Some(salt) = stored.as_deref().and_then(parse_hmac_salt) {
@@ -1042,6 +1047,7 @@ impl Database {
             evolution_signing_key: Mutex::new(None),
             evolution_keystore_override: Mutex::new(None),
             read_only,
+            managed: crate::managed::current()?,
         };
         if !read_only {
             db.run_migrations().await?;

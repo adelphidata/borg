@@ -400,7 +400,7 @@ impl Admin for AdminSvc {
         resolver
             .set(&req.key, &req.value)
             .await
-            .map_err(|e| setting_error(&req.key, e))?;
+            .map_err(|e| setting_write_error(&req.key, e))?;
         let renamed = match previous_name {
             Some((named, old)) => named.rename_in_memory(old, &req.value).await,
             None => Ok(()),
@@ -421,7 +421,7 @@ impl Admin for AdminSvc {
         resolver
             .unset(&key)
             .await
-            .map_err(|e| setting_error(&key, e))?;
+            .map_err(|e| setting_write_error(&key, e))?;
         let renamed = match previous_name {
             Some((named, old)) => named.rename_in_memory(old, "").await,
             None => Ok(()),
@@ -1964,6 +1964,15 @@ mod display_text_tests {
     }
 }
 
+/// A failed write through the settings resolver. A managed setting is a
+/// precondition the caller cannot change, not a bad value.
+fn setting_write_error(key: &str, e: anyhow::Error) -> TStatus {
+    match e.downcast_ref::<cortex::managed::ManagedSettingRefused>() {
+        Some(refused) => TStatus::failed_precondition(refused.to_string()),
+        None => setting_error(key, e),
+    }
+}
+
 #[cfg(test)]
 mod silent_reply_tests {
     use super::{is_silent_reply, without_silent_turns};
@@ -2037,7 +2046,20 @@ mod silent_reply_tests {
 
 #[cfg(test)]
 mod setting_error_tests {
-    use super::setting_error;
+    use super::{setting_error, setting_write_error};
+
+    #[test]
+    fn a_managed_setting_is_a_failed_precondition() {
+        let refused = cortex::managed::ManagedSettingRefused {
+            key: "browser.enabled".to_string(),
+        };
+        let status = setting_write_error("browser.enabled", refused.into());
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "browser.enabled is managed by your organization and cannot be changed here"
+        );
+    }
 
     #[test]
     fn a_failed_write_always_names_its_key() {
