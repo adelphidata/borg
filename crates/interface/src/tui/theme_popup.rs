@@ -477,18 +477,20 @@ mod tests {
 
     #[test]
     fn pick_by_name_saves_a_listed_theme_and_refuses_an_unknown_one() {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("custom.toml"), "description = \"mine\"\n").unwrap();
-        for (typed, saved) in [("mono", "mono"), (" Slate ", "slate"), ("custom", "custom")] {
-            match pick_by_name(typed, dir.path()) {
-                Some(AppAction::UpdateSetting { key, value }) => {
-                    assert_eq!((key.as_str(), value.as_str()), ("ui.theme", saved));
+        with_clean_theme(|| {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join("custom.toml"), "description = \"mine\"\n").unwrap();
+            for (typed, saved) in [("mono", "mono"), (" Slate ", "slate"), ("custom", "custom")] {
+                match pick_by_name(typed, dir.path()) {
+                    Some(AppAction::UpdateSetting { key, value }) => {
+                        assert_eq!((key.as_str(), value.as_str()), ("ui.theme", saved));
+                        assert_eq!(themes::active().name.as_ref(), saved, "applied now");
+                    }
+                    _ => panic!("{typed:?} was not saved"),
                 }
-                _ => panic!("{typed:?} was not saved"),
             }
-        }
-        assert!(pick_by_name("neon-unicorn", dir.path()).is_none());
-        themes::set_active(themes::resolve("default", dir.path()));
+            assert!(pick_by_name("neon-unicorn", dir.path()).is_none());
+        });
     }
 
     #[test]
