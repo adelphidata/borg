@@ -1,4 +1,12 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
 import type { BorgError } from "@borg/client";
 import { useMutation, useQuery, type QueryResult } from "./useDaemon";
 
@@ -38,9 +46,23 @@ const SettingsContext = createContext<SettingsContextValue | null>(null);
  * stays in localStorage because it must apply before first paint.
  */
 export function SettingsProvider({ children }: { children: ReactNode }) {
+  // The last snapshot the daemon gave, and whether the next fetch is only a
+  // refresh nobody asked for. A refresh that fails (the tab came back before
+  // the daemon did) keeps what is on screen rather than replacing every
+  // setting with an error nothing would retry.
+  const last = useRef<Map<string, DaemonSetting> | undefined>(undefined);
+  const quiet = useRef(false);
   const settings = useQuery(async (borg) => {
-    const snapshot = await borg.admin.getSettings({});
-    return new Map(
+    const background = quiet.current;
+    quiet.current = false;
+    let snapshot;
+    try {
+      snapshot = await borg.admin.getSettings({});
+    } catch (error) {
+      if (background && last.current) return last.current;
+      throw error;
+    }
+    last.current = new Map(
       snapshot.entries.map((e) => [
         e.key,
         {
@@ -53,6 +75,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         },
       ]),
     );
+    return last.current;
   });
 
   // Another window (the TUI, a second tab) can change a setting, and nothing
@@ -60,7 +83,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const { refetch } = settings;
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === "visible") refetch();
+      if (document.visibilityState === "visible") {
+        quiet.current = true;
+        refetch();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
