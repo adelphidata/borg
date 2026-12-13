@@ -880,6 +880,12 @@ impl App<'_> {
             }
         };
 
+        if provider.parse::<cortex::llm::provider::Provider>().is_err() {
+            self.push_system_message(format!(
+                "No provider is called '{provider}'. Run /model to pick one from the list."
+            ));
+            return Ok(AppAction::Continue);
+        }
         // Matches the daemon, which resets the old provider's route on the
         // provider write below.
         self.config.select_provider(provider);
@@ -2344,7 +2350,9 @@ pub(super) fn parse_gate_subcommand(rest: &str) -> GateSubcommand {
 
 pub(super) fn parse_goal_subcommand(args: &str) -> GoalSubcommand {
     match args.trim() {
-        "" => return GoalSubcommand::Show,
+        // `status` reads as a question, as it does for `/heartbeat`; taken as
+        // an objective it would start a run toward the word "status".
+        "" | "status" => return GoalSubcommand::Show,
         "clear" => return GoalSubcommand::Clear,
         "pause" => return GoalSubcommand::Pause,
         "resume" => return GoalSubcommand::Resume,
@@ -3056,6 +3064,14 @@ mod tests {
     fn parse_goal_subcommand_dispatches_known_keywords() {
         assert_eq!(parse_goal_subcommand(""), GoalSubcommand::Show);
         assert_eq!(parse_goal_subcommand("   "), GoalSubcommand::Show);
+        assert_eq!(parse_goal_subcommand("status"), GoalSubcommand::Show);
+        assert_eq!(
+            parse_goal_subcommand("status report for Q3"),
+            GoalSubcommand::Set {
+                objective: "status report for Q3".into(),
+                budget: None
+            }
+        );
         assert_eq!(parse_goal_subcommand("clear"), GoalSubcommand::Clear);
         assert_eq!(parse_goal_subcommand("pause"), GoalSubcommand::Pause);
         assert_eq!(parse_goal_subcommand("resume"), GoalSubcommand::Resume);

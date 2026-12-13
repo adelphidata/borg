@@ -2464,6 +2464,23 @@ fn model_prefix_rejects_malformed() {
     assert!(has_usage, "malformed /model should show usage hint");
 }
 
+#[test]
+fn model_prefix_refuses_an_unknown_provider() {
+    // Stored, it would only fail at the next turn with "Failed to initialize
+    // LLM client"; the switch is refused and the provider stays as it was.
+    let mut app = make_app();
+    let original_provider = app.config.llm.provider.clone();
+    let original_model = app.config.llm.model.clone();
+    let action = app.handle_submit("/model nosuch/provider-x").unwrap();
+    assert!(matches!(action, AppAction::Continue));
+    assert_eq!(app.config.llm.provider, original_provider);
+    assert_eq!(app.config.llm.model, original_model);
+    let told = app.cells.iter().any(|c| {
+        matches!(c, HistoryCell::System { text } if text.contains("No provider is called 'nosuch'"))
+    });
+    assert!(told, "the refusal names the provider");
+}
+
 // StreamStatus — the live header + details shown in the status row.
 
 #[test]

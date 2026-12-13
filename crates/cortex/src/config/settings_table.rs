@@ -523,6 +523,11 @@ define_settings! {
         // is not accepted here — a literal one would fail Provider::from_str
         // at turn time anyway.
         "provider" => |s, key, value| {
+            // A name no provider answers to would be stored and only fail
+            // at the next turn, as "Failed to initialize LLM client".
+            if !value.is_empty() {
+                value.trim().parse::<crate::llm::provider::Provider>()?;
+            }
             s.llm.provider = (!value.is_empty()).then(|| value.to_string());
             Ok(format!("{key} = {value}"))
         };
