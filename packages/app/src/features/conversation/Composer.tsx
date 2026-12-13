@@ -24,7 +24,7 @@ import { VoiceInputButton } from "./VoiceInputButton";
 import { mergeTranscript } from "./dictation";
 import { backspacePathToken, pathToken, replacePathToken } from "./pathToken";
 import { mergeQueued } from "./queuedTurn";
-import { slashQuery } from "./slashToken";
+import { phraseNames, slashPhrase, slashQuery } from "./slashToken";
 import type { Attachment } from "./useConversation";
 import { usePathCompletions } from "./usePathCompletions";
 
@@ -180,7 +180,7 @@ export function Composer({
     setDraft(restored === queuedRef.current?.text ? "" : restored);
     // A restored draft is not a keystroke. A stored `/new` that popped a menu
     // on session switch would put a command under Enter without anyone asking.
-    setSlashDismissed(slashQuery(restored) !== null);
+    setSlashDismissed(slashQuery(restored) !== null || slashPhrase(restored) !== null);
     // Same for `@`: a caret left over from the last conversation would sit at
     // an offset into text nobody has looked at yet, and a draft ending in a
     // half-typed path would open a menu on arrival.
@@ -220,19 +220,26 @@ export function Composer({
   // `/` opens the same command list ⌘K renders. The chord is the shortcut for
   // people who know it exists; the slash is how everyone else finds out.
   const token = slashQuery(draft);
+  // Several words after the slash name a row only when they are how its label
+  // begins; anything else is a sentence (see `phraseNames`).
+  const phrase = token === null ? slashPhrase(draft) : null;
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashCursor, setSlashCursor] = useState(0);
-  const slashOpen = token !== null && !slashDismissed;
+  const slashWanted = (token !== null || phrase !== null) && !slashDismissed;
 
-  // A refusal applies to the token that earned it. Once the token is gone the
-  // next `/` is a fresh request, not a continuation of the dismissed one.
+  // A refusal applies to the slash line that earned it. Once the draft no
+  // longer starts with `/` the next one is a fresh request, not a continuation
+  // of the dismissed one. Keyed on the line rather than the token: "/undo " is
+  // neither token nor phrase, and resetting there would reopen the dismissed
+  // menu one word later on "/undo file".
+  const slashLed = draft.startsWith("/");
   useEffect(() => {
-    if (token === null) setSlashDismissed(false);
+    if (!slashLed) setSlashDismissed(false);
     setSlashCursor(0);
-  }, [token]);
+  }, [token, phrase, slashLed]);
 
   const { commands, saveError, clearSaveError } = useCommands({
-    active: slashOpen,
+    active: slashWanted,
     searching: (token ?? "") !== "",
     // This surface has the prompt box a skill row writes into.
     withSkills: true,
@@ -240,16 +247,26 @@ export function Composer({
     rollbackFiles: onRollback,
   });
 
+  const slashResults = useMemo(() => {
+    if (!slashWanted) return [];
+    if (token !== null) return rank(commands, token).slice(0, SLASH_RESULT_LIMIT);
+    // A conversation's title is someone's sentence, not a command name: a
+    // slash-led message that began the same way would navigate away on Enter
+    // and lose the draft.
+    return commands
+      .filter(
+        (c) => !c.id.startsWith("session:") && phrase !== null && phraseNames(c.label, phrase),
+      )
+      .slice(0, SLASH_RESULT_LIMIT);
+  }, [slashWanted, commands, token, phrase]);
+  const slashOpen = slashWanted && (token !== null || slashResults.length > 0);
+
   // The failure belongs to the menu that caused it. The composer outlives the
   // menu by the whole conversation, so without this a toggle that failed once
   // leaves a red line sitting above the input through every message after it.
   useEffect(() => {
     if (!slashOpen) clearSaveError();
   }, [slashOpen, clearSaveError]);
-  const slashResults = useMemo(
-    () => (slashOpen ? rank(commands, token ?? "").slice(0, SLASH_RESULT_LIMIT) : []),
-    [slashOpen, commands, token],
-  );
 
   // The list changes under a stable token — the settings snapshot and the
   // session listing both arrive after the menu opens. A cursor left past the
