@@ -109,6 +109,14 @@ impl Usd {
         Usd(micros)
     }
 
+    /// `self × num / den`, rounded half up: a rate at a fixed multiple of
+    /// another (Anthropic's cache rates are 0.1×, 1.25× and 2× its input
+    /// rate). `den` must not be zero.
+    pub fn scaled(self, num: u32, den: u32) -> Usd {
+        let den = i128::from(den.max(1));
+        Usd((self.0 * i128::from(num) + den / 2) / den)
+    }
+
     /// True if `self == 0`.
     pub fn is_zero(self) -> bool {
         self.0 == 0

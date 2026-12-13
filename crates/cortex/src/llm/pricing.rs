@@ -633,6 +633,15 @@ pub fn estimate_anthropic_cost_usd(
     Some((uncached_input + cached_read + cache_write + output).to_storage_string())
 }
 
+/// True for a provider whose usage counts prompt-cache reads and writes
+/// outside `prompt_tokens` (Anthropic's wire, also spoken by Bedrock).
+pub(crate) fn counts_cache_outside_prompt(provider: &str) -> bool {
+    matches!(
+        provider.parse::<Provider>(),
+        Ok(Provider::Anthropic | Provider::Bedrock)
+    )
+}
+
 /// What one call cost in USD, for the `token_usage` row `/usage` totals.
 ///
 /// OpenRouter's own figure when it sent one; otherwise the provider's table
@@ -651,7 +660,7 @@ pub(crate) fn call_cost_usd(usage: &super::UsageData, cache_ttl: CacheTtl) -> Op
     }
     let (prompt, completion) = (usage.prompt_tokens, usage.completion_tokens);
     let priced = match usage.provider.parse::<Provider>() {
-        Ok(Provider::Anthropic | Provider::Bedrock) => estimate_anthropic_cost_usd(
+        Ok(_) if counts_cache_outside_prompt(&usage.provider) => estimate_anthropic_cost_usd(
             &usage.model,
             prompt,
             completion,

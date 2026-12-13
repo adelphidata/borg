@@ -2186,10 +2186,17 @@ impl Agent {
         let (actual_usd, rate_card_effective_at) =
             match crate::budgets::RateCard::lookup(db, &provider_id, &usage.model, now).await {
                 Ok(Some(row)) => {
-                    let priced = crate::budgets::RateCard::price(
+                    let tokens = crate::budgets::CallTokens {
+                        prompt: usage.prompt_tokens,
+                        completion: usage.completion_tokens,
+                        cache_read: usage.cached_input_tokens,
+                        cache_write: usage.cache_creation_tokens,
+                    };
+                    let priced = crate::budgets::RateCard::price_call(
                         &row,
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
+                        &tokens,
+                        crate::llm::counts_cache_outside_prompt(&usage.provider),
+                        cache_ttl,
                     );
                     (priced, Some(row.effective_at))
                 }
