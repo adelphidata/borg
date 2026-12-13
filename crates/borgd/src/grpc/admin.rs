@@ -65,6 +65,25 @@ fn display_text(role: &str, content: String) -> String {
     }
 }
 
+/// A reply that is nothing but a silence marker (`HEARTBEAT_OK`, `[SILENT]`):
+/// an autonomous turn's way of saying "nothing to report", which its lane
+/// already kept from being delivered. The turn is still in the transcript, so
+/// without this the check-ins conversation shows the bare protocol token.
+fn is_silent_reply(role: &str, content: Option<&str>, tool_calls_json: Option<&str>) -> bool {
+    role == "assistant"
+        && tool_calls_json.is_none_or(|calls| calls.trim().is_empty() || calls.trim() == "[]")
+        && content.is_some_and(cortex::agent::silence::is_silent_interactive)
+}
+
+/// The transcript without its silent replies (see [`is_silent_reply`]). Every
+/// user row stays, the check-in prompts Borg wrote included: edit and rewind
+/// count user messages, and the daemon counts all of them.
+fn without_silent_turns(rows: Vec<cortex::db::MessageRow>) -> Vec<cortex::db::MessageRow> {
+    rows.into_iter()
+        .filter(|m| !is_silent_reply(&m.role, m.content.as_deref(), m.tool_calls_json.as_deref()))
+        .collect()
+}
+
 /// A failed setting write as the client shows it. A bad value already names
 /// its key; any other failure (a store error, a rule about the value) gets the
 /// key in front, so a client that shows only this line still says which one.
@@ -637,7 +656,7 @@ impl Admin for AdminSvc {
             Ok(Some(SessionDetail {
                 id: row.id,
                 title: row.title,
-                messages: messages
+                messages: without_silent_turns(messages)
                     .into_iter()
                     .map(|m| MessageView {
                         text: display_text(&m.role, m.content.unwrap_or_default()),
@@ -1935,6 +1954,77 @@ mod display_text_tests {
         let stored = wrap_untrusted("fetch", "the page body");
         assert_eq!(display_text("tool", stored.clone()), stored);
         assert_eq!(display_text("assistant", stored.clone()), stored);
+    }
+}
+
+#[cfg(test)]
+mod silent_reply_tests {
+    use super::{is_silent_reply, without_silent_turns};
+    use cortex::db::MessageRow;
+
+    #[test]
+    fn a_silent_reply_goes_and_every_user_row_stays() {
+        let row = |role: &str, content: &str| MessageRow {
+            role: role.into(),
+            content: Some(content.into()),
+            ..Default::default()
+        };
+        let kept = without_silent_turns(vec![
+            row("user", "*heartbeat tick*"),
+            row("assistant", "The deploy failed."),
+            row("user", "*heartbeat tick*"),
+            row("assistant", "HEARTBEAT_OK"),
+            row("user", "/notacommand"),
+            row("assistant", "<SILENT>"),
+            row("user", "hello"),
+        ]);
+        let texts: Vec<_> = kept.iter().filter_map(|m| m.content.as_deref()).collect();
+        // The user rows keep their count: edit and rewind number them the
+        // way the daemon does.
+        assert_eq!(
+            texts,
+            [
+                "*heartbeat tick*",
+                "The deploy failed.",
+                "*heartbeat tick*",
+                "/notacommand",
+                "hello"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_marker_only_reply_is_left_out_of_the_history() {
+        for (role, content, calls, hidden) in [
+            ("assistant", Some("HEARTBEAT_OK"), None, true),
+            ("assistant", Some("  [SILENT]\n"), Some("[]"), true),
+            ("assistant", Some("<SILENT>"), Some(""), true),
+            // Real words beside the marker are a reply someone should see.
+            (
+                "assistant",
+                Some("Deploy failed twice.\n\nHEARTBEAT_OK"),
+                None,
+                false,
+            ),
+            ("assistant", Some("All good"), None, false),
+            // A call the reply made is part of the turn, whatever its text.
+            (
+                "assistant",
+                Some("HEARTBEAT_OK"),
+                Some(r#"[{"id":"c1"}]"#),
+                false,
+            ),
+            // The person typing the marker is their message.
+            ("user", Some("HEARTBEAT_OK"), None, false),
+            ("tool", Some("HEARTBEAT_OK"), None, false),
+            ("assistant", None, None, false),
+        ] {
+            assert_eq!(
+                is_silent_reply(role, content, calls),
+                hidden,
+                "{role} {content:?} {calls:?}"
+            );
+        }
     }
 }
 

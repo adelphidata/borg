@@ -2121,7 +2121,13 @@ impl Agent {
         self.metrics.llm_tokens.add(total, &[]);
         let guard = self.db_guard().await;
         let Some(ref db) = *guard else { return };
-        Self::log_usage(db, usage, Some(self.session.meta.id.as_str())).await;
+        Self::log_usage(
+            db,
+            usage,
+            Some(self.session.meta.id.as_str()),
+            self.config.llm.cache.ttl,
+        )
+        .await;
     }
 
     /// Record what calls made beside the turn's own stream spent: compaction
@@ -2137,16 +2143,19 @@ impl Agent {
     /// Persist one call's usage to the token-usage table and reconcile it
     /// against the budget. Takes no agent, so the title generator, which runs
     /// after the turn on its own client, records its call the same way.
-    pub(crate) async fn log_usage(db: &Database, usage: &UsageData, session_id: Option<&str>) {
+    /// `cache_ttl` is the prompt-cache TTL the call ran with, which prices
+    /// its cache writes.
+    pub(crate) async fn log_usage(
+        db: &Database,
+        usage: &UsageData,
+        session_id: Option<&str>,
+        cache_ttl: crate::config::CacheTtl,
+    ) {
         let total = usage.prompt_tokens + usage.completion_tokens;
         if total == 0 {
             return;
         }
-        let cost = crate::pricing::estimate_cost(
-            &usage.model,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-        );
+        let cost = crate::llm::call_cost_usd(usage, cache_ttl);
         if let Err(e) = db
             .log_token_usage_with_cache(
                 usage.prompt_tokens,

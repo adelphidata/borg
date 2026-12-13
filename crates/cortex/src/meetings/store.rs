@@ -434,7 +434,7 @@ pub async fn finalize_meeting(
     };
     let (reply, usage) = writer.write(id, &prompt).await;
     for u in &usage {
-        crate::agent::Agent::log_usage(db, u, None).await;
+        crate::agent::Agent::log_usage(db, u, None, crate::config::CacheTtl::Auto).await;
     }
     match reply {
         Ok(text) => {

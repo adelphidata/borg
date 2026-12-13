@@ -219,6 +219,26 @@ async fn settle_unstarted(run_id: i64, task_id: &str, task_name: &str, step: &st
     }
 }
 
+/// The settings a scheduled task runs with: the ones stored now.
+///
+/// The dispatcher holds the daemon's start-up copy for its whole life, so a
+/// provider, model or key chosen since (onboarding finished after the daemon
+/// started, a switch in Settings) would never reach a scheduled run: every
+/// heartbeat failed with "No LLM provider selected" until a restart. A read
+/// that fails keeps the start-up copy, with a warning.
+pub async fn current_settings(start_up: Config) -> Config {
+    match Config::load_from_db().await {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "scheduled task: could not read the current settings; using the start-up ones"
+            );
+            start_up
+        }
+    }
+}
+
 /// Spawn a single scheduled-task execution.
 pub async fn spawn_task_execution(
     task: cortex::db::ScheduledTaskRow,
@@ -4456,6 +4476,27 @@ mod undelivered_result_tests {
             assert!(quiet.contains("delivery to pigeon failed"), "{quiet}");
             assert!(!quiet.contains("fax"), "one notice per outage: {quiet}");
         }
+    }
+}
+
+#[cfg(test)]
+mod current_settings_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_scheduled_task_runs_with_the_settings_stored_now() {
+        let _home = crate::test_env::IsolatedHome::new();
+        let start_up = Config::load_from_db().await.unwrap();
+        assert!(start_up.llm.provider.is_none());
+
+        // Onboarding finishes after the daemon started.
+        let db = cortex::db::Database::open().await.unwrap();
+        db.set_setting("provider", "openrouter").await.unwrap();
+        db.set_setting("model", "openai/gpt-4o-mini").await.unwrap();
+
+        let now = current_settings(start_up).await;
+        assert_eq!(now.llm.provider.as_deref(), Some("openrouter"));
+        assert_eq!(now.llm.model, "openai/gpt-4o-mini");
     }
 }
 

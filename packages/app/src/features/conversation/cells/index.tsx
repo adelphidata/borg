@@ -23,6 +23,7 @@ import { formatClock, formatTimestamp } from "../../../lib/format";
 import { KICKER } from "./styles";
 import { ToolCell } from "./ToolCell";
 import { parseUserTurn, type AttachedBlock } from "../userTurn";
+import { isSilentReply } from "../silence";
 
 /** Assistant reply in the bracketed-card style. */
 function ReplyCard({
@@ -494,6 +495,9 @@ function renderCell(
         <UserCell cell={cell} onEdit={editable ? (text) => onEdit(ordinal, text) : undefined} />
       );
     case "assistant":
+      // "Nothing to say", in the agent's protocol: a channel would not have
+      // delivered it, and here it would read as Borg's answer.
+      if (isSilentReply(cell.text)) return null;
       return (
         // A group, so hovering anywhere on the reply shows its usage mark.
         <div className="group">

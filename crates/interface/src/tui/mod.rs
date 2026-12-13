@@ -962,6 +962,15 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 /// from the files. Empty unless that is the undone turn's own point — an
 /// earlier turn's work is not this undo's business, and after a rollback the
 /// user has been moving files themselves and knows where they are.
+/// "1 message removed" / "3 messages removed".
+fn messages_removed(n: usize) -> String {
+    if n == 1 {
+        "1 message removed".to_string()
+    } else {
+        format!("{n} messages removed")
+    }
+}
+
 fn undo_files_note(points: &[protocols::session::UndoPoint]) -> String {
     match points.iter().find(|point| point.differing_files > 0) {
         Some(point) if point.turn_undone && !point.before_rollback => {
@@ -1552,7 +1561,8 @@ async fn run_event_loop(
                             }
                         };
                         app.push_system_message(format!(
-                            "Undid last turn ({removed} messages removed).{files_note}"
+                            "Undid last turn ({}).{files_note}",
+                            messages_removed(removed)
                         ));
                     } else {
                         app.push_system_message("Nothing to undo.".to_string());
@@ -1566,7 +1576,8 @@ async fn run_event_loop(
                         let removed = r.removed as usize;
                         if removed > 0 {
                             app.push_system_message(format!(
-                                "Rewound conversation ({removed} messages removed). Edit and re-send."
+                                "Rewound conversation ({}). Edit and re-send.",
+                                messages_removed(removed)
                             ));
                         } else {
                             app.push_system_message("Nothing to rewind.".to_string());
@@ -2616,6 +2627,13 @@ mod tests {
         for (case, points, expected) in cases {
             assert_eq!(undo_files_note(points), *expected, "{case}");
         }
+    }
+
+    #[test]
+    fn messages_removed_agrees_with_its_count() {
+        assert_eq!(messages_removed(1), "1 message removed");
+        assert_eq!(messages_removed(2), "2 messages removed");
+        assert_eq!(messages_removed(12), "12 messages removed");
     }
 
     /// `/compact` on a short chat printed "33 messages dropped, ~33 tokens

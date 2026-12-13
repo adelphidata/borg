@@ -197,6 +197,14 @@ describe("TranscriptCell — other kinds", () => {
     expect(screen.getByText("done").tagName).toBe("STRONG");
   });
 
+  it("draws nothing for a reply that is only the agent's silence marker", () => {
+    // A channel would not have delivered it; shown, "<SILENT>" reads as
+    // Borg's answer.
+    const { container } = renderCell({ kind: "assistant", text: "<SILENT>" });
+    expect(container.textContent).toBe("");
+    expect(screen.queryByText("Borg")).toBeNull();
+  });
+
   /** Renders a question and waits out the pause before its buttons answer. */
   const renderArmed = (cell: Cell) => {
     vi.useFakeTimers();

@@ -819,7 +819,6 @@ mod tests {
         for (switch_to, env) in [
             ("openai", "OPENAI_API_KEY"),
             ("openrouter", "OPENROUTER_API_KEY"),
-            ("not-a-provider", crate::constants::DEFAULT_LLM_API_KEY_ENV),
         ] {
             let resolver = onboarded(test_resolver().await).await;
             resolver.set("provider", switch_to).await.unwrap();
@@ -828,6 +827,23 @@ mod tests {
             assert!(llm.api_key.is_none(), "{switch_to}: {:?}", llm.api_key);
             assert!(llm.api_keys.is_empty(), "{switch_to}: {:?}", llm.api_keys);
         }
+
+        // A name no provider answers to is refused before anything moves:
+        // the provider and its key stay as they were.
+        let resolver = onboarded(test_resolver().await).await;
+        let refused = resolver
+            .set("provider", "not-a-provider")
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("Unknown provider"),
+            "{refused:#}"
+        );
+        let kept = resolver.resolve().await.unwrap().llm;
+        assert_eq!(kept.provider.as_deref(), Some("anthropic"));
+        assert_eq!(kept.api_key_env, "ANTHROPIC_API_KEY");
+        assert!(kept.api_key.is_some());
+        assert_eq!(kept.api_keys.len(), 1);
 
         // Away and back (one arrow press too far in Settings): the key the
         // switch dropped comes back with its provider, and only with it.
@@ -864,7 +880,20 @@ mod tests {
         // Same provider again keeps the operator's routing.
         let resolver = onboarded(test_resolver().await).await;
         resolver.set("provider", " Anthropic ").await.unwrap();
-        let llm = resolver.resolve().await.unwrap().llm;
+        let config = resolver.resolve().await.unwrap();
+        // Kept without its padding, so the turn's own parse accepts it.
+        assert_eq!(config.llm.provider.as_deref(), Some("Anthropic"));
+        assert_eq!(
+            config
+                .llm
+                .provider
+                .as_deref()
+                .unwrap()
+                .parse::<crate::llm::provider::Provider>()
+                .unwrap(),
+            crate::llm::provider::Provider::Anthropic
+        );
+        let llm = config.llm;
         assert_eq!(llm.api_key_env, "ANTHROPIC_API_KEY");
         assert!(llm.api_key.is_some());
         assert_eq!(llm.api_keys.len(), 1);

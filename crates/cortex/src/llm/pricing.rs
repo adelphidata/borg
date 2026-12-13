@@ -633,6 +633,46 @@ pub fn estimate_anthropic_cost_usd(
     Some((uncached_input + cached_read + cache_write + output).to_storage_string())
 }
 
+/// What one call cost in USD, for the `token_usage` row `/usage` totals.
+///
+/// OpenRouter's own figure when it sent one; otherwise the provider's table
+/// with its prompt-cache rates, since Anthropic counts cache reads and writes
+/// outside `prompt_tokens` and pricing only the prompt and the reply left a
+/// heavily cached session at a tenth of its cost. A model no table knows
+/// falls back to the flat prompt/reply estimate. `cache_ttl` is the TTL the
+/// call ran with: a one-hour cache write costs more than a five-minute one.
+pub(crate) fn call_cost_usd(usage: &super::UsageData, cache_ttl: CacheTtl) -> Option<f64> {
+    if let Some(cost) = usage
+        .provider_cost_usd
+        .as_deref()
+        .and_then(|c| c.parse::<f64>().ok())
+    {
+        return Some(cost);
+    }
+    let (prompt, completion) = (usage.prompt_tokens, usage.completion_tokens);
+    let priced = match usage.provider.parse::<Provider>() {
+        Ok(Provider::Anthropic | Provider::Bedrock) => estimate_anthropic_cost_usd(
+            &usage.model,
+            prompt,
+            completion,
+            usage.cached_input_tokens,
+            usage.cache_creation_tokens,
+            cache_ttl,
+        ),
+        Ok(provider) => estimate_cost_usd(
+            provider,
+            &usage.model,
+            prompt,
+            completion,
+            usage.cached_input_tokens,
+        ),
+        Err(_) => None,
+    };
+    priced
+        .and_then(|cost| cost.parse::<f64>().ok())
+        .or_else(|| crate::pricing::estimate_cost(&usage.model, prompt, completion))
+}
+
 /// True when the direct-provider table contains the given model id.
 #[cfg(test)]
 pub fn has_model_rate(provider: Provider, model: &str) -> bool {
@@ -725,6 +765,51 @@ pub fn shipped_bedrock_models() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_cost_counts_anthropic_cache_and_takes_openrouter_at_its_word() {
+        let usage = |provider: &str, model: &str| super::super::UsageData {
+            prompt_tokens: 2,
+            completion_tokens: 221,
+            total_tokens: 223,
+            cached_input_tokens: 3_726,
+            cache_creation_tokens: 8_193,
+            provider: provider.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        // A row from a live Anthropic session: the reply alone is ~$0.011,
+        // the cache write ~$0.10. Pricing only prompt and reply recorded the
+        // first and dropped the second.
+        let anthropic =
+            call_cost_usd(&usage("anthropic", "claude-fable-5"), CacheTtl::FiveMin).unwrap();
+        let flat = crate::pricing::estimate_cost("claude-fable-5", 2, 221).unwrap();
+        let want: f64 =
+            estimate_anthropic_cost_usd("claude-fable-5", 2, 221, 3_726, 8_193, CacheTtl::FiveMin)
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(anthropic, want);
+        assert!(anthropic > flat * 5.0, "{anthropic} vs {flat}");
+
+        // A heartbeat or gateway turn writes the one-hour cache, which is
+        // billed at a higher rate than the five-minute one.
+        let hour = call_cost_usd(&usage("anthropic", "claude-fable-5"), CacheTtl::OneHour).unwrap();
+        assert!(hour > anthropic, "{hour} vs {anthropic}");
+
+        let mut routed = usage("openrouter", "anthropic/claude-fable-5");
+        routed.provider_cost_usd = Some("0.0421".into());
+        assert_eq!(call_cost_usd(&routed, CacheTtl::Auto), Some(0.0421));
+
+        // No table and no provider figure: the flat estimate, not nothing.
+        let mut unknown = usage("openrouter", "claude-fable-5");
+        unknown.cached_input_tokens = 0;
+        assert_eq!(call_cost_usd(&unknown, CacheTtl::Auto), Some(flat));
+        assert_eq!(
+            call_cost_usd(&usage("ollama", "llama-made-up"), CacheTtl::Auto),
+            None
+        );
+    }
 
     #[test]
     fn openai_cost_is_deterministic() {

@@ -273,6 +273,20 @@ impl PopupHandler for ThemePopup {
 /// user themes alphabetically. A user file that shares a builtin's name
 /// shadows the builtin's row — `themes::resolve` will pick the user file
 /// at apply time, so the picker shows the user description.
+/// `/theme <name>`: the listed theme of that name (case ignored), applied
+/// now and handed back as the setting to save, or `None` when no theme in
+/// `user_dir` or the built-ins has that name.
+pub fn pick_by_name(name: &str, user_dir: &std::path::Path) -> Option<AppAction> {
+    let entry = collect_entries(user_dir)
+        .into_iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name.trim()))?;
+    themes::set_active(themes::resolve(&entry.name, user_dir));
+    Some(AppAction::UpdateSetting {
+        key: "ui.theme".to_string(),
+        value: entry.name,
+    })
+}
+
 fn collect_entries(user_dir: &std::path::Path) -> Vec<ThemeEntry> {
     let user_metas = themes::list_user_themes(user_dir);
 
@@ -458,6 +472,24 @@ mod tests {
             assert_eq!(p.cursor, 1, "Up at top wraps to bottom");
             p.move_cursor(1);
             assert_eq!(p.cursor, 0, "Down at bottom wraps to top");
+        });
+    }
+
+    #[test]
+    fn pick_by_name_saves_a_listed_theme_and_refuses_an_unknown_one() {
+        with_clean_theme(|| {
+            let dir = TempDir::new().unwrap();
+            std::fs::write(dir.path().join("custom.toml"), "description = \"mine\"\n").unwrap();
+            for (typed, saved) in [("mono", "mono"), (" Slate ", "slate"), ("custom", "custom")] {
+                match pick_by_name(typed, dir.path()) {
+                    Some(AppAction::UpdateSetting { key, value }) => {
+                        assert_eq!((key.as_str(), value.as_str()), ("ui.theme", saved));
+                        assert_eq!(themes::active().name.as_ref(), saved, "applied now");
+                    }
+                    _ => panic!("{typed:?} was not saved"),
+                }
+            }
+            assert!(pick_by_name("neon-unicorn", dir.path()).is_none());
         });
     }
 

@@ -174,6 +174,7 @@ pub mod model_catalog;
 pub mod model_registry;
 pub mod oauth_refresh;
 mod pricing;
+pub(crate) use pricing::call_cost_usd;
 pub mod provider;
 pub mod provider_catalog;
 pub mod rate_limit_headers;
