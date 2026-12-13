@@ -12,6 +12,7 @@
 //! straight to the store and the Borg holds no store credential.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
@@ -41,6 +42,9 @@ struct SnapshotTarget {
 pub struct PlatformHome {
     platform: HostedPlatform,
     home: PathBuf,
+    /// The content fingerprint of the last snapshot the store accepted
+    /// (`cortex::backup::content_fingerprint`), shared by every clone.
+    uploaded: Arc<Mutex<Option<String>>>,
 }
 
 impl PlatformHome {
@@ -54,6 +58,7 @@ impl PlatformHome {
         Ok(platform.map(|platform| Self {
             platform,
             home: home.to_path_buf(),
+            uploaded: Arc::default(),
         }))
     }
 
@@ -135,7 +140,23 @@ impl PlatformHome {
         let file = cortex::backup::create_backup(&self.home, scratch.path(), schema)
             .await
             .context("hosted snapshot: create")?;
-        let bytes = tokio::fs::read(&file)
+        self.upload_if_new(&file).await
+    }
+
+    /// Send a snapshot archive to the store, unless it holds what the last
+    /// one sent held.
+    async fn upload_if_new(&self, file: &Path) -> Result<()> {
+        // The home's files change without anything happening (the daemon
+        // stamps its lock every minute), so the test that counts is what the
+        // snapshot holds: the same content as the last upload is not sent.
+        let fingerprint = cortex::backup::content_fingerprint(file)
+            .await
+            .context("hosted snapshot: fingerprint")?;
+        if self.last_uploaded().as_deref() == Some(fingerprint.as_str()) {
+            tracing::debug!("hosted: snapshot holds nothing new, not uploaded");
+            return Ok(());
+        }
+        let bytes = tokio::fs::read(file)
             .await
             .context("hosted snapshot: read")?;
         let size = bytes.len();
@@ -150,8 +171,16 @@ impl PlatformHome {
             .await
             .and_then(reqwest::Response::error_for_status)
             .context("hosted snapshot: upload")?;
+        *self.uploaded.lock().unwrap_or_else(PoisonError::into_inner) = Some(fingerprint);
         tracing::info!(bytes = size, "hosted: snapshot uploaded");
         Ok(())
+    }
+
+    fn last_uploaded(&self) -> Option<String> {
+        self.uploaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Snapshot the home whenever it has changed since `taken_at`, until
@@ -297,7 +326,56 @@ mod tests {
                 snapshot_interval: Duration::from_secs(60),
             },
             home: home.to_path_buf(),
+            uploaded: Arc::default(),
         }
+    }
+
+    /// An idle daemon still stamps its lock every minute; that alone must
+    /// not cost a person's agent an upload. A real change is sent.
+    #[tokio::test]
+    async fn a_snapshot_that_holds_nothing_new_is_not_uploaded() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "t").unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/agents/self/snapshot"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "uploadUrl": format!("{}/put", server.uri()) }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/put"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let db = cortex::db::Database::open_at(&cortex::paths::db_path(&home_dir))
+            .await
+            .unwrap();
+        assert!(db.acquire_daemon_lock(9, 1_000).await.unwrap());
+        let home = home_on(&server, &home_dir, &token);
+        let archive = |n: &str| {
+            let (home_dir, out) = (home_dir.clone(), dir.path().join(n));
+            async move {
+                cortex::backup::create_backup(&home_dir, &out, 1)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        home.upload_if_new(&archive("a").await).await.unwrap();
+        assert!(db.refresh_daemon_lock(9, 1_060).await.unwrap());
+        home.upload_if_new(&archive("b").await).await.unwrap();
+        std::fs::write(home_dir.join("hooks.json"), b"{}").unwrap();
+        home.upload_if_new(&archive("c").await).await.unwrap();
+        // `expect(2)` is checked when the server drops: the first and the
+        // third, never the heartbeat-only second.
     }
 
     #[tokio::test]

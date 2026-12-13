@@ -221,6 +221,88 @@ pub async fn create_backup(
 /// opens the embedded SQLite, runs `verify_audit_chain`, and reports the
 /// outcome. Returns `Err` on any check that disqualifies the tarball from
 /// being restorable.
+/// A digest of what a backup holds rather than of how it was written: every
+/// file's archive path and bytes, sorted by path, without the archive's own
+/// timestamps, and with the database's daemon-lock liveness stamp cleared.
+///
+/// A running daemon rewrites that stamp every minute to prove it is alive, so
+/// two backups of a home where nothing else happened differ byte for byte
+/// but have the same fingerprint. That is what lets a hosted daemon skip an
+/// upload that would carry nothing new.
+pub async fn content_fingerprint(file: &Path) -> Result<String> {
+    let tmp = tempfile::tempdir().context("fingerprint: tempdir")?;
+    let (_, body_tar) = extract_outer(file, tmp.path())?;
+    let db_copy = tmp.path().join("fingerprint.db");
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let f = fs::File::open(&body_tar).context("fingerprint: open body.tar")?;
+        let mut archive = tar::Archive::new(BufReader::new(f));
+        for entry in archive.entries().context("fingerprint: read body.tar")? {
+            let mut entry = entry.context("fingerprint: read entry")?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .context("fingerprint: entry path")?
+                .to_string_lossy()
+                .into_owned();
+            let mut bytes = Vec::new();
+            entry
+                .read_to_end(&mut bytes)
+                .context("fingerprint: read entry")?;
+            if path == "borg_home/borg.db" {
+                fs::write(&db_copy, &bytes).context("fingerprint: stage database")?;
+                bytes.clear();
+            }
+            files.push((path, bytes));
+        }
+    }
+    if db_copy.exists() {
+        clear_lock_heartbeat(&db_copy).await?;
+        let bytes = fs::read(&db_copy).context("fingerprint: read database")?;
+        if let Some(slot) = files.iter_mut().find(|(p, _)| p == "borg_home/borg.db") {
+            slot.1 = bytes;
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sha = Sha256::new();
+    for (path, bytes) in &files {
+        // Length-prefixed, so no two different file sets hash alike.
+        sha.update((path.len() as u64).to_be_bytes());
+        sha.update(path.as_bytes());
+        sha.update((bytes.len() as u64).to_be_bytes());
+        sha.update(bytes);
+    }
+    Ok(hex_encode(&sha.finalize()))
+}
+
+/// Zero the daemon lock's heartbeat in a database copy (never the live one).
+async fn clear_lock_heartbeat(copy: &Path) -> Result<()> {
+    let db = libsql::Builder::new_local(copy.to_string_lossy().as_ref())
+        .build()
+        .await
+        .context("fingerprint: open database copy")?;
+    let conn = db.connect().context("fingerprint: connect")?;
+    let has_lock = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daemon_lock'",
+            (),
+        )
+        .await
+        .context("fingerprint: look for daemon_lock")?
+        .next()
+        .await
+        .context("fingerprint: look for daemon_lock")?
+        .is_some();
+    if has_lock {
+        conn.execute("UPDATE daemon_lock SET heartbeat_at = 0", ())
+            .await
+            .context("fingerprint: clear the lock heartbeat")?;
+    }
+    Ok(())
+}
+
 pub async fn verify_backup(file: &Path) -> Result<BackupVerifyReport> {
     let tmp = tempfile::tempdir().context("verify: tempdir")?;
     let (manifest, body_tar) = extract_outer(file, tmp.path())?;
@@ -886,6 +968,55 @@ mod tests {
         assert_eq!(report.manifest.schema_version, 47);
         assert_eq!(report.audit_outcome, AuditChainOutcome::Ok);
         assert_eq!(report.messages_count, 2);
+    }
+
+    /// The daemon stamps its lock every minute; a hosted daemon must not ship
+    /// a whole new snapshot for that. A real change, a file or a row, must
+    /// still change the fingerprint, and so must anything only the daemon
+    /// lock row holds besides its heartbeat (the owner pid).
+    #[tokio::test]
+    async fn the_fingerprint_ignores_the_lock_heartbeat_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("borg_home");
+        fs::create_dir_all(&home).unwrap();
+        let db = Database::open_at(&home.join("borg.db")).await.unwrap();
+        assert!(db.acquire_daemon_lock(4242, 1_000).await.unwrap());
+        fs::write(home.join("hooks.json"), b"{}").unwrap();
+        let fingerprint = |n: &str| {
+            let (home, out) = (home.clone(), tmp.path().join(n));
+            async move {
+                let file = create_backup(&home, &out, 47).await.expect("create");
+                content_fingerprint(&file).await.expect("fingerprint")
+            }
+        };
+
+        let first = fingerprint("a").await;
+        // A second later: new archive timestamps, a new heartbeat, nothing else.
+        assert!(db.refresh_daemon_lock(4242, 1_060).await.unwrap());
+        assert_eq!(fingerprint("b").await, first, "a heartbeat is not a change");
+
+        db.conn()
+            .execute(
+                "INSERT INTO messages (session_id, role, content, created_at)
+                 VALUES ('s', 'user', 'hi', 1)",
+                (),
+            )
+            .await
+            .unwrap();
+        let with_row = fingerprint("c").await;
+        assert_ne!(with_row, first, "a new row is a change");
+
+        fs::write(home.join("hooks.json"), b"{\"a\":1}").unwrap();
+        let with_file = fingerprint("d").await;
+        assert_ne!(with_file, with_row, "a changed file is a change");
+
+        db.release_daemon_lock(4242).await.unwrap();
+        assert!(db.acquire_daemon_lock(77, 1_100).await.unwrap());
+        assert_ne!(
+            fingerprint("e").await,
+            with_file,
+            "a new lock owner is a change"
+        );
     }
 
     #[tokio::test]

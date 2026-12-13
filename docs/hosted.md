@@ -117,6 +117,12 @@ that started with an empty home would overwrite its own snapshot.
 A daemon that wrote nothing since its last snapshot uploads nothing when it
 stops, so a pod that failed to start cannot replace a good snapshot.
 
+A snapshot whose content matches the last one uploaded is not sent either.
+Content means every file's path and bytes, without archive timestamps and
+without the daemon lock's liveness stamp, which a running daemon rewrites
+every minute (`cortex::backup::content_fingerprint`). So an idle agent costs
+the store nothing.
+
 The snapshot is the same archive `borg backup create` writes, and
 `borg backup verify` checks it. It moves straight between the pod and the
 object store, so the Borg holds no store credential.
