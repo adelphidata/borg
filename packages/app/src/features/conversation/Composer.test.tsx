@@ -477,6 +477,39 @@ describe("the composer's slash menu", () => {
     expect(screen.getByText(/No command matches/)).toBeTruthy();
   });
 
+  it("runs a row whose name was typed out in words, and sends a sentence", () => {
+    // Sent, "/undo file" reached the model, which went for `git checkout -- .`.
+    const undo = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [
+      command("action:rollback", "Undo file changes", undo),
+      command("setting:x", "Show tool details", noop),
+    ];
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("s")}
+        conversationKey="s"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    type("/undo file");
+    expect(screen.getByRole("option", { name: /Undo file changes/ })).toBeTruthy();
+    enter();
+    expect(undo).toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+
+    // Words that only share letters with a row are a sentence: the menu's
+    // letter-by-letter match would find "Show tool details" in this one.
+    type("/tmp is full of old logs");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    enter();
+    expect(onSend).toHaveBeenCalledWith("/tmp is full of old logs", []);
+  });
+
   it("sends a slash token that matches nothing, rather than swallowing it", () => {
     // `/tmp` and `/etc/hosts` are things people say. With no row on offer the
     // token is ordinary text, and Enter must not be a silent no-op.
