@@ -24,8 +24,10 @@ COPY . .
 COPY --from=web /src/apps/web/dist ./apps/web/dist
 # Release only: a debug build of the embed reads the bundle from this stage's
 # disk at run time, and the image would serve "web UI not bundled".
+# No cache mount on target/: cargo decides freshness by mtime, and a target
+# directory kept across builds shipped a binary older than the source it was
+# built from. Only the downloaded crates are cached.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=borg-target \
     cargo build --locked --release --bin borgd \
  && install -D target/release/borgd /out/borgd
 

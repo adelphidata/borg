@@ -1,0 +1,71 @@
+name: Hosted image
+
+# The hosted borgd image (deploy/Dockerfile, docs/hosted.md). Every commit to
+# main that changes what the daemon is built from publishes
+# ghcr.io/adelphidata/borg-hosted:<commit sha>. A hosting platform copies it
+# by digest into its own registry and signs it there; nothing deploys from
+# this registry directly. A pull request that changes the image's recipe
+# builds it without publishing, so a broken Dockerfile is a red check.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'apps/web/**'
+      - 'packages/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'package.json'
+      - 'bun.lock'
+      - 'deploy/**'
+      - '.dockerignore'
+      - '.github/workflows/hosted-image.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'deploy/**'
+      - '.dockerignore'
+      - '.github/workflows/hosted-image.yml'
+
+concurrency:
+  group: hosted-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build hosted image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/borg-hosted
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build -f deploy/Dockerfile -t "$IMAGE:$GITHUB_SHA" .
+
+      # The contract docs/hosted.md states, checked on the image itself: it
+      # runs as a non-root user and its binary starts.
+      - name: Check the image
+        run: |
+          user=$(docker image inspect "$IMAGE:$GITHUB_SHA" --format '{{.Config.User}}')
+          test "${user%%:*}" = "65532" || { echo "image runs as '$user', not uid 65532"; exit 1; }
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+            "$IMAGE:$GITHUB_SHA" --version
+
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA"
+          digest=$(docker image inspect "$IMAGE:$GITHUB_SHA" --format '{{index .RepoDigests 0}}')
+          echo "Published $digest" >> "$GITHUB_STEP_SUMMARY"

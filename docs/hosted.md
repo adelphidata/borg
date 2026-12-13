@@ -31,6 +31,10 @@ desktop app, and nothing is installed. This page is the contract between
 
 `deploy/Dockerfile` builds it. Base images are build arguments (`BUN_IMAGE`,
 `RUST_IMAGE`, `RUNTIME_IMAGE`), so a platform can build on its own mirrors.
+CI (`.github/workflows/hosted-image.yml`) publishes
+`ghcr.io/adelphidata/borg-hosted:<commit sha>` for every commit to `main` that
+changes the daemon; a platform copies it by digest into its own registry and
+signs it there.
 
 | | |
 | --- | --- |
