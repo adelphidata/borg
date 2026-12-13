@@ -256,20 +256,24 @@ export function Composer({
     rollbackFiles: onRollback,
   });
 
+  // A conversation's title is someone's sentence, not a command name: a
+  // slash-led message that began the same way would navigate away on Enter
+  // and lose the draft (found in QA: "/notacommand" opened the conversation
+  // that message had started). ⌘K and the sidebar are where conversations
+  // are found by name.
+  const slashCommands = useMemo(
+    () => commands.filter((c) => !c.id.startsWith("session:")),
+    [commands],
+  );
   const slashResults = useMemo(() => {
     if (!slashWanted) return [];
     if (token !== null) {
-      return rank(commands, token, { wordJumps: true }).slice(0, SLASH_RESULT_LIMIT);
+      return rank(slashCommands, token, { wordJumps: true }).slice(0, SLASH_RESULT_LIMIT);
     }
-    // A conversation's title is someone's sentence, not a command name: a
-    // slash-led message that began the same way would navigate away on Enter
-    // and lose the draft.
-    return commands
-      .filter(
-        (c) => !c.id.startsWith("session:") && phrase !== null && phraseNames(c.label, phrase),
-      )
+    return slashCommands
+      .filter((c) => phrase !== null && phraseNames(c.label, phrase))
       .slice(0, SLASH_RESULT_LIMIT);
-  }, [slashWanted, commands, token, phrase]);
+  }, [slashWanted, slashCommands, token, phrase]);
   const slashOpen = slashWanted && (token !== null || slashResults.length > 0);
 
   // The failure belongs to the menu that caused it. The composer outlives the

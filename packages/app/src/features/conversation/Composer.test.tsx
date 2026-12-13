@@ -601,7 +601,7 @@ describe("the composer's slash menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("sends a slash sentence that begins like a conversation's title", () => {
+  it("sends a slash line that begins like a conversation's title", () => {
     const open = vi.fn();
     const onSend = vi.fn();
     registry.commands = [command("session:abc", "Fix the login bug", open)];
@@ -621,6 +621,15 @@ describe("the composer's slash menu", () => {
     enter();
     expect(open).not.toHaveBeenCalled();
     expect(onSend).toHaveBeenCalledWith("/fix the login", []);
+
+    // One word too (found in desktop QA: "/notacommand" opened the
+    // conversation an earlier "/notacommand" message had started).
+    registry.commands = [command("session:def", "/tmp is full", open)];
+    type("/tmp");
+    expect(screen.queryByRole("option")).toBeNull();
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith("/tmp", []);
   });
 
   it("sends a slash token that matches nothing, rather than swallowing it", () => {
