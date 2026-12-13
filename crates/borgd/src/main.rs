@@ -97,6 +97,7 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
     if let Some(platform_home) = &platform_home {
         platform_home.bootstrap().await?;
     }
+    let booted_at = std::time::SystemTime::now();
 
     // Load config once here (for telemetry init) and thread it into the daemon
     // so it isn't re-decrypted from the DB a second time. Off by default;
@@ -141,7 +142,7 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
         let task = tokio::spawn({
             let platform_home = platform_home.clone();
             let stop = stop.clone();
-            async move { platform_home.keep_snapshots(stop).await }
+            async move { platform_home.keep_snapshots(booted_at, stop).await }
         });
         (stop, task)
     });
@@ -155,7 +156,14 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
 
     if let (Some(platform_home), Some((stop, task))) = (&platform_home, snapshots) {
         stop.cancel();
-        let _ = task.await;
+        // A daemon that wrote nothing since its last snapshot (one that failed
+        // to start, say) has nothing to upload, and must not replace a good
+        // snapshot with a copy of the same home.
+        let taken_at = task.await.unwrap_or(std::time::UNIX_EPOCH);
+        if !platform_home.changed_since(taken_at) {
+            tracing::info!("hosted: home unchanged since the last snapshot");
+            return outcome;
+        }
         match tokio::time::timeout(
             borgd::hosted::FINAL_SNAPSHOT_BUDGET,
             platform_home.snapshot(),

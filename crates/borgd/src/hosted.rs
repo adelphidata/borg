@@ -63,6 +63,15 @@ impl PlatformHome {
     /// reach its platform does not start with an empty home that its next
     /// snapshot would then overwrite.
     pub async fn bootstrap(&self) -> Result<()> {
+        let boot = self.boot().await?;
+        std::env::set_var(
+            crate::auth::kek_factory::PASSPHRASE_ENV,
+            &boot.kek_passphrase,
+        );
+        self.restore(boot.restore_url.as_deref()).await
+    }
+
+    async fn boot(&self) -> Result<Bootstrap> {
         let boot: Bootstrap = self
             .call("v1/agents/self/bootstrap")
             .await
@@ -70,24 +79,34 @@ impl PlatformHome {
         if boot.kek_passphrase.trim().is_empty() {
             bail!("hosted bootstrap: the platform sent an empty KEK passphrase");
         }
-        std::env::set_var(
-            crate::auth::kek_factory::PASSPHRASE_ENV,
-            &boot.kek_passphrase,
-        );
+        Ok(boot)
+    }
 
+    /// Restore the snapshot at `url` into the home, unless the home already
+    /// holds a database or there is no snapshot to restore.
+    async fn restore(&self, url: Option<&str>) -> Result<()> {
         if cortex::paths::db_path(&self.home).exists() {
             tracing::info!("hosted: home already present, keeping it");
             return Ok(());
         }
-        let Some(url) = boot.restore_url else {
+        let Some(url) = url else {
             tracing::info!("hosted: no snapshot yet, starting a new home");
             return Ok(());
         };
-        let bytes = transfer_client()
-            .get(&url)
+        let response = transfer_client()
+            .get(url)
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
+            .context("hosted restore: download the snapshot")?;
+        // The platform signs a restore address without asking the store
+        // first, so "nothing there yet" is the store's own 404. Any other
+        // failure, a 403 included, is not proof of an empty home.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            tracing::info!("hosted: the store holds no snapshot yet, starting a new home");
+            return Ok(());
+        }
+        let bytes = response
+            .error_for_status()
             .context("hosted restore: download the snapshot")?
             .bytes()
             .await
@@ -135,17 +154,21 @@ impl PlatformHome {
         Ok(())
     }
 
-    /// Snapshot the home whenever it has changed, until `stop`. A failed
-    /// snapshot is retried at the next tick, so one store outage costs one
-    /// interval of changes, not the session.
-    pub async fn keep_snapshots(&self, stop: CancellationToken) {
-        let mut taken_at = SystemTime::now();
+    /// Snapshot the home whenever it has changed since `taken_at`, until
+    /// `stop`; returns when the last snapshot it took started (or `taken_at`
+    /// when it took none). A failed snapshot is retried at the next tick, so
+    /// one store outage costs one interval of changes, not the session.
+    pub async fn keep_snapshots(
+        &self,
+        mut taken_at: SystemTime,
+        stop: CancellationToken,
+    ) -> SystemTime {
         let mut ticker = tokio::time::interval(self.platform.snapshot_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             tokio::select! {
-                () = stop.cancelled() => return,
+                () = stop.cancelled() => return taken_at,
                 _ = ticker.tick() => {}
             }
             if !changed_since(&self.home, taken_at) {
@@ -159,14 +182,23 @@ impl PlatformHome {
         }
     }
 
+    /// Whether the home has changed since `at`, so that a snapshot would
+    /// carry something new.
+    pub fn changed_since(&self, at: SystemTime) -> bool {
+        changed_since(&self.home, at)
+    }
+
     async fn call<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let token = tokio::fs::read_to_string(&self.platform.token_file)
             .await
             .with_context(|| format!("read {}", self.platform.token_file.display()))?;
         let url = format!("{}/{path}", self.platform.url);
+        // The platform attests the pod from this token itself, so it travels
+        // as evidence in the body, never as a credential header a proxy or
+        // log could take for a session token.
         let response = cortex::http::shared()
             .post(&url)
-            .bearer_auth(token.trim())
+            .json(&serde_json::json!({ "token": token.trim() }))
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -252,6 +284,108 @@ mod tests {
                 restore_url: None
             }
         );
+    }
+
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn home_on(server: &MockServer, home: &Path, token_file: &Path) -> PlatformHome {
+        PlatformHome {
+            platform: HostedPlatform {
+                url: server.uri(),
+                token_file: token_file.to_path_buf(),
+                snapshot_interval: Duration::from_secs(60),
+            },
+            home: home.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pod_token_is_evidence_in_the_body_and_an_empty_passphrase_is_refused() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "pod-token\n").unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/agents/self/bootstrap"))
+            .and(body_json(serde_json::json!({ "token": "pod-token" })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "kekPassphrase": "  ", "restoreUrl": null }),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let home = home_on(&server, dir.path(), &token);
+        let err = home.boot().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("empty KEK passphrase"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_refusal_stops_the_start() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "t").unwrap();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("not an agent"))
+            .mount(&server)
+            .await;
+        let err = home_on(&server, dir.path(), &token)
+            .boot()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn only_the_stores_404_means_there_is_no_snapshot_yet() {
+        let server = MockServer::start().await;
+        Mock::given(path("/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/denied"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let home_dir = dir.path().join("home");
+        let home = home_on(&server, &home_dir, &dir.path().join("token"));
+
+        home.restore(None).await.unwrap();
+        home.restore(Some(&format!("{}/missing", server.uri())))
+            .await
+            .unwrap();
+        assert!(!cortex::paths::db_path(&home_dir).exists());
+
+        let err = home
+            .restore(Some(&format!("{}/denied", server.uri())))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_home_that_already_has_its_database_is_not_restored_over() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_on(&server, dir.path(), &dir.path().join("token"));
+        std::fs::write(cortex::paths::db_path(dir.path()), b"live").unwrap();
+        // No mock is mounted: any request would answer 404 and pass silently,
+        // so the proof is that the database is untouched and nothing was asked.
+        home.restore(Some(&format!("{}/snapshot", server.uri())))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(cortex::paths::db_path(dir.path())).unwrap(),
+            b"live"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]
