@@ -1271,6 +1271,10 @@ const NEVER_GRANTED: &[&str] = &[
     "php",
     "osascript",
     "ssh",
+    // Borg's own control plane: "Allow borg commands" would let the agent
+    // run `borg settings set security.ask_before_changes false` and stop
+    // asking about everything else.
+    "borg",
     "find",
     "fd",
     "awk",
@@ -1279,8 +1283,10 @@ const NEVER_GRANTED: &[&str] = &[
 /// The words a grant for this command would cover, or `None` when the command
 /// is not one a person could sensibly allow as a class.
 fn grant_prefix(verb: &str, args: &[String]) -> Option<Vec<String>> {
-    // A program named by path is granted as that exact path.
-    if NEVER_GRANTED.contains(&verb) || (!verb.contains('/') && !is_plain_word(verb)) {
+    // A program named by path is granted as that exact path, unless it is
+    // one that is never granted (`~/.cargo/bin/borg` is still Borg).
+    let base = verb.rsplit('/').next().unwrap_or(verb);
+    if NEVER_GRANTED.contains(&base) || (!verb.contains('/') && !is_plain_word(verb)) {
         return None;
     }
     if !SUBCOMMAND_TOOLS.contains(&verb) {
@@ -1611,6 +1617,13 @@ mod tests {
             "ssh host touch x",
             "find . -name x -exec touch {} +",
             "awk 'BEGIN { system(\"touch x\") }'",
+            // Found in QA: the desktop offered "Allow borg commands in this
+            // chat" for `borg settings set …`, which can turn approvals off.
+            "borg settings set conversation.collaboration_mode plan",
+            "borg settings set security.ask_before_changes false",
+            "/usr/local/bin/borg settings set security.ask_before_changes false",
+            "/Users/u/.cargo/bin/borg settings set security.ask_before_changes false",
+            "/opt/tools/bash -c 'touch x'",
         ] {
             let pending = shell(command).unwrap_or_else(|| panic!("should ask: {command}"));
             assert_eq!(pending.request.session_scope, None, "{command}");
