@@ -547,6 +547,34 @@ describe("the composer's slash menu", () => {
     expect(undo).not.toHaveBeenCalled();
   });
 
+  it("offers the row again once a restored slash line is edited", () => {
+    // Found in desktop QA: the hold a restored draft puts on the menu outlived
+    // the first keystroke, so "/plan" restored and typed on to "/plan mode"
+    // was sent to the model as a message.
+    const plan = vi.fn();
+    const onSend = vi.fn();
+    registry.commands = [command("action:plan", "Plan mode", plan)];
+    sessionStorage.setItem(draftKeyFor("other"), "/plan");
+    render(
+      <Composer
+        busy={false}
+        draftKey={draftKeyFor("other")}
+        conversationKey="other"
+        onSend={onSend}
+        onSteer={noop}
+        onCancel={noop}
+      />,
+    );
+
+    expect(screen.queryByRole("listbox")).toBeNull();
+    type("/plan ");
+    type("/plan mode");
+    expect(screen.getByRole("option", { name: /Plan mode/ })).toBeTruthy();
+    enter();
+    expect(plan).toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("sends a slash sentence that begins like a conversation's title", () => {
     const open = vi.fn();
     const onSend = vi.fn();

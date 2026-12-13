@@ -115,6 +115,9 @@ export function Composer({
   // the draft before the second restore could read it, so a reload in dev
   // emptied the box.
   const [draft, setDraft] = useState(() => sessionStorage.getItem(draftKey) ?? "");
+  // The draft as it was restored on arrival. While the line is still exactly
+  // that, its `/` menu stays shut (see the restore effect below).
+  const [restoredLine, setRestoredLine] = useState<string | null>(() => sessionStorage.getItem(draftKey));
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   /** True once a transcript lands that Settings says to send right away. */
   const sendAfterDictation = useRef(false);
@@ -180,7 +183,10 @@ export function Composer({
     setDraft(restored === queuedRef.current?.text ? "" : restored);
     // A restored draft is not a keystroke. A stored `/new` that popped a menu
     // on session switch would put a command under Enter without anyone asking.
-    setSlashDismissed(slashQuery(restored) !== null || slashPhrase(restored) !== null);
+    // The hold lasts until the line is edited: unlike Escape, nobody turned
+    // the menu down, so the next keystroke asks for it again.
+    setSlashDismissed(false);
+    setRestoredLine(restored);
     // Same for `@`: a caret left over from the last conversation would sit at
     // an offset into text nobody has looked at yet, and a draft ending in a
     // half-typed path would open a menu on arrival.
@@ -225,7 +231,8 @@ export function Composer({
   const phrase = token === null ? slashPhrase(draft) : null;
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashCursor, setSlashCursor] = useState(0);
-  const slashWanted = (token !== null || phrase !== null) && !slashDismissed;
+  const slashWanted =
+    (token !== null || phrase !== null) && !slashDismissed && draft !== restoredLine;
 
   // A refusal applies to the slash line that earned it. Once the draft no
   // longer starts with `/` the next one is a fresh request, not a continuation
