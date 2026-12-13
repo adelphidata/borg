@@ -14,12 +14,18 @@ mod grpc_web;
 pub use grpc_web::GrpcWebSlot;
 
 use axum::Router;
+use cortex::managed::HostedSurface;
 
 use crate::DbOpener;
 
-/// Static SPA plus the token-gated `/grpc` mount.
-pub fn router(slot: GrpcWebSlot, db_open: DbOpener) -> Router {
-    assets::router().merge(grpc_web::router(slot, db_open))
+/// Static SPA plus the `/grpc` mount: gated on a client token, or for a
+/// hosted Borg on its owner.
+pub fn router(slot: GrpcWebSlot, db_open: DbOpener, hosted: Option<HostedSurface>) -> Router {
+    let gate = match hosted {
+        Some(hosted) => auth::Gate::Owner(hosted),
+        None => auth::Gate::ClientToken(db_open),
+    };
+    assets::router(gate.mode()).merge(grpc_web::router(slot, gate))
 }
 
 #[cfg(test)]
@@ -33,7 +39,7 @@ mod tests {
     fn test_router() -> Router {
         let db_open: DbOpener =
             std::sync::Arc::new(|| Box::pin(async { anyhow::bail!("no database in this test") }));
-        router(GrpcWebSlot::default(), db_open)
+        router(GrpcWebSlot::default(), db_open, None)
     }
 
     /// The composed router must serve BOTH browser surfaces: the SPA under

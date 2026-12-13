@@ -32,6 +32,16 @@ export function takeTokenFromHash(location: Location, history: History): string 
   return token;
 }
 
+/**
+ * True when whatever serves this page signed the person in already: a Borg an
+ * organization runs for someone, behind its own sign-in. The gateway marks
+ * `index.html` with `<meta name="borg-auth" content="proxy">` and checks the
+ * signed-in identity on every call itself, so there is no token to ask for.
+ */
+export function signedInByProxy(doc: Document = document): boolean {
+  return doc.querySelector('meta[name="borg-auth"]')?.getAttribute("content") === "proxy";
+}
+
 function initialToken(): string | null {
   const fromHash = takeTokenFromHash(window.location, window.history);
   if (fromHash) {
@@ -42,10 +52,11 @@ function initialToken(): string | null {
 }
 
 export function TokenGate({ children }: { children: ReactNode }) {
-  const [token, setToken] = useState(initialToken);
+  const [byProxy] = useState(() => signedInByProxy());
+  const [token, setToken] = useState(() => (byProxy ? null : initialToken()));
   const [draft, setDraft] = useState("");
 
-  if (token) return <>{children}</>;
+  if (byProxy || token) return <>{children}</>;
 
   const save = () => {
     const value = draft.trim();

@@ -7,8 +7,6 @@ use axum::routing::any;
 use axum::Router;
 use tower::ServiceExt as _;
 
-use crate::DbOpener;
-
 /// Late-bound holder for borgd's gRPC-Web router.
 ///
 /// The gateway starts before borgd finishes constructing its tonic services
@@ -28,13 +26,13 @@ impl GrpcWebSlot {
     }
 }
 
-/// Mounts gRPC-Web at `/grpc/*`, gated on a client token.
-pub fn router(slot: GrpcWebSlot, db_open: DbOpener) -> Router {
+/// Mounts gRPC-Web at `/grpc/*` behind `gate`.
+pub fn router(slot: GrpcWebSlot, gate: super::auth::Gate) -> Router {
     Router::new()
         .route("/grpc/{*rest}", any(dispatch))
         .layer(axum::middleware::from_fn_with_state(
-            db_open,
-            super::auth::require_client_token,
+            gate,
+            super::auth::require_gate,
         ))
         .with_state(slot)
 }

@@ -91,6 +91,13 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
     std::env::set_var("BORG_HOME", &home);
     load_env_file(&home);
 
+    // A hosted Borg's home lives on its platform: restore it before anything
+    // opens the database, which would otherwise create an empty one.
+    let platform_home = borgd::hosted::PlatformHome::from_managed(&home)?;
+    if let Some(platform_home) = &platform_home {
+        platform_home.bootstrap().await?;
+    }
+
     // Load config once here (for telemetry init) and thread it into the daemon
     // so it isn't re-decrypted from the DB a second time. Off by default;
     // `telemetry.{tracing,metrics,logs}_enabled` opt in. The guard must outlive
@@ -129,12 +136,15 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
 
     tracing::info!(borg_home = %home.display(), "starting borgd");
 
-    daemon::run(daemon::Config {
+    let daemon = daemon::run(daemon::Config {
         borg_home: home,
         listen_tcp: args.listen,
         core_config,
-    })
-    .await
+    });
+    match platform_home {
+        Some(platform_home) => platform_home.around(daemon).await,
+        None => daemon.await,
+    }
 }
 
 #[cfg(test)]

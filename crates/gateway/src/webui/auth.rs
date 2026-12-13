@@ -3,8 +3,48 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cortex::auth::tokens;
+use cortex::managed::HostedSurface;
 
 use crate::DbOpener;
+
+/// What the browser surface asks of a request.
+#[derive(Clone)]
+pub enum Gate {
+    /// A client token with the `webui` scope.
+    ClientToken(DbOpener),
+    /// A hosted Borg: the owner header must name the owner. Whatever fronts
+    /// this Borg authenticated the person and set the header; nothing else
+    /// can reach it.
+    Owner(HostedSurface),
+}
+
+impl Gate {
+    /// How the SPA signs in under this gate, as `index.html` tells it.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Gate::ClientToken(_) => "token",
+            Gate::Owner(_) => "proxy",
+        }
+    }
+}
+
+/// Apply `gate` to a gRPC-Web request.
+pub async fn require_gate(State(gate): State<Gate>, request: Request, next: Next) -> Response {
+    match gate {
+        Gate::ClientToken(db_open) => require_client_token(State(db_open), request, next).await,
+        Gate::Owner(hosted) => {
+            let owner = request
+                .headers()
+                .get(hosted.owner_header.as_str())
+                .and_then(|value| value.to_str().ok());
+            if hosted.is_owner(owner) {
+                next.run(request).await
+            } else {
+                permission_denied("this Borg belongs to someone else")
+            }
+        }
+    }
+}
 
 /// Bearer-token gate for the browser's gRPC-Web mount.
 ///
@@ -125,12 +165,23 @@ mod tests {
     }
 }
 
-/// 401 carrying `grpc-status: 16`, so gRPC-Web clients surface a real
-/// UNAUTHENTICATED error instead of an opaque transport failure.
+/// 403 carrying `grpc-status: 7`: a signed-in person who is not this
+/// Borg's owner.
+fn permission_denied(message: &str) -> Response {
+    grpc_refusal(StatusCode::FORBIDDEN, "7", "permission denied", message)
+}
+
+/// 401 carrying `grpc-status: 16`.
 fn unauthenticated(message: &str) -> Response {
+    grpc_refusal(StatusCode::UNAUTHORIZED, "16", "unauthenticated", message)
+}
+
+/// A refusal that carries its gRPC status in the headers, so gRPC-Web
+/// clients surface the real error instead of an opaque transport failure.
+fn grpc_refusal(status: StatusCode, code: &str, label: &str, message: &str) -> Response {
     (
-        StatusCode::UNAUTHORIZED,
-        [("grpc-status", "16"), ("grpc-message", "unauthenticated")],
+        status,
+        [("grpc-status", code), ("grpc-message", label)],
         message.to_owned(),
     )
         .into_response()

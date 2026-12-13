@@ -131,6 +131,7 @@ define_settings! {
         "security.output_redaction" => security.output_redaction, parsed(bool);
         "security.max_shell_output_bytes" => security.max_shell_output_bytes, parsed(usize);
         "security.scheduled_command_sandbox" => security.scheduled_command_sandbox, parsed(bool);
+        "security.host_commands" => security.host_commands, parsed(bool);
         "security.emergency_paused" => security.emergency_paused, parsed(bool);
         "security.allow_instruction_writes" => security.allow_instruction_writes, parsed(bool);
         "security.ask_before_changes" => security.ask_before_changes, parsed(bool);
@@ -1112,6 +1113,7 @@ define_settings! {
         "security.output_redaction" => "Output redaction", Bool, "Security";
         "security.max_shell_output_bytes" => "Shell output cap (bytes)", Uint, "Security";
         "security.scheduled_command_sandbox" => "Sandbox scheduled commands", Bool, "Security";
+        "security.host_commands" => "Allow commands on this computer", Bool, "Security";
         "security.emergency_paused" => "Emergency pause (halt new work)", Bool, "Security";
         "security.verifier" => "mTLS verifier", Select, "Security";
 

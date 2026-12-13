@@ -216,6 +216,109 @@ pub async fn create_backup(
     Ok(dest)
 }
 
+/// A digest of what a backup holds rather than of how it was written: every
+/// file's archive path and bytes, sorted by path, without the archive's own
+/// timestamps, and with the database's daemon lock left out.
+///
+/// The lock says which process runs the home and that it is alive: a running
+/// daemon restamps it every minute and a restarted one takes it over. Two
+/// backups of a home where nothing else happened therefore differ byte for
+/// byte but have the same fingerprint. That is what lets a hosted daemon skip
+/// an upload that would carry nothing new.
+pub async fn content_fingerprint(file: &Path) -> Result<String> {
+    let tmp = tempfile::tempdir().context("fingerprint: tempdir")?;
+    let (_, body_tar) = extract_outer(file, tmp.path())?;
+    let db_copy = tmp.path().join("fingerprint.db");
+    // Each file is hashed as it streams out of the archive, so a large home
+    // costs one read buffer, not the whole home in memory.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let f = fs::File::open(&body_tar).context("fingerprint: open body.tar")?;
+        let mut archive = tar::Archive::new(BufReader::new(f));
+        for entry in archive.entries().context("fingerprint: read body.tar")? {
+            let mut entry = entry.context("fingerprint: read entry")?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .context("fingerprint: entry path")?
+                .to_string_lossy()
+                .into_owned();
+            if path == FINGERPRINT_DB_PATH {
+                let mut out = fs::File::create(&db_copy).context("fingerprint: stage database")?;
+                io::copy(&mut entry, &mut out).context("fingerprint: stage database")?;
+                continue;
+            }
+            let digest = digest_reader(&mut entry).context("fingerprint: read entry")?;
+            files.push((path, digest));
+        }
+    }
+    if db_copy.exists() {
+        drop_daemon_lock(&db_copy).await?;
+        let mut f = fs::File::open(&db_copy).context("fingerprint: read database")?;
+        let digest = digest_reader(&mut f).context("fingerprint: read database")?;
+        files.push((FINGERPRINT_DB_PATH.to_string(), digest));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut sha = Sha256::new();
+    for (path, digest) in &files {
+        // Length-prefixed, so no two different file sets hash alike.
+        sha.update((path.len() as u64).to_be_bytes());
+        sha.update(path.as_bytes());
+        sha.update(digest);
+    }
+    Ok(hex_encode(&sha.finalize()))
+}
+
+/// The database's path inside a backup body.
+const FINGERPRINT_DB_PATH: &str = "borg_home/borg.db";
+
+/// SHA-256 of everything `reader` yields, read in fixed-size chunks.
+fn digest_reader(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(sha.finalize().to_vec());
+        }
+        sha.update(&buf[..n]);
+    }
+}
+
+/// Drop the daemon lock from a database copy (never the live one) and
+/// rebuild the file, so the bytes left say nothing of which process held it.
+async fn drop_daemon_lock(copy: &Path) -> Result<()> {
+    let db = libsql::Builder::new_local(copy.to_string_lossy().as_ref())
+        .build()
+        .await
+        .context("fingerprint: open database copy")?;
+    let conn = db.connect().context("fingerprint: connect")?;
+    let has_lock = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'daemon_lock'",
+            (),
+        )
+        .await
+        .context("fingerprint: look for daemon_lock")?
+        .next()
+        .await
+        .context("fingerprint: look for daemon_lock")?
+        .is_some();
+    if has_lock {
+        conn.execute("DELETE FROM daemon_lock", ())
+            .await
+            .context("fingerprint: drop the daemon lock")?;
+        // A deleted row's bytes stay in its page; a rebuild leaves only what
+        // the tables hold.
+        conn.execute("VACUUM", ())
+            .await
+            .context("fingerprint: rebuild the database copy")?;
+    }
+    Ok(())
+}
+
 /// Verify a `tar.zst` produced by [`create_backup`]. Extracts to a temp
 /// directory, confirms the SHA-256 of the inner tar matches the manifest,
 /// opens the embedded SQLite, runs `verify_audit_chain`, and reports the
@@ -886,6 +989,55 @@ mod tests {
         assert_eq!(report.manifest.schema_version, 47);
         assert_eq!(report.audit_outcome, AuditChainOutcome::Ok);
         assert_eq!(report.messages_count, 2);
+    }
+
+    /// The daemon stamps its lock every minute and a restart takes it over; a
+    /// hosted daemon must not ship a whole new snapshot for either. A real
+    /// change, a file or a row, must still change the fingerprint.
+    #[tokio::test]
+    async fn the_fingerprint_ignores_the_daemon_lock_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("borg_home");
+        fs::create_dir_all(&home).unwrap();
+        let db = Database::open_at(&home.join("borg.db")).await.unwrap();
+        assert!(db.acquire_daemon_lock(4242, 1_000).await.unwrap());
+        fs::write(home.join("hooks.json"), b"{}").unwrap();
+        let fingerprint = |n: &str| {
+            let (home, out) = (home.clone(), tmp.path().join(n));
+            async move {
+                let file = create_backup(&home, &out, 47).await.expect("create");
+                content_fingerprint(&file).await.expect("fingerprint")
+            }
+        };
+
+        let first = fingerprint("a").await;
+        // A second later: new archive timestamps, a new heartbeat, nothing else.
+        assert!(db.refresh_daemon_lock(4242, 1_060).await.unwrap());
+        assert_eq!(fingerprint("b").await, first, "a heartbeat is not a change");
+
+        db.conn()
+            .execute(
+                "INSERT INTO messages (session_id, role, content, created_at)
+                 VALUES ('s', 'user', 'hi', 1)",
+                (),
+            )
+            .await
+            .unwrap();
+        let with_row = fingerprint("c").await;
+        assert_ne!(with_row, first, "a new row is a change");
+
+        fs::write(home.join("hooks.json"), b"{\"a\":1}").unwrap();
+        let with_file = fingerprint("d").await;
+        assert_ne!(with_file, with_row, "a changed file is a change");
+
+        // A restart: another process takes the lock over, nothing else.
+        db.release_daemon_lock(4242).await.unwrap();
+        assert!(db.acquire_daemon_lock(77, 1_100).await.unwrap());
+        assert_eq!(
+            fingerprint("e").await,
+            with_file,
+            "a new lock owner is not a change"
+        );
     }
 
     #[tokio::test]

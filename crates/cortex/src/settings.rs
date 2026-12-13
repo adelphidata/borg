@@ -1,4 +1,4 @@
-//! Settings resolution layer: DB → compiled defaults.
+//! Settings resolution layer: managed → DB → compiled defaults.
 
 use anyhow::{Context, Result};
 
@@ -10,6 +10,8 @@ use crate::db::Database;
 pub enum SettingSource {
     Default,
     Database,
+    /// Fixed by the organization running this Borg ([`crate::managed`]).
+    Managed,
 }
 
 impl std::fmt::Display for SettingSource {
@@ -17,6 +19,7 @@ impl std::fmt::Display for SettingSource {
         match self {
             SettingSource::Default => write!(f, "default"),
             SettingSource::Database => write!(f, "db"),
+            SettingSource::Managed => write!(f, "managed"),
         }
     }
 }
@@ -250,6 +253,9 @@ impl SettingsResolver {
         // Validate by applying to a throwaway config
         let mut scratch = Config::default();
         let confirmation = scratch.apply_setting(key, value)?;
+        // Before any cascade: a refused provider write must not clear the
+        // endpoint on its way to being refused.
+        self.db.check_managed_write(key, Some(value))?;
         if crate::heartbeat_task::is_schedule_key(key) {
             crate::heartbeat_task::validate_schedule_setting(key, value)?;
         }
@@ -290,6 +296,7 @@ impl SettingsResolver {
         let defaults = Config::default();
         let default_value = config_value_for_key(&defaults, key)
             .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))?;
+        self.db.check_managed_write(key, Some(&default_value))?;
         let prev = self.read_prior(key).await?;
         if key == PROVIDER_KEY {
             self.reset_route_on_provider_change(prev.as_deref(), &default_value)
@@ -366,6 +373,15 @@ impl SettingsResolver {
             (API_KEY_ENV_KEY, key_env),
         ];
         for (key, target) in targets {
+            // A route key the organization fixed is not the old provider's
+            // leftover: it stays, and the provider change goes ahead.
+            if self
+                .db
+                .managed_settings()
+                .is_some_and(|m| m.is_managed(key))
+            {
+                continue;
+            }
             let Some(stale) = self.db.get_setting(key).await? else {
                 continue;
             };
@@ -618,6 +634,9 @@ impl SettingsResolver {
         let default_value = config_value_for_key(&defaults, key)
             .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))?;
 
+        if let Some(value) = self.db.managed_settings().and_then(|m| m.get(key)) {
+            return Ok((value.to_string(), SettingSource::Managed));
+        }
         if let Some(db_value) = self.db.get_setting(key).await? {
             let source = if db_value == default_value {
                 SettingSource::Default
@@ -707,6 +726,65 @@ mod tests {
     async fn test_resolver() -> SettingsResolver {
         let db = Database::test_db().await;
         SettingsResolver::new(db)
+    }
+
+    async fn managed_resolver(json: &str) -> SettingsResolver {
+        let managed = crate::managed::ManagedSettings::from_json(json, None).unwrap();
+        SettingsResolver::new(Database::test_db().await.with_managed(managed))
+    }
+
+    #[tokio::test]
+    async fn a_managed_setting_resolves_reports_managed_and_refuses_changes() {
+        let resolver = managed_resolver(
+            r#"{"version":1,"settings":{"browser.enabled":false,"tools.policy.profile":"minimal"}}"#,
+        )
+        .await;
+        let config = resolver.resolve().await.unwrap();
+        assert!(!config.browser.enabled);
+        assert_eq!(config.tools.policy.profile, "minimal");
+        assert_eq!(
+            resolver.get_with_source("browser.enabled").await.unwrap(),
+            ("false".to_string(), SettingSource::Managed)
+        );
+        let refused = resolver.set("browser.enabled", "true").await.unwrap_err();
+        assert!(refused
+            .downcast_ref::<crate::managed::ManagedSettingRefused>()
+            .is_some());
+        assert!(resolver.unset("browser.enabled").await.is_err());
+        // The managed value itself is an accepted no-op.
+        resolver.set("browser.enabled", "false").await.unwrap();
+        assert!(!resolver.resolve().await.unwrap().browser.enabled);
+    }
+
+    #[tokio::test]
+    async fn a_refused_provider_write_leaves_the_endpoint_alone() {
+        let resolver =
+            managed_resolver(r#"{"version":1,"settings":{"provider":"anthropic"}}"#).await;
+        resolver
+            .set("llm.base_url", "https://gateway.example/v1/messages")
+            .await
+            .unwrap();
+        assert!(resolver.set("provider", "openai").await.is_err());
+        assert_eq!(
+            resolver.resolve().await.unwrap().llm.base_url.as_deref(),
+            Some("https://gateway.example/v1/messages")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_managed_endpoint_does_not_block_a_provider_change() {
+        let resolver = managed_resolver(
+            r#"{"version":1,"settings":{"llm.base_url":"https://gateway.example/v1/messages"}}"#,
+        )
+        .await;
+        resolver.set("provider", "anthropic").await.unwrap();
+        resolver.set("provider", "openai").await.unwrap();
+        let config = resolver.resolve().await.unwrap();
+        assert_eq!(config.llm.provider.as_deref(), Some("openai"));
+        assert_eq!(
+            config.llm.base_url.as_deref(),
+            Some("https://gateway.example/v1/messages")
+        );
     }
 
     async fn heartbeat_expr(resolver: &SettingsResolver) -> String {

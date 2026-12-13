@@ -58,7 +58,33 @@ impl Database {
         Ok(row.get::<i64>(0)?)
     }
 
+    /// The managed settings this handle enforces, if any ([`crate::managed`]).
+    pub fn managed_settings(&self) -> Option<&crate::managed::ManagedSettings> {
+        self.managed.as_deref()
+    }
+
+    /// Enforce `managed` on this handle in place of the process's own.
+    #[cfg(test)]
+    pub(crate) fn with_managed(mut self, managed: crate::managed::ManagedSettings) -> Self {
+        self.managed = Some(std::sync::Arc::new(managed));
+        self
+    }
+
+    /// Refuse a write of `value` (`None`: a delete) to a managed key that
+    /// would change it.
+    pub(crate) fn check_managed_write(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match &self.managed {
+            Some(managed) => Ok(managed.check_write(key, value)?),
+            None => Ok(()),
+        }
+    }
+
+    /// The value of `key`: the managed value when `key` is managed, else the
+    /// stored row.
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        if let Some(value) = self.managed.as_ref().and_then(|m| m.get(key)) {
+            return Ok(Some(value.to_string()));
+        }
         let mut rows = self
             .conn
             .query("SELECT value FROM settings WHERE key = ?1", params!(key))
@@ -69,7 +95,12 @@ impl Database {
         }
     }
 
+    /// Store `value` for `key`. A managed key accepts only its managed
+    /// value, which it already reads as, so that write is not stored.
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        if let Some(managed) = self.managed.as_ref().filter(|m| m.is_managed(key)) {
+            return Ok(managed.check_write(key, Some(value))?);
+        }
         let now = chrono::Utc::now().timestamp();
         self.conn
             .execute(
@@ -81,7 +112,9 @@ impl Database {
         Ok(())
     }
 
+    /// Delete the row of `key`. Refused for a managed key.
     pub async fn delete_setting(&self, key: &str) -> Result<bool> {
+        self.check_managed_write(key, None)?;
         let count = self
             .conn
             .execute("DELETE FROM settings WHERE key = ?1", params!(key))
@@ -89,7 +122,16 @@ impl Database {
         Ok(count > 0)
     }
 
+    /// Every setting row, with managed values in place of stored ones.
     pub async fn list_settings(&self) -> Result<Vec<(String, String, i64)>> {
+        let rows = self.list_stored_settings().await?;
+        Ok(match &self.managed {
+            Some(managed) => managed.overlay(rows),
+            None => rows,
+        })
+    }
+
+    async fn list_stored_settings(&self) -> Result<Vec<(String, String, i64)>> {
         let stmt = self
             .conn
             .prepare("SELECT key, value, updated_at FROM settings ORDER BY key")
@@ -270,6 +312,65 @@ mod tests {
         assert_eq!(
             v0, v1,
             "data_version must be stable across reads on same connection: {v0} vs {v1}"
+        );
+    }
+
+    fn managed(json: &str) -> crate::managed::ManagedSettings {
+        crate::managed::ManagedSettings::from_json(json, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_managed_key_reads_its_managed_value_over_the_row() {
+        let db = Database::test_db().await;
+        db.set_setting("browser.enabled", "true").await.unwrap();
+        let db = db.with_managed(managed(
+            r#"{"version":1,"settings":{"browser.enabled":false}}"#,
+        ));
+        assert_eq!(
+            db.get_setting("browser.enabled").await.unwrap().as_deref(),
+            Some("false")
+        );
+        let listed = db.list_settings().await.unwrap();
+        let row = listed
+            .iter()
+            .find(|(k, _, _)| k == "browser.enabled")
+            .unwrap();
+        assert_eq!(row.1, "false");
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|(k, _, _)| k == "browser.enabled")
+                .count(),
+            1,
+            "a managed key is listed once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_that_changes_a_managed_key_is_refused_and_stores_nothing() {
+        let db = Database::test_db().await.with_managed(managed(
+            r#"{"version":1,"settings":{"browser.enabled":false}}"#,
+        ));
+        let err = db.set_setting("browser.enabled", "true").await.unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::managed::ManagedSettingRefused>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(db.delete_setting("browser.enabled").await.is_err());
+        // Writing the managed value back is accepted and is not stored.
+        db.set_setting("browser.enabled", "false").await.unwrap();
+        let stored = db.list_stored_settings().await.unwrap();
+        let row = stored
+            .iter()
+            .find(|(k, _, _)| k == "browser.enabled")
+            .unwrap();
+        assert_eq!(row.1, "true", "the seeded default row is untouched");
+        // Other keys are unaffected.
+        db.set_setting("web.enabled", "false").await.unwrap();
+        assert_eq!(
+            db.get_setting("web.enabled").await.unwrap().as_deref(),
+            Some("false")
         );
     }
 }

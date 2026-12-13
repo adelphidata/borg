@@ -311,7 +311,7 @@ async fn manage_tasks_create(args: &serde_json::Value, config: &Config) -> Resul
     // of persisting a task that fails unattended hours later — the same
     // contract `manage_cron_create` has.
     if let Some(ref cmd) = pre_run_command {
-        if let Err(denial) = tasks::check_scheduled_command(cmd, &config.policy) {
+        if let Err(denial) = tasks::check_scheduled_command(cmd, config) {
             tasks::audit_scheduled_denial(cmd, denial).await;
             return Ok(format!("Error: pre_run_command — {}", denial.message()));
         }
@@ -811,7 +811,7 @@ async fn manage_cron_create(args: &serde_json::Value, config: &Config) -> Result
     // runner remains the boundary (rows are mutable afterwards, and tasks
     // already on disk predate this check) — this exists so the model learns
     // immediately instead of persisting a task that fails unattended later.
-    if let Err(denial) = tasks::check_scheduled_command(&command, &config.policy) {
+    if let Err(denial) = tasks::check_scheduled_command(&command, config) {
         tasks::audit_scheduled_denial(&command, denial).await;
         return Ok(format!("Error: {}", denial.message()));
     }

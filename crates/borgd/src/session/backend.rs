@@ -469,7 +469,9 @@ impl AgentBackend {
             Ok(h) => agent.hook_registry_mut().register(Box::new(h)),
             Err(e) => tracing::warn!(error = %e, "budget hook unavailable"),
         }
-        for hook in cortex::hooks::ScriptHook::load_all(agent.config().hooks.enabled) {
+        // A hook is a shell command: none runs where host commands are off.
+        let hooks_run = agent.config().hooks.enabled && agent.config().security.host_commands;
+        for hook in cortex::hooks::ScriptHook::load_all(hooks_run) {
             agent.hook_registry_mut().register(Box::new(hook));
         }
         // Outbound signed webhooks (webhooks.endpoints). None when unconfigured;
@@ -952,6 +954,16 @@ impl SessionBackend for AgentBackend {
         if !config.ui.shell_mode_enabled {
             return Ok(ExecShellOutcome {
                 output: "Shell mode is disabled (set `ui.shell_mode_enabled` to true).".to_string(),
+                exit_code: -1,
+                denied: true,
+            });
+        }
+        if !config.security.host_commands {
+            return Ok(ExecShellOutcome {
+                output: format!(
+                    "Shell mode is off: {}.",
+                    cortex::config::security::HOST_COMMANDS_OFF
+                ),
                 exit_code: -1,
                 denied: true,
             });

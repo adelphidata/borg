@@ -65,6 +65,9 @@ base64 = { workspace = true }
 mdns-sd = "0.22"
 hostname = "0.4"
 which = { workspace = true }
+# A hosted Borg's snapshots: transfers to presigned store URLs, staged on disk.
+reqwest = { workspace = true }
+tempfile = { workspace = true }
 
 # Meeting detection reads which apps hold the microphone from CoreAudio's
 # process objects. Pre-generated bindings (no bindgen), already in the lock
@@ -85,9 +88,7 @@ test-support = []
 phase9-tests-disabled = []
 
 [dev-dependencies]
-tempfile = { workspace = true }
 libsql = { workspace = true }
-reqwest = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
