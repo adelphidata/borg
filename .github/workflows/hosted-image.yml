@@ -66,6 +66,16 @@ jobs:
           docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
             "$IMAGE:$GITHUB_SHA" --version
 
+      # The gate a hosting platform applies when it copies the image in
+      # (adelphi-helm-charts mirror-image.yaml): a fixable CRITICAL or HIGH
+      # refuses it. Failing here names the problem on the commit that made it.
+      - uses: anchore/scan-action/download-grype@v6
+        id: grype
+      - name: Vulnerability gate
+        run: |
+          "${{ steps.grype.outputs.cmd }}" "docker:$IMAGE:$GITHUB_SHA" \
+            --only-fixed --fail-on high -o table
+
       - name: Publish
         if: github.event_name == 'push'
         env:
