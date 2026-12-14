@@ -26,7 +26,11 @@ desktop app, and nothing is installed. This page is the contract between
   `run_shell`, the `!` shell mode, scheduled `command` tasks, every
   `pre_run_command`, goal gates, agent-written scripts, `hooks.json` hooks and
   stdio MCP servers. Every action goes through the organization's gateway as
-  an MCP tool.
+  an MCP tool, or runs in the Borg's sandbox.
+- **Code runs in a sandbox, not beside the key.** When the platform gives the
+  Borg a sandbox, `run_shell`, `read_file`, `list_dir` and `apply_patch` run
+  there, and `publish_file` hands a file from it to the person as a link. See
+  [The sandbox](#the-sandbox).
 - **Its home lives on the platform.** The pod's disk is a cache. At start the
   Borg restores its latest snapshot; while it runs it uploads a new snapshot
   when its home's content has changed, and once more when it stops.
@@ -42,7 +46,7 @@ signs it there.
 
 | | |
 | --- | --- |
-| Process | `/usr/local/bin/borgd`, as uid 65532 |
+| Process | `/usr/local/bin/borgd`, as uid 65532. The same image is the sandbox under `/usr/local/bin/borg-sandboxd` |
 | Root filesystem | read-only |
 | Volumes | `/data` (the home is `/data/home`), `/tmp` |
 | Port | `7842`, plain HTTP inside the pod; the mesh carries TLS |
@@ -57,6 +61,7 @@ Two environment variables, and no secret in either:
 | --- | --- |
 | `BORG_MANAGED_CONFIG` | Path to the managed config, one file shared by every hosted Borg of a class |
 | `BORG_HOSTED_OWNER` | The owner's identity: the value the platform puts in the owner header |
+| `BORG_SANDBOX_URL` | Optional. Where this Borg's sandbox answers. The token that opens it comes from the bootstrap call |
 
 The managed config:
 
@@ -79,7 +84,13 @@ The managed config:
     "provider": "custom",
     "model": "claude-sonnet-5-5",
     "llm.base_url": "http://adelphi-gateway.adelphi-platform.svc.cluster.local:8000/v1/chat/completions",
-    "tools.policy.profile": "minimal",
+    "gateway.public_url": "https://agent.example.com",
+    "tools.policy.profile": "coding",
+    "tools.policy.allow": [
+      "group:memory", "group:discovery",
+      "run_shell", "read_file", "list_dir", "apply_patch", "publish_file"
+    ],
+    "security.ask_before_changes": false,
     "ui.shell_mode_enabled": false,
     "browser.enabled": false,
     "web.enabled": false,
@@ -87,6 +98,14 @@ The managed config:
   }
 }
 ```
+
+The tool policy offers memory, discovery and the five sandbox tools, and
+nothing else from the catalog. `security.host_commands` stays `false`: the
+four file and shell tools are sent to the sandbox before that gate is asked,
+and with no sandbox they are refused as before. `security.ask_before_changes`
+is off because the sandbox is the boundary: a command there cannot reach the
+Borg's key, its home or the network. `gateway.public_url` is the address
+people reach the Borg at, and is what published links start with.
 
 Every key in `settings` is a registry setting, and every value passes the
 same validation a write does: an unknown key or a bad value stops the start.
@@ -104,8 +123,11 @@ token file is read again for every call, because the kubelet rotates it.
 `POST /v1/agents/self/bootstrap`, once at start, before the database is opened:
 
 ```json
-{ "kekPassphrase": "…", "restoreUrl": "https://…presigned GET…" }
+{ "kekPassphrase": "…", "restoreUrl": "https://…presigned GET…", "sandboxToken": "…" }
 ```
+
+`sandboxToken` is present when the platform runs a sandbox for this Borg, and
+then `BORG_SANDBOX_URL` must be set. It is kept in memory only.
 
 `restoreUrl` is `null` before the first snapshot. The passphrase unlocks the
 Borg's file KEK. The platform derives it, so it survives the pod and is never
@@ -130,6 +152,60 @@ the store nothing.
 The snapshot is the same archive `borg backup create` writes, and
 `borg backup verify` checks it. It moves straight between the pod and the
 object store, so the Borg holds no store credential.
+
+## The sandbox
+
+`borg-sandboxd` is a second process from the same image, run by the platform
+in a pod of its own for each Borg. It holds nothing of the Borg's: no home, no
+key, no platform token, no model access.
+
+| | |
+| --- | --- |
+| Process | `/usr/local/bin/borg-sandboxd`, as uid 65532, read-only root |
+| Volumes | `/workspace` (where files and commands live), `/tmp` |
+| Port | `7843` (`BORG_SANDBOX_ADDR` to change it) |
+| Probe | `GET /healthz` |
+| Environment | `BORG_SANDBOX_TOKEN_SHA384`: the hex SHA-384 of the token its Borg holds. It does not start without it. `BORG_SANDBOX_WORKSPACE` defaults to `/workspace` |
+| Installed | `python3` (numpy, pandas, matplotlib, reportlab, openpyxl, python-docx, pillow, jinja2, markdown), `node`, `git`, `jq`, `zip`, `sqlite3` |
+
+It serves `POST /v1/tool` (one tool call, name and arguments as the model
+gave them) and `GET /v1/file?path=` (one file, for publishing), both only to
+`Authorization: Bearer <token>`. The platform should give it no network
+egress; the tool description tells the model that installs and downloads
+fail, and what is already installed.
+
+A sandbox that cannot be reached is reported to the model as a tool result,
+so a conversation carries on while it starts.
+
+## Published files
+
+`publish_file` copies one file (25 MB at most) out of the sandbox into the
+Borg's home, so it is in the next snapshot and survives the pod, and returns
+`<gateway.public_url>/s/<owner>/<id>/<name>`. The id is 128 random bits.
+The owner and the id are written in letters only, each byte as two of `a` to
+`p` (high half first), so the owner `0a1f` is `dagbdbgg`: the link reaches
+the user through the model, and a redactor between the two that takes ten
+digits for a phone number would otherwise cut a hole in it. A platform that
+routes by the owner segment reads it back the same way.
+Published files are kept up to 500 MB together; past that the oldest are
+removed, and their links stop working.
+
+`GET /s/<owner>/<id>/<name>` is served when the owner header names the owner,
+or when the platform names a signed-in visitor in `x-agent-visitor`. A
+platform that sets `x-agent-visitor` must strip it from what clients send,
+must never send it together with the owner header, and should forward only
+`GET` and `HEAD`. A Borg that is not hosted serves these links to its own
+machine only.
+
+A published web page is served with `Content-Security-Policy: sandbox
+allow-scripts …` and without `allow-same-origin`, so it runs in an origin of
+its own: it cannot call `/grpc` as the person looking at it, and it cannot
+read the UI's storage. `/grpc` also refuses a call the browser marks
+`Origin: null` or `Sec-Fetch-Site: cross-site`, so the platform should pass
+both headers through. Pages get an in-memory stand-in for `localStorage`,
+`sessionStorage` and `document.cookie`, which would otherwise throw. HTML,
+plain text and images (not SVG) open in the browser; every other type is a
+download. A page must be one self-contained HTML file.
 
 ## The browser surface
 

@@ -280,6 +280,44 @@ mod tests {
         assert_eq!(filtered[0].function.name, "write_memory");
     }
 
+    /// The policy `docs/hosted.md` gives a hosted Borg with a sandbox.
+    #[test]
+    fn the_hosted_policy_offers_the_sandbox_tools_and_nothing_else_that_acts() {
+        let mut policy = default_policy();
+        policy.profile = "coding".to_string();
+        policy.allow = [
+            "group:memory",
+            "group:discovery",
+            "run_shell",
+            "read_file",
+            "list_dir",
+            "apply_patch",
+            "publish_file",
+        ]
+        .map(String::from)
+        .to_vec();
+        for offered in [
+            "run_shell",
+            "read_file",
+            "list_dir",
+            "apply_patch",
+            "publish_file",
+            "write_memory",
+            "memory_search",
+        ] {
+            assert!(is_permitted(offered, &policy, false), "{offered}");
+        }
+        for withheld in [
+            "browser",
+            "web_fetch",
+            "web_search",
+            "schedule",
+            "generate_image",
+        ] {
+            assert!(!is_permitted(withheld, &policy, false), "{withheld}");
+        }
+    }
+
     #[test]
     fn expand_entry_group_reference() {
         let expanded = expand_entry("group:memory");

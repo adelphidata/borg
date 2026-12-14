@@ -42,6 +42,7 @@ pub mod pki_grpc;
 /// Daemon tokio runtime construction — enlarged worker stack so the agent
 /// loop's poll chain cannot overflow and abort the process.
 pub mod runtime;
+pub mod sandbox_server;
 pub mod scheduler;
 pub mod session;
 pub mod session_activity;
