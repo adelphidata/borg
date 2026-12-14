@@ -35,6 +35,7 @@ export type FailureLayer =
   | "rate-limit"
   | "billing"
   | "auth"
+  | "policy"
   | "model"
   | "connection"
   | "unknown";
@@ -163,6 +164,19 @@ const RULES: readonly Rule[] = [
       "Your network or region was blocked by the provider. Try another network, or switch provider in Settings.",
     retryable: false,
     settings: true,
+  },
+  // A policy refused this request: the organization's gateway (a guardrail
+  // or an access rule) or the provider's content policy. Ahead of the bare
+  // 403 below, which would send the person to fix a key that is fine, and on
+  // a hosted Borg one they do not have.
+  {
+    layer: "policy",
+    pattern: /\(refused by policy|\(content policy\)/,
+    title: "A policy refused this message",
+    message:
+      "Sending it again gets the same answer. Rephrase it, or ask your administrator if it should be allowed.",
+    retryable: false,
+    settings: false,
   },
   {
     layer: "billing",

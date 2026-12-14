@@ -660,6 +660,20 @@ pub(crate) fn body_indicates_content_policy(body: &str) -> bool {
     matches_any(&body.to_ascii_lowercase(), CONTENT_POLICY_NEEDLES)
 }
 
+/// Error codes an organization's model gateway answers with when its own
+/// policy refused the request: the Adelphi gateway's `guardrail_blocked` (a
+/// guardrail such as prompt-injection or PII blocked it) and `policy_denied`
+/// (its access policy did). They ride on a 403, but the credential is fine:
+/// the same request is refused whichever key sends it, and the next request
+/// may well pass.
+const GATEWAY_POLICY_CODES: &[&str] = &["guardrail_blocked", "policy_denied"];
+
+/// True when a 403 body is a gateway's policy refusal of this request,
+/// not a refused credential.
+pub(crate) fn body_indicates_gateway_policy_refusal(body: &str) -> bool {
+    matches_any(&body.to_ascii_lowercase(), GATEWAY_POLICY_CODES)
+}
+
 /// The output cap a credit-limited 402 says the account can still pay for.
 ///
 /// OpenRouter answers a request whose `max_tokens` outruns the remaining
