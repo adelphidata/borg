@@ -91,7 +91,7 @@ export const basicSettings: BasicSetting[] = [
   {
     id: "name",
     key: "user.agent_name",
-    name: "Name",
+    name: "Name and picture",
     catalog: "name",
   },
   {

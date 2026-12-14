@@ -6,6 +6,7 @@ import { BorgError, GrpcStatus } from "@borg/client";
 import { INVALID_ARGUMENT, fakeDaemon, renderApp } from "../../test/harness";
 import { SETUP_CATALOG, setupStatus } from "../../test/setupStatus";
 import { SettingsProvider } from "../../lib/settings";
+import { AgentImageProvider } from "../../lib/agentImage";
 import { SettingDetailPage } from "./SettingDetailPage";
 
 const entry = (key: string, value: string, category = "default") => ({
@@ -50,7 +51,9 @@ function mount(route: string, daemon = fakeDaemon(DAEMON)) {
       route,
       wrapper: (children) => (
         <ThemeProvider>
-          <SettingsProvider>{children}</SettingsProvider>
+          <SettingsProvider>
+            <AgentImageProvider>{children}</AgentImageProvider>
+          </SettingsProvider>
         </ThemeProvider>
       ),
     },
@@ -199,6 +202,116 @@ describe("SettingDetailPage for the names", () => {
     );
     await waitFor(() => expect(nameInput().value).toBe("Borg"));
     expect(screen.queryByLabelText("Your name")).toBeNull();
+  });
+});
+
+describe("SettingDetailPage for the agent's picture", () => {
+  // The PNG signature and nothing else: the page never looks inside, the
+  // daemon does, so any bytes stand in for an answer here.
+  const STORED = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const STORED_URL = "data:image/png;base64,iVBORw0KGgo=";
+  const preview = () => screen.getByRole("presentation") as HTMLImageElement;
+  const fileInput = () => screen.getByLabelText("Picture file") as HTMLInputElement;
+  const pick = (file: File) => fireEvent.change(fileInput(), { target: { files: [file] } });
+  const imageCalls = (daemon: ReturnType<typeof fakeDaemon>) =>
+    daemon.calls.filter((c) => c.method.endsWith("AgentImage")).map((c) => c.method);
+
+  it("sits under one row with the names, which now says so", async () => {
+    mount("/settings/name");
+    expect(await screen.findByRole("heading", { name: "Name and picture" })).toBeTruthy();
+    expect(screen.getByLabelText("Agent name")).toBeTruthy();
+    expect(fileInput().accept).toBe("image/png,image/jpeg,image/gif,image/webp");
+  });
+
+  it("sends a picked image and shows what the daemon stored", async () => {
+    let stored = new Uint8Array();
+    const daemon = fakeDaemon({
+      ...DAEMON,
+      GetAgentImage: () => ({ png: stored }),
+      SetAgentImage: () => {
+        stored = STORED;
+        return { png: STORED };
+      },
+    });
+    mount("/settings/name", daemon);
+    await waitFor(() => expect(imageCalls(daemon)).toEqual(["GetAgentImage"]));
+    expect(preview().src).toContain("borg-head");
+    expect(screen.queryByText("Reset to default")).toBeNull();
+
+    pick(new File([new Uint8Array([1, 2, 3])], "me.png", { type: "image/png" }));
+    await waitFor(() => expect(preview().src).toBe(STORED_URL));
+    const sent = daemon.calls.find((c) => c.method === "SetAgentImage")?.request as {
+      data: Uint8Array;
+    };
+    expect(Array.from(sent.data)).toEqual([1, 2, 3]);
+    expect(screen.getByText("Change picture")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("stops a file that is not an image before it is sent", async () => {
+    const daemon = fakeDaemon({ ...DAEMON, GetAgentImage: { png: new Uint8Array() } });
+    mount("/settings/name", daemon);
+    await waitFor(() => expect(imageCalls(daemon)).toEqual(["GetAgentImage"]));
+    pick(new File(["MZ"], "setup.exe", { type: "application/x-msdownload" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "That file isn't a PNG, JPEG, GIF or WebP image.",
+    );
+    pick(
+      new File([new Uint8Array(2 * 1024 * 1024 + 1)], "huge.png", {
+        type: "image/png",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe(
+        "That image is over 2 MB. Pick a smaller one.",
+      ),
+    );
+    expect(imageCalls(daemon)).toEqual(["GetAgentImage"]);
+  });
+
+  it("shows the daemon's reason when it refuses what the browser called an image", async () => {
+    const daemon = fakeDaemon({
+      ...DAEMON,
+      GetAgentImage: { png: new Uint8Array() },
+      SetAgentImage: new BorgError(
+        INVALID_ARGUMENT,
+        "That file isn't a PNG, JPEG, GIF or WebP image.",
+      ),
+    });
+    mount("/settings/name", daemon);
+    await waitFor(() => expect(imageCalls(daemon)).toEqual(["GetAgentImage"]));
+    // A renamed binary: the browser goes by the name and says PNG.
+    pick(new File(["\x7fELF"], "ls.png", { type: "image/png" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "That file isn't a PNG, JPEG, GIF or WebP image.",
+    );
+    expect(preview().src).toContain("borg-head");
+  });
+
+  it("goes back to the Borg head on reset", async () => {
+    let stored = STORED;
+    const daemon = fakeDaemon({
+      ...DAEMON,
+      GetAgentImage: () => ({ png: stored }),
+      ClearAgentImage: () => {
+        stored = new Uint8Array();
+        return {};
+      },
+    });
+    mount("/settings/name", daemon);
+    await waitFor(() => expect(preview().src).toBe(STORED_URL));
+    click(screen.getByText("Reset to default"));
+    await waitFor(() => expect(preview().src).toContain("borg-head"));
+    expect(imageCalls(daemon)).toEqual(["GetAgentImage", "ClearAgentImage", "GetAgentImage"]);
+    expect(screen.queryByText("Reset to default")).toBeNull();
+  });
+
+  it("keeps the Borg head when the daemon cannot say", async () => {
+    // An older daemon has no such call; the fake answers UNIMPLEMENTED.
+    mount("/settings/name");
+    await waitFor(() => expect(screen.getByLabelText("Agent name")).toBeTruthy());
+    expect(preview().src).toContain("borg-head");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

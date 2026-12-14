@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode 
 import { Link, useLocation, useParams } from "react-router-dom";
 import {
   BackLink,
+  BorgHead,
   CheckIcon,
   DETAIL_COL,
   PageChrome,
@@ -16,6 +17,7 @@ import {
 import type { ThemePreference } from "@borg/ui";
 import { DaemonState } from "../../components/DaemonState";
 import { ShuffleButton } from "../../components/NameField";
+import { ACCEPTED_IMAGE_TYPES, useAgentImage } from "../../lib/agentImage";
 import { DEFAULT_AGENT_NAME, rerollName } from "../../lib/agentName";
 import { useSettings, type DaemonSetting } from "../../lib/settings";
 import { MAX_NAME_CHARS, USER_NAME_KEY } from "../../lib/userName";
@@ -475,6 +477,56 @@ const NAME_INPUT =
   "min-w-0 flex-1 bg-transparent py-2 text-[13.5px] leading-none text-ink outline-none placeholder:text-ink3";
 
 /**
+ * The picture beside the agent's name, in place of the Borg head. A pick
+ * applies at once, like any other choice on these pages; the names below
+ * wait for Save because a half-typed name is not a choice yet. The daemon
+ * checks the file and says why when it will not take it.
+ */
+function PictureField() {
+  const { src, upload, reset, pending, error } = useAgentImage();
+  const input = useRef<HTMLInputElement>(null);
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <span className={NAME_LABEL}>Picture</span>
+      <div className="flex items-center gap-4">
+        <div className="flex h-16 w-16 flex-none items-center justify-center rounded-[10px] border border-line2 bg-surface2">
+          <BorgHead width={48} />
+        </div>
+        <div className="flex flex-wrap items-center gap-[9px]">
+          <Pill disabled={pending} onClick={() => input.current?.click()}>
+            {pending ? "Saving…" : src ? "Change picture" : "Upload picture"}
+          </Pill>
+          {src && (
+            <Pill disabled={pending} onClick={() => void reset()}>
+              Reset to default
+            </Pill>
+          )}
+        </div>
+        <input
+          ref={input}
+          type="file"
+          accept={ACCEPTED_IMAGE_TYPES.join(",")}
+          aria-label="Picture file"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            // Cleared so picking the same file again, after a fix, still fires.
+            e.target.value = "";
+            if (file) void upload(file);
+          }}
+        />
+      </div>
+      {error && (
+        <div role="alert" className="text-[12.5px] leading-[1.45] text-alert">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
  * Both names: what the agent answers to, typed or rerolled from the pool the
  * first run drew from, and what it calls the user. A reroll only fills the
  * field; Save is the commitment, and writes only the names that changed. A
@@ -512,6 +564,7 @@ function NameDetail({ agent, user }: { agent: Entry; user: Entry | undefined }) 
   return (
     <>
       <div className="flex flex-col gap-5">
+        <PictureField />
         <div className="flex flex-col gap-1.5">
           <label htmlFor={agentId} className={NAME_LABEL}>
             Agent name
@@ -588,6 +641,7 @@ function AppearanceDetail() {
 export function SettingDetailPage() {
   const { id = "", key: rawKey = "" } = useParams();
   const { settings, save, clear, saving, saveError, resetSaveError } = useSettings();
+  const { resetError: resetImageError } = useAgentImage();
 
   const basic = rawKey ? undefined : findBasicSetting(id);
   const key = rawKey ? decodeURIComponent(rawKey) : (basic?.key ?? null);
@@ -599,6 +653,10 @@ export function SettingDetailPage() {
     resetSaveError();
     return resetSaveError;
   }, [resetSaveError]);
+  useEffect(() => {
+    resetImageError();
+    return resetImageError;
+  }, [resetImageError]);
 
   if (basic && basic.key === null) return <AppearanceDetail />;
 

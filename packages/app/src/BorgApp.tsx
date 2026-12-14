@@ -72,6 +72,7 @@ import { useSessionActivityFeed } from "./features/sessions/useSessionActivity";
 import { SettingDetailPage } from "./features/settings/SettingDetailPage";
 import { VoiceSettingsPage } from "./features/settings/VoiceSettingsPage";
 import { PageErrorBoundary } from "./components/PageErrorBoundary";
+import { AgentImageProvider } from "./lib/agentImage";
 import { useAgentName } from "./lib/agentName";
 import { useNavUser } from "./lib/userName";
 import { sidebarUpdate, useUpdater } from "./lib/updater";
@@ -528,7 +529,9 @@ export function BorgApp({ platform }: { platform: Platform }) {
     return (
       <PlatformProvider platform={platform}>
         <ThemeProvider>
-          <QuickEntryPage />
+          <AgentImageProvider>
+            <QuickEntryPage />
+          </AgentImageProvider>
         </ThemeProvider>
       </PlatformProvider>
     );
@@ -539,7 +542,9 @@ export function BorgApp({ platform }: { platform: Platform }) {
       <ThemeProvider>
         <BootGate>
           <SettingsProvider>
-            <OnboardingGate platform={platform} />
+            <AgentImageProvider>
+              <OnboardingGate platform={platform} />
+            </AgentImageProvider>
           </SettingsProvider>
         </BootGate>
       </ThemeProvider>
