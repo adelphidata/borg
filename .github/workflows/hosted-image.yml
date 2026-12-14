@@ -66,6 +66,17 @@ jobs:
           docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
             "$IMAGE:$GITHUB_SHA" --version
 
+      # The same image is the Borg's sandbox: its server starts under the
+      # same confinement, and what a sandbox is promised to have is there.
+      - name: Check the sandbox
+        run: |
+          confined=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges)
+          docker run "${confined[@]}" --entrypoint /usr/local/bin/borg-sandboxd "$IMAGE:$GITHUB_SHA" --version
+          docker run "${confined[@]}" --tmpfs /tmp --entrypoint python3 "$IMAGE:$GITHUB_SHA" \
+            -c "import numpy, pandas, matplotlib, reportlab, openpyxl, docx, PIL, jinja2, markdown"
+          docker run "${confined[@]}" --entrypoint node "$IMAGE:$GITHUB_SHA" --version
+          docker run "${confined[@]}" --entrypoint git "$IMAGE:$GITHUB_SHA" --version
+
       # The gate a hosting platform applies when it copies the image in
       # (adelphi-helm-charts mirror-image.yaml): a fixable CRITICAL or HIGH
       # refuses it. Failing here names the problem on the commit that made it.
