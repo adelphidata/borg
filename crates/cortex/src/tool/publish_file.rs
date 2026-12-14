@@ -24,11 +24,19 @@ pub(crate) async fn handle(args: &PublishFileArgs, config: &Config) -> Result<St
         Ok(bytes) => bytes,
         Err(e) => return Ok(format!("Error: could not publish {}: {e}", args.path)),
     };
-    let (id, name) = match crate::published::store(&crate::published::dir()?, &args.path, &bytes) {
+    let root = crate::published::dir()?;
+    let (id, name) = match crate::published::store(&root, &args.path, &bytes) {
         Ok(stored) => stored,
         Err(e) => return Ok(format!("Error: could not publish {}: {e}", args.path)),
     };
-    let link = crate::published::link(config, &crate::published::owner(), &id, &name)?;
+    let link = match crate::published::link(config, &crate::published::owner(), &id, &name) {
+        Ok(link) => link,
+        Err(e) => {
+            // A file nobody can be given a link to is not published.
+            crate::published::remove(&root, &id);
+            return Err(e);
+        }
+    };
     Ok(published_reply(
         &name,
         bytes.len(),
