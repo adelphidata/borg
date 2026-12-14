@@ -34,6 +34,8 @@
 pub mod activity_log;
 /// Agent conversation loop and tool dispatch.
 pub mod agent;
+/// The agent's picture: upload checks, re-encoding and storage.
+pub mod agent_image;
 /// The agent's name: suggestion pool and memory-file rename.
 pub mod agent_name;
 /// Human approval for actions that change something.
