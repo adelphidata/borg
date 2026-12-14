@@ -64,7 +64,7 @@ impl fmt::Display for ImageRefused {
             Self::NotAnImage => "That file isn't a PNG, JPEG, GIF or WebP image.",
             Self::Damaged => "That image couldn't be read. It may be damaged.",
             Self::TooManyPixels => {
-                "That image is too big. Pick one no larger than 4096 × 4096 pixels."
+                "That image is too big. Pick one no more than 4096 pixels on a side."
             }
         })
     }
