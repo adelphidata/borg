@@ -10,10 +10,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     // The tools keep their own bookkeeping under a Borg home. A sandbox has
-    // none worth keeping, so it gets a throwaway one beside its temp files.
-    if std::env::var_os("BORG_HOME").is_none() {
-        std::env::set_var("BORG_HOME", std::env::temp_dir().join("borg-sandbox-home"));
-    }
+    // none worth keeping, so it gets a throwaway one beside its temp files,
+    // whatever home the image it runs from names: that one is the Borg's,
+    // and is not there to write to.
+    std::env::set_var("BORG_HOME", std::env::temp_dir().join("borg-sandbox-home"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();

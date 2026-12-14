@@ -76,6 +76,24 @@ jobs:
             -c "import numpy, pandas, matplotlib, reportlab, openpyxl, docx, PIL, jinja2, markdown"
           docker run "${confined[@]}" --entrypoint node "$IMAGE:$GITHUB_SHA" --version
           docker run "${confined[@]}" --entrypoint git "$IMAGE:$GITHUB_SHA" --version
+          # A tool call, as a sandbox pod takes it: only /workspace and /tmp
+          # can be written, and the home the image names is not there.
+          token=check
+          digest=$(printf %s "$token" | sha384sum | cut -d' ' -f1)
+          docker run -d --name sandbox "${confined[@]}" --tmpfs /tmp --tmpfs /workspace:uid=65532,gid=65532 \
+            -e BORG_SANDBOX_TOKEN_SHA384="$digest" -e HOME=/workspace -p 127.0.0.1:7843:7843 \
+            --entrypoint /usr/local/bin/borg-sandboxd "$IMAGE:$GITHUB_SHA"
+          trap 'docker logs sandbox; docker rm -f sandbox' EXIT
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:7843/healthz
+          call() {
+            curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+              -d "$1" http://127.0.0.1:7843/v1/tool
+          }
+          call '{"name":"run_shell","args":{"command":"python3 -c \"print(6*7)\" > answer.txt"}}'
+          call '{"name":"read_file","args":{"path":"answer.txt"}}' | tee /dev/stderr | grep -q 42
+          patch='*** Begin Patch\n*** Add File: note.txt\n+written\n*** End Patch'
+          call "{\"name\":\"apply_patch\",\"args\":{\"patch\":\"$patch\"}}"
+          call '{"name":"read_file","args":{"path":"note.txt"}}' | grep -q written
 
       # The gate a hosting platform applies when it copies the image in
       # (adelphi-helm-charts mirror-image.yaml): a fixable CRITICAL or HIGH
