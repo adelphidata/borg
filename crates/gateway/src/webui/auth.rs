@@ -34,14 +34,11 @@ pub async fn require_gate(State(gate): State<Gate>, request: Request, next: Next
         Gate::ClientToken(db_open) => require_client_token(State(db_open), request, next).await,
         Gate::Owner(hosted) => {
             // A page this Borg published runs with no origin (its
-            // `Content-Security-Policy: sandbox`), and the browser says so.
-            // The owner's own session must not be usable from one.
-            if request
-                .headers()
-                .get(header::ORIGIN)
-                .map(axum::http::HeaderValue::as_bytes)
-                == Some(b"null")
-            {
+            // `Content-Security-Policy: sandbox`), and the browser says so
+            // two ways: `Origin: null`, and a fetch that is cross-site. The
+            // web UI's own calls are neither. The owner's own session must
+            // not be usable from such a page, or from any other site.
+            if from_another_page(request.headers()) {
                 return permission_denied("this page cannot use this Borg");
             }
             let owner = request
@@ -55,6 +52,17 @@ pub async fn require_gate(State(gate): State<Gate>, request: Request, next: Next
             }
         }
     }
+}
+
+/// Whether the browser says the call comes from a page that is not this
+/// Borg's own: one with no origin, or one on another site.
+fn from_another_page(headers: &axum::http::HeaderMap) -> bool {
+    let said = |name: &str, value: &[u8]| {
+        headers
+            .get(name)
+            .is_some_and(|said| said.as_bytes().eq_ignore_ascii_case(value))
+    };
+    said("origin", b"null") || said("sec-fetch-site", b"cross-site")
 }
 
 /// Bearer-token gate for the browser's gRPC-Web mount.
@@ -190,19 +198,26 @@ mod tests {
                 Gate::Owner(hosted),
                 require_gate,
             ));
-        let call = |origin: Option<&'static str>| {
+        let call = |said: Option<(&'static str, &'static str)>| {
             let mut request = Request::builder()
                 .uri("/probe")
                 .header("x-agent-owner", "ana");
-            if let Some(origin) = origin {
-                request = request.header(header::ORIGIN, origin);
+            if let Some((name, value)) = said {
+                request = request.header(name, value);
             }
             app.clone().oneshot(request.body(Body::empty()).unwrap())
         };
         assert_eq!(call(None).await.unwrap().status(), StatusCode::OK);
-        let own = call(Some("https://agent.example.com")).await.unwrap();
-        assert_eq!(own.status(), StatusCode::OK);
-        let published = call(Some("null")).await.unwrap();
+        for own in [
+            ("origin", "https://agent.example.com"),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            assert_eq!(call(Some(own)).await.unwrap().status(), StatusCode::OK);
+        }
+        let elsewhere = call(Some(("sec-fetch-site", "cross-site"))).await.unwrap();
+        assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
+        let published = call(Some(("origin", "null"))).await.unwrap();
         assert_ne!(published.status(), StatusCode::OK);
         assert_eq!(published.headers()["grpc-status"], "7");
     }
