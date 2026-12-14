@@ -499,7 +499,11 @@ mod tests {
 
     /// A transcriber pointed at a mock Whisper endpoint that answers `text`.
     async fn whisper(config: &mut Config, text: &str) -> MockServer {
-        let server = MockServer::start().await;
+        // A server of its own, not one from wiremock's pool: a pooled server
+        // keeps its port across tests, and the process-wide `http::shared()`
+        // client would hand this test a connection another test's runtime
+        // opened to that port ("runtime dropped the dispatch task").
+        let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/v1/audio/transcriptions"))
             .respond_with(
