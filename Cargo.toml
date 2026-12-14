@@ -104,7 +104,7 @@ base64 = "0.23"
 async-trait = "0.1"
 rand = "0.10"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
-wasmparser = "0.263"
+wasmparser = "0.264"
 # Every default feature except `cache`: plugins never configure wasmtime's
 # on-disk compile cache, and it is the only path that pulls in zstd 0.13.
 wasmtime = { version = "51", default-features = false, features = [
