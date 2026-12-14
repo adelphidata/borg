@@ -171,29 +171,33 @@ key, no platform token, no model access.
 It serves `POST /v1/tool` (one tool call, name and arguments as the model
 gave them) and `GET /v1/file?path=` (one file, for publishing), both only to
 `Authorization: Bearer <token>`. The platform should give it no network
-egress; the tool description tells the model that `pip`, `npm` and `curl` to
-the outside fail.
+egress; the tool description tells the model that installs and downloads
+fail, and what is already installed.
 
 A sandbox that cannot be reached is reported to the model as a tool result,
 so a conversation carries on while it starts.
 
 ## Published files
 
-`publish_file` copies one file (25 MB at most, 500 MB in all) out of the
-sandbox into the Borg's home, so it is in the next snapshot and survives the
-pod, and returns `<gateway.public_url>/s/<owner>/<id>/<name>`. The id is 128
-random bits.
+`publish_file` copies one file (25 MB at most) out of the sandbox into the
+Borg's home, so it is in the next snapshot and survives the pod, and returns
+`<gateway.public_url>/s/<owner>/<id>/<name>`. The id is 128 random bits.
+Published files are kept up to 500 MB together; past that the oldest are
+removed, and their links stop working.
 
 `GET /s/<owner>/<id>/<name>` is served when the owner header names the owner,
 or when the platform names a signed-in visitor in `x-agent-visitor`. A
 platform that sets `x-agent-visitor` must strip it from what clients send,
 must never send it together with the owner header, and should forward only
-`GET` and `HEAD`.
+`GET` and `HEAD`. A Borg that is not hosted serves these links to its own
+machine only.
 
 A published web page is served with `Content-Security-Policy: sandbox
 allow-scripts …` and without `allow-same-origin`, so it runs in an origin of
 its own: it cannot call `/grpc` as the person looking at it, and it cannot
-read the UI's storage. Pages get an in-memory stand-in for `localStorage`,
+read the UI's storage. `/grpc` also refuses a call the browser marks
+`Origin: null` or `Sec-Fetch-Site: cross-site`, so the platform should pass
+both headers through. Pages get an in-memory stand-in for `localStorage`,
 `sessionStorage` and `document.cookie`, which would otherwise throw. HTML,
 plain text and images (not SVG) open in the browser; every other type is a
 download. A page must be one self-contained HTML file.

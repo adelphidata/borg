@@ -110,7 +110,7 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
 /// an existing tool with an extra action variant.
 /// What the model must know when its file and shell tools run in a sandbox
 /// and not on the Borg's own machine.
-const SANDBOX_NOTE: &str = " This runs in your private sandbox, a separate Linux machine: files live under /workspace, there is no internet access (pip, npm and curl to the outside fail), and python3, node and git are installed. The user cannot see the sandbox's files; use publish_file to give them one.";
+const SANDBOX_NOTE: &str = " This runs in your private sandbox, a separate Linux machine: files live under /workspace, there is no internet access (pip install, npm install and downloads fail), and python3 with numpy, pandas, matplotlib, reportlab, openpyxl and python-docx, node and git are installed. The user cannot see the sandbox's files; use publish_file to give them one.";
 
 /// With a sandbox, say where the file and shell tools run, and offer
 /// `publish_file`, the one way a file leaves it.
