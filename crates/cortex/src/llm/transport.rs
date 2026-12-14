@@ -1457,6 +1457,16 @@ pub(crate) fn build_openai_request(
             obj.remove("temperature");
         }
     }
+    // A current Claude family answers 400 to any `temperature` ("deprecated
+    // for this model"), whichever wire reaches it: the Anthropic and Bedrock
+    // bodies already leave it out, and a Chat Completions host that forwards
+    // to Claude (the Adelphi gateway, OpenRouter `anthropic/...`, a LiteLLM
+    // relay) needs the same.
+    if claude_forbids_sampling(request.model) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("temperature");
+        }
+    }
     Ok(body)
 }
 
@@ -3879,6 +3889,36 @@ mod tests {
                 !reasoning,
                 "{model}: {body}"
             );
+        }
+    }
+
+    /// Found live on the hosted Borg: every turn through the Adelphi gateway
+    /// to `claude-sonnet-5-5` failed with 400 "'temperature' is deprecated
+    /// for this model". A Claude family that forbids sampling gets no
+    /// `temperature` on the Chat Completions wire either, whatever host
+    /// carries it; the 4.6 family and non-Claude models keep theirs.
+    #[test]
+    fn a_claude_that_forbids_sampling_gets_no_temperature_through_a_compat_host() {
+        let messages = vec![Message::user("hi")];
+        for (provider, model, sent) in [
+            (Provider::Custom, "claude-sonnet-5-5", false),
+            (Provider::OpenRouter, "anthropic/claude-opus-5-5", false),
+            (Provider::Custom, "us.anthropic.claude-haiku-5-5", false),
+            (Provider::Custom, "claude-sonnet-4-6", true),
+            (Provider::Custom, "llama-3.3-70b", true),
+        ] {
+            let request = TransportRequest {
+                provider,
+                model,
+                messages: &messages,
+                tools: None,
+                llm_config: default_llm_config(),
+                prompt_cache_key: None,
+                system_stable_prefix: None,
+                cost_events_enabled: false,
+            };
+            let body = build_openai_request(&request, false).expect("body");
+            assert_eq!(body.get("temperature").is_some(), sent, "{model}: {body}");
         }
     }
 
