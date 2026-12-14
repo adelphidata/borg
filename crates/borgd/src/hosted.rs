@@ -35,6 +35,10 @@ struct Bootstrap {
     kek_passphrase: String,
     /// A presigned GET of the latest snapshot; `None` before the first one.
     restore_url: Option<String>,
+    /// The token this Borg's sandbox answers to, when the platform gives it
+    /// one. The sandbox itself holds only the token's digest.
+    #[serde(default)]
+    sandbox_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +79,17 @@ impl PlatformHome {
             crate::auth::kek_factory::PASSPHRASE_ENV,
             &boot.kek_passphrase,
         );
+        if let Some(token) = boot.sandbox_token.as_deref() {
+            let url = std::env::var(cortex::remote_sandbox::URL_ENV).with_context(|| {
+                format!(
+                    "the platform sent a sandbox token but {} is not set",
+                    cortex::remote_sandbox::URL_ENV
+                )
+            })?;
+            let sandbox = cortex::remote_sandbox::RemoteSandbox::new(&url, token)
+                .context("hosted sandbox")?;
+            cortex::remote_sandbox::install(Some(sandbox));
+        }
         self.restore(boot.restore_url.as_deref()).await
     }
 
@@ -301,9 +316,18 @@ mod tests {
             boot,
             Bootstrap {
                 kek_passphrase: "p".into(),
-                restore_url: None
+                restore_url: None,
+                sandbox_token: None,
             }
         );
+    }
+
+    #[test]
+    fn a_platform_with_sandboxes_sends_the_sandbox_token_too() {
+        let boot: Bootstrap =
+            serde_json::from_str(r#"{"kekPassphrase":"p","restoreUrl":null,"sandboxToken":"t"}"#)
+                .unwrap();
+        assert_eq!(boot.sandbox_token.as_deref(), Some("t"));
     }
 
     use wiremock::matchers::{body_json, method, path};
