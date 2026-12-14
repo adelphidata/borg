@@ -190,6 +190,47 @@ describe("ApiCallsSection", () => {
     expect(screen.queryByRole("button", { name: "Show older calls" })).toBeNull();
   });
 
+  it("offers no older page of the last search while a new one is pending", async () => {
+    // Paging the old list under the new query would splice rows that do not
+    // match the new search onto its first page.
+    const daemon = fakeDaemon({
+      ListApiCalls: (r: unknown) =>
+        (r as Request).query === "gpt"
+          ? new Promise(() => {})
+          : { calls: [call({ id: 9, model: "newer" })], hasMore: true },
+    });
+    renderApp(<ApiCallsSection />, { daemon });
+    openSection();
+    await screen.findByRole("button", { name: "Show older calls" });
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search API calls" }), {
+      target: { value: "gpt" },
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Show older calls" })).toBeNull(),
+    );
+  });
+
+  it("does not leave the last search's calls under a failed one", async () => {
+    const daemon = fakeDaemon({
+      ListApiCalls: (r: unknown) =>
+        (r as Request).query === ""
+          ? { calls: [call({ model: "earlier-search" })], hasMore: false }
+          : new BorgError(GrpcStatus.Internal, "disk"),
+    });
+    renderApp(<ApiCallsSection />, { daemon });
+    openSection();
+    await screen.findByText("earlier-search");
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search API calls" }), {
+      target: { value: "gpt" },
+    });
+
+    await screen.findByRole("alert");
+    expect(screen.queryByText("earlier-search")).toBeNull();
+  });
+
   it("says the list could not be loaded instead of showing it empty", async () => {
     const daemon = fakeDaemon({
       ListApiCalls: new BorgError(GrpcStatus.Unavailable, "daemon down"),

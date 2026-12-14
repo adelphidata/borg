@@ -21,7 +21,10 @@ pub(super) async fn list_api_calls(
         db.list_api_calls(&req.query, before, limit).await
     }
     .await
-    .map_err(|e: anyhow::Error| TStatus::internal(format!("list_api_calls failed: {e}")))?;
+    .map_err(|e: anyhow::Error| {
+        tracing::warn!(error = %e, "list_api_calls failed");
+        TStatus::internal("Borg could not read its call history. Try again in a moment.")
+    })?;
     let calls = rows
         .into_iter()
         .map(|row| ApiCall {

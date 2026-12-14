@@ -77,17 +77,22 @@ export function useApiCalls(enabled: boolean, deps: unknown[] = []): ApiCalls {
   const [loadingMore, setLoadingMore] = useState(false);
   // Bumped by every new search; a reply carries the number it was asked under.
   const generation = useRef(0);
+  // The search the list on screen answers; older pages continue it, never
+  // a newer search still waiting for its first page.
+  const loaded = useRef("");
   const query = search.trim();
 
   useEffect(() => {
     if (!enabled) return;
     const asked = ++generation.current;
+    setHasMore(false);
     setState((prev) => (prev === "ready" ? prev : "loading"));
     const timer = setTimeout(
       () => {
         borg.admin.listApiCalls({ query, beforeId: 0, limit: PAGE_SIZE }).then(
           (page) => {
             if (asked !== generation.current) return;
+            loaded.current = query;
             setCalls(page.calls.map(toView));
             setHasMore(page.hasMore);
             setError(undefined);
@@ -95,6 +100,8 @@ export function useApiCalls(enabled: boolean, deps: unknown[] = []): ApiCalls {
           },
           (e: unknown) => {
             if (asked !== generation.current) return;
+            setCalls([]);
+            setHasMore(false);
             setError(asBorgError(e).message);
             setState("error");
           },
@@ -112,7 +119,7 @@ export function useApiCalls(enabled: boolean, deps: unknown[] = []): ApiCalls {
     const asked = generation.current;
     setLoadingMore(true);
     borg.admin
-      .listApiCalls({ query, beforeId: last.id, limit: PAGE_SIZE })
+      .listApiCalls({ query: loaded.current, beforeId: last.id, limit: PAGE_SIZE })
       .then(
         (page) => {
           if (asked !== generation.current) return;
@@ -125,7 +132,7 @@ export function useApiCalls(enabled: boolean, deps: unknown[] = []): ApiCalls {
         },
       )
       .finally(() => setLoadingMore(false));
-  }, [borg, calls, loadingMore, query]);
+  }, [borg, calls, loadingMore]);
 
   return { search, setSearch, state, calls, error, hasMore, loadingMore, loadMore };
 }

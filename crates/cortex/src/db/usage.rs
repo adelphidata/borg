@@ -6,6 +6,11 @@ use tracing::instrument;
 use super::models::{ApiCallRow, ModelUsageRow, NewApiCall, TokenSummary};
 use super::Database;
 
+/// Search words [`Database::list_api_calls`] reads; the rest are ignored.
+const MAX_SEARCH_WORDS: usize = 8;
+/// Characters of a search [`Database::list_api_calls`] reads.
+const MAX_SEARCH_CHARS: usize = 256;
+
 impl Database {
     fn month_start_ts() -> Result<i64> {
         let now = chrono::Utc::now();
@@ -117,7 +122,14 @@ impl Database {
             args.push(id.into());
             sql.push_str(&format!(" AND t.id < ?{}", args.len()));
         }
-        for word in search.split_whitespace() {
+        // A search is a few words; past that it only multiplies the scan.
+        for word in search
+            .chars()
+            .take(MAX_SEARCH_CHARS)
+            .collect::<String>()
+            .split_whitespace()
+            .take(MAX_SEARCH_WORDS)
+        {
             args.push(format!("%{}%", escape_like(word)).into());
             let n = args.len();
             sql.push_str(&format!(
@@ -441,6 +453,20 @@ mod tests {
         assert_eq!(search("weekly").await, ["gpt-4o", "claude-sonnet-4"]);
         assert_eq!(search("anthropic  weekly").await, ["claude-sonnet-4"]);
         assert!(search("mistral").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_api_calls_search_reads_only_its_first_words() {
+        // A pasted wall of text must not become thousands of LIKE clauses (or
+        // run past SQLite's parameter limit): words past the cap are ignored.
+        let db = fresh_db().await;
+        log_call(&db, "anthropic", "claude-sonnet-4", None, None).await;
+        let mut flood = vec!["anthropic"; MAX_SEARCH_WORDS];
+        flood.extend(std::iter::repeat_n("nomatch", 5_000));
+
+        let (calls, _) = db.list_api_calls(&flood.join(" "), None, 50).await.unwrap();
+
+        assert_eq!(calls.len(), 1);
     }
 
     #[tokio::test]

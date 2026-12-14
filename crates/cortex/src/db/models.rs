@@ -624,10 +624,6 @@ pub struct ModelUsageRow {
     pub total_cost_usd: Option<f64>,
 }
 
-/// Aggregated token totals over a time window. `cost` is `None` and
-/// `cost_present` is `false` when no row in the window had a non-null
-/// `cost_usd` — the formatter uses this to hide the cost section rather
-/// than render a misleading `$0.00`.
 /// One recorded model call, as the Usage page lists it: metadata only.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiCallRow {
@@ -692,6 +688,10 @@ pub struct NewApiCall<'a> {
     pub duration_ms: Option<u64>,
 }
 
+/// Aggregated token totals over a time window. `cost` is `None` and
+/// `cost_present` is `false` when no row in the window had a non-null
+/// `cost_usd` — the formatter uses this to hide the cost section rather
+/// than render a misleading `$0.00`.
 #[derive(Debug, Default, PartialEq)]
 pub struct TokenSummary {
     /// Sum of `prompt_tokens` over the window.
