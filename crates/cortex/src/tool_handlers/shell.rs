@@ -2392,9 +2392,12 @@ mod tests {
         // (non-existent) `apply_patch` binary in a subshell. The signal that the
         // reroute worked is a real file landing in cwd and a non-shell-shaped
         // success string.
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let prev_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(tmp.path()).expect("chdir");
+        //
+        // The session's folder comes from its context, never from a process
+        // `chdir`: tests share the process, and a shell test spawning while
+        // this one held the cwd in a temp dir that was then deleted failed
+        // with "Failed to spawn shell command: No such file or directory".
+        let (tmp, root, ctx) = shell_patch_workspace();
 
         let config = Config::default();
         let policy = ExecutionPolicy::default();
@@ -2403,20 +2406,20 @@ mod tests {
         let cmd = "bash -lc \"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: routed.txt\n+ok\n*** End Patch\nEOF\"";
         let args = serde_json::json!({ "command": cmd });
 
-        let result = handle_run_shell(&args, &config, &policy, &event_tx, "call-1", None)
-            .await
-            .expect("rerouted apply_patch should succeed");
-
-        std::env::set_current_dir(&prev_cwd).expect("restore cwd");
+        let result =
+            handle_run_shell_with_context(&args, &config, &policy, &event_tx, "call-1", None, &ctx)
+                .await
+                .expect("rerouted apply_patch should succeed");
 
         assert!(
             !result.contains("Exit code:"),
             "rerouted call must not return shell-shaped output: {result}"
         );
         assert!(
-            tmp.path().join("routed.txt").exists(),
-            "patched file should be created in cwd"
+            root.join("routed.txt").exists(),
+            "patched file should be created in the session's folder"
         );
+        drop(tmp);
     }
 
     /// A workspace with a `sub/` directory, and a session context rooted
