@@ -9,6 +9,7 @@ import {
 } from "@borg/ui";
 import { DaemonState } from "../../components/DaemonState";
 import { formatCost, formatTokens } from "../../lib/format";
+import { ApiCallsSection } from "./ApiCallsSection";
 import { useUsage } from "./useUsage";
 
 function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -21,7 +22,7 @@ function Stat({ label, value, sub }: { label: string; value: string; sub?: strin
   );
 }
 
-/** What Borg costs: the daemon's month-to-date totals. */
+/** What Borg costs: the daemon's month-to-date totals, then every call behind them. */
 export function UsagePage() {
   const isMobile = useIsMobile();
   const location = useLocation();
@@ -45,6 +46,7 @@ export function UsagePage() {
             </>
           )}
         </DaemonState>
+        <ApiCallsSection refreshKey={location.key} />
       </div>
     </PageChrome>
   );
