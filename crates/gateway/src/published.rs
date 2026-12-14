@@ -1,5 +1,5 @@
 //! Serves what a Borg has published (`cortex::published`) at
-//! `/s/<owner>/<id>/<name>`.
+//! `/s/<owner>/<id>/<name>`, the owner as a link spells it.
 //!
 //! A published file is something the model wrote, so it is served as
 //! untrusted content on the Borg's own address:
@@ -40,6 +40,7 @@ const CONTENT_SECURITY_POLICY: &str =
 #[derive(Clone)]
 struct Published {
     root: Option<PathBuf>,
+    /// The owner as a link spells it (`published::letters`).
     owner: String,
     hosted: Option<HostedSurface>,
 }
@@ -58,7 +59,7 @@ fn router_at(root: Option<PathBuf>, hosted: Option<HostedSurface>) -> Router {
         .route("/s/{owner}/{id}/{name}", get(serve))
         .with_state(Published {
             root,
-            owner,
+            owner: published::letters(owner.as_bytes()),
             hosted,
         })
 }
@@ -233,6 +234,11 @@ mod tests {
             .unwrap()
     }
 
+    /// The owner segment of a link to `owner`'s Borg.
+    fn seg(owner: &str) -> String {
+        published::letters(owner.as_bytes())
+    }
+
     fn header_of(response: &Response, name: header::HeaderName) -> &str {
         response
             .headers()
@@ -249,7 +255,12 @@ mod tests {
         let (drawing, _) = published::store(root.path(), "logo.svg", b"<svg/>").unwrap();
         let app = router_at(Some(root.path().to_path_buf()), None);
 
-        let html = get_with(app.clone(), &format!("/s/local/{page}/snake.html"), None).await;
+        let html = get_with(
+            app.clone(),
+            &format!("/s/{}/{page}/snake.html", seg("local")),
+            None,
+        )
+        .await;
         assert_eq!(html.status(), StatusCode::OK);
         assert_eq!(header_of(&html, header::CONTENT_TYPE), "text/html");
         assert!(header_of(&html, header::CONTENT_DISPOSITION).starts_with("inline"));
@@ -263,7 +274,12 @@ mod tests {
         assert_eq!(header_of(&html, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
         assert_eq!(header_of(&html, header::CACHE_CONTROL), "private, no-store");
 
-        let pdf = get_with(app.clone(), &format!("/s/local/{report}/report.pdf"), None).await;
+        let pdf = get_with(
+            app.clone(),
+            &format!("/s/{}/{report}/report.pdf", seg("local")),
+            None,
+        )
+        .await;
         assert_eq!(header_of(&pdf, header::CONTENT_TYPE), "application/pdf");
         assert_eq!(
             header_of(&pdf, header::CONTENT_DISPOSITION),
@@ -272,7 +288,12 @@ mod tests {
         assert!(header_of(&pdf, header::CONTENT_SECURITY_POLICY).starts_with("sandbox "));
 
         // A drawing that can carry script is a download, not a page.
-        let svg = get_with(app, &format!("/s/local/{drawing}/logo.svg"), None).await;
+        let svg = get_with(
+            app,
+            &format!("/s/{}/{drawing}/logo.svg", seg("local")),
+            None,
+        )
+        .await;
         assert!(header_of(&svg, header::CONTENT_DISPOSITION).starts_with("attachment"));
     }
 
@@ -281,18 +302,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
         let app = router_at(Some(root.path().to_path_buf()), None);
+        let local = seg("local");
         for uri in [
-            format!("/s/local/{id}/b.txt"),
-            format!("/s/local/{}/a.txt", "f".repeat(32)),
-            format!("/s/someone-else/{id}/a.txt"),
-            format!("/s/local/{id}/..%2Fa.txt"),
-            format!("/s/local/..%2F{id}/a.txt"),
+            format!("/s/{local}/{id}/b.txt"),
+            format!("/s/{local}/{}/a.txt", "f".repeat(32)),
+            format!("/s/{}/{id}/a.txt", seg("someone-else")),
+            // The owner is spelled in letters, never named outright.
+            format!("/s/local/{id}/a.txt"),
+            format!("/s/{local}/{id}/..%2Fa.txt"),
+            format!("/s/{local}/..%2F{id}/a.txt"),
         ] {
             let response = get_with(app.clone(), &uri, None).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
         }
         let nowhere = router_at(None, None);
-        let response = get_with(nowhere, &format!("/s/local/{id}/a.txt"), None).await;
+        let response = get_with(nowhere, &format!("/s/{local}/{id}/a.txt"), None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
@@ -301,7 +325,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
         let app = router_at(Some(root.path().to_path_buf()), None);
-        let uri = format!("/s/local/{id}/a.txt");
+        let uri = format!("/s/{}/{id}/a.txt", seg("local"));
 
         let here = get_from(app.clone(), &uri, None, Some([127, 0, 0, 1])).await;
         assert_eq!(here.status(), StatusCode::OK);
@@ -325,7 +349,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
         let app = router_at(Some(root.path().to_path_buf()), Some(hosted()));
-        let uri = format!("/s/ana/{id}/a.txt");
+        let uri = format!("/s/{}/{id}/a.txt", seg("ana"));
 
         let owner = get_with(app.clone(), &uri, Some(("x-agent-owner", "ana"))).await;
         assert_eq!(owner.status(), StatusCode::OK);
@@ -350,7 +374,7 @@ mod tests {
         // The link names whose Borg holds the file; another owner's path is not here.
         let wrong_owner = get_with(
             app,
-            &format!("/s/local/{id}/a.txt"),
+            &format!("/s/{}/{id}/a.txt", seg("local")),
             Some(("x-agent-owner", "ana")),
         )
         .await;

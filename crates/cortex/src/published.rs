@@ -8,6 +8,11 @@
 //!
 //! They are kept up to [`MAX_TOTAL_BYTES`] together. Past that the oldest
 //! go, and their links with them.
+//!
+//! A link reaches the user through the model, and what the model reads may
+//! pass a redactor on the way: one that takes ten digits in a row for a
+//! phone number leaves `<PHONE_NUMBER>` in the middle of a hex id. So the
+//! owner and the id are written in [`letters`], with no digit in either.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +20,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::config::Config;
 
-/// The path publications are served under: `/s/<owner>/<id>/<name>`.
+/// The path publications are served under: `/s/<owner>/<id>/<name>`, the
+/// owner and the id in [`letters`].
 pub const ROUTE_PREFIX: &str = "/s";
 /// The owner segment of a link from a Borg nobody hosts.
 pub const LOCAL_OWNER: &str = "local";
@@ -42,12 +48,20 @@ pub fn owner() -> String {
         .unwrap_or_else(|| LOCAL_OWNER.to_owned())
 }
 
-/// Whether `id` is one of ours: 32 lowercase hex digits and nothing else.
+/// `bytes` in letters alone: each byte as two of `a` to `p`, high half
+/// first. Nothing in it reads as a number, an address or a name.
+pub fn letters(bytes: &[u8]) -> String {
+    let letter = |half: u8| char::from(b'a' + half);
+    bytes
+        .iter()
+        .flat_map(|byte| [letter(byte >> 4), letter(byte & 0xf)])
+        .collect()
+}
+
+/// Whether `id` is one of ours: sixteen bytes in [`letters`] and nothing
+/// else.
 pub fn is_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 /// A file name that is safe as one URL segment and one directory entry:
@@ -88,7 +102,7 @@ pub fn store(root: &Path, raw_name: &str, bytes: &[u8]) -> Result<(String, Strin
         );
     }
     make_room(root, size);
-    let id = uuid::Uuid::new_v4().simple().to_string();
+    let id = letters(uuid::Uuid::new_v4().as_bytes());
     let name = safe_name(raw_name);
     let dir = root.join(&id);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -118,7 +132,9 @@ fn on_disk(name: &str) -> String {
 }
 
 /// The link to a publication. The base is `gateway.public_url` when the
-/// Borg has one, and its own listener otherwise.
+/// Borg has one, and its own listener otherwise. The owner goes in as
+/// [`letters`], which is how the route and whatever fronts a hosted Borg
+/// read it back.
 pub fn link(config: &Config, owner: &str, id: &str, name: &str) -> Result<String> {
     let base = match config.gateway.public_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => url.to_owned(),
@@ -138,11 +154,15 @@ pub fn link(config: &Config, owner: &str, id: &str, name: &str) -> Result<String
         .ok_or_else(|| anyhow!("gateway.public_url must be an http(s) URL to publish links"))?;
     link.set_query(None);
     link.set_fragment(None);
-    // Segments are escaped as they are added, whatever the owner is called.
     link.path_segments_mut()
         .map_err(|()| anyhow!("gateway.public_url must be an http(s) URL to publish links"))?
         .pop_if_empty()
-        .extend([ROUTE_PREFIX.trim_start_matches('/'), owner, id, name]);
+        .extend([
+            ROUTE_PREFIX.trim_start_matches('/'),
+            &letters(owner.as_bytes()),
+            id,
+            name,
+        ]);
     Ok(link.into())
 }
 
@@ -208,7 +228,7 @@ mod tests {
         );
 
         assert!(find(root.path(), &id, "other.pdf").is_none());
-        assert!(find(root.path(), &"0".repeat(32), &name).is_none());
+        assert!(find(root.path(), &"a".repeat(32), &name).is_none());
         // Nothing from a URL walks out of the publication.
         assert!(find(root.path(), "..", &name).is_none());
         assert!(find(root.path(), &id, "../report.pdf").is_none());
@@ -233,7 +253,7 @@ mod tests {
     fn the_oldest_publication_goes_when_a_new_one_would_pass_the_total() {
         let root = tempfile::tempdir().unwrap();
         let (kept, _) = store(root.path(), "kept.txt", b"k").unwrap();
-        let old = root.path().join("0".repeat(32));
+        let old = root.path().join("a".repeat(32));
         std::fs::create_dir_all(&old).unwrap();
         std::fs::File::create(old.join("big.bin.pub"))
             .unwrap()
@@ -275,43 +295,64 @@ mod tests {
     }
 
     #[test]
+    fn letters_spell_any_bytes_without_a_digit() {
+        assert_eq!(letters(b""), "");
+        assert_eq!(letters(&[0x00, 0x0f, 0xf0, 0xff]), "aaappapp");
+        assert_eq!(letters(b"local"), "gmgpgdgbgm");
+        // A hex id that a redactor would cut a phone number out of.
+        let spelled = letters(b"74235b1a9422312102dc");
+        assert_eq!(spelled.len(), 40);
+        assert!(spelled.bytes().all(|b| b.is_ascii_lowercase()), "{spelled}");
+    }
+
+    #[test]
     fn a_link_uses_the_public_address_when_there_is_one() {
         let mut config = Config::default();
-        let id = "0123456789abcdef0123456789abcdef";
+        let id = "abcdefghijklmnopabcdefghijklmnop";
         assert_eq!(
             link(&config, LOCAL_OWNER, id, "a.html").unwrap(),
-            format!("http://127.0.0.1:7842/s/local/{id}/a.html")
+            format!("http://127.0.0.1:7842/s/gmgpgdgbgm/{id}/a.html")
         );
         config.gateway.host = "0.0.0.0".into();
         assert!(link(&config, LOCAL_OWNER, id, "a.html")
             .unwrap()
             .starts_with("http://127.0.0.1:"));
+        config.gateway.host = "::1".into();
+        assert!(link(&config, LOCAL_OWNER, id, "a.html")
+            .unwrap()
+            .starts_with("http://[::1]:7842/s/"));
         config.gateway.public_url = Some("https://agent.example.com/".into());
         assert_eq!(
             link(&config, "abc", id, "a.html").unwrap(),
-            format!("https://agent.example.com/s/abc/{id}/a.html")
+            format!("https://agent.example.com/s/gbgcgd/{id}/a.html")
         );
         config.gateway.public_url = Some("https://example.com/borg/".into());
         assert_eq!(
             link(&config, "abc", id, "a.html").unwrap(),
-            format!("https://example.com/borg/s/abc/{id}/a.html")
+            format!("https://example.com/borg/s/gbgcgd/{id}/a.html")
         );
         config.gateway.public_url = Some("agent.example.com".into());
         assert!(link(&config, "abc", id, "a.html").is_err());
     }
 
     #[test]
-    fn a_link_escapes_its_owner_and_brackets_an_ipv6_host() {
+    fn nothing_in_a_link_but_its_address_and_name_has_a_digit() {
+        let root = tempfile::tempdir().unwrap();
         let mut config = Config::default();
-        let id = "0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            link(&config, "a/b?c#d e", id, "a.html").unwrap(),
-            format!("http://127.0.0.1:7842/s/a%2Fb%3Fc%23d%20e/{id}/a.html")
-        );
-        config.gateway.host = "::1".into();
-        assert_eq!(
-            link(&config, LOCAL_OWNER, id, "a.html").unwrap(),
-            format!("http://[::1]:7842/s/local/{id}/a.html")
-        );
+        config.gateway.public_url = Some("https://agent.example.com".into());
+        // An owner that is a hex id with a phone number's worth of digits,
+        // and one that is an address.
+        for owner in ["74235b1a9422312102dc", "ana@example.com"] {
+            let (id, name) = store(root.path(), "report.pdf", b"%PDF-").unwrap();
+            let link = link(&config, owner, &id, &name).unwrap();
+            let path = link
+                .strip_prefix("https://agent.example.com/s/")
+                .and_then(|rest| rest.strip_suffix("/report.pdf"))
+                .unwrap_or_else(|| panic!("{link}"));
+            assert!(
+                path.bytes().all(|b| b.is_ascii_lowercase() || b == b'/'),
+                "{link}"
+            );
+        }
     }
 }

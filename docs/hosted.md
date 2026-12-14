@@ -182,6 +182,11 @@ so a conversation carries on while it starts.
 `publish_file` copies one file (25 MB at most) out of the sandbox into the
 Borg's home, so it is in the next snapshot and survives the pod, and returns
 `<gateway.public_url>/s/<owner>/<id>/<name>`. The id is 128 random bits.
+The owner and the id are written in letters only, each byte as two of `a` to
+`p` (high half first), so the owner `0a1f` is `dagbdbgg`: the link reaches
+the user through the model, and a redactor between the two that takes ten
+digits for a phone number would otherwise cut a hole in it. A platform that
+routes by the owner segment reads it back the same way.
 Published files are kept up to 500 MB together; past that the oldest are
 removed, and their links stop working.
 
