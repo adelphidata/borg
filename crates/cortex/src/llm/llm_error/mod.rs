@@ -11,10 +11,10 @@ mod retry;
 use classify::{
     body_indicates_billing_exhaustion, body_indicates_cloudflare_block,
     body_indicates_content_policy, body_indicates_context_overflow,
-    body_indicates_expired_credential, body_indicates_image_unsupported,
-    body_indicates_malformed_tool_call, body_indicates_model_not_found,
-    body_indicates_no_allowed_providers, body_indicates_server_injected_param,
-    body_indicates_slow_down, body_mentions_model,
+    body_indicates_expired_credential, body_indicates_gateway_policy_refusal,
+    body_indicates_image_unsupported, body_indicates_malformed_tool_call,
+    body_indicates_model_not_found, body_indicates_no_allowed_providers,
+    body_indicates_server_injected_param, body_indicates_slow_down, body_mentions_model,
 };
 
 pub use classify::{affordable_max_tokens, classify_402, classify_error_text};
@@ -533,6 +533,20 @@ pub(crate) fn classify_status(
         400 | 403 | 404 if body_indicates_model_not_found(body) => LlmError::Fatal {
             source: anyhow::anyhow!("{provider} returned {status} (model not found): {safe}"),
             reason: FailoverReason::ModelNotFound,
+            status: Some(status.as_u16()),
+        },
+        // An organization's gateway refusing this request on policy (a
+        // guardrail, an access rule). Not the credential: retiring it would
+        // leave a hosted Borg, whose only "key" is the gateway, with none, and
+        // the card would send the person to a key they do not have. Treated
+        // as a content refusal, so the refused request leaves the
+        // conversation and the next message is judged on its own.
+        403 if body_indicates_gateway_policy_refusal(body) => LlmError::Fatal {
+            source: anyhow::anyhow!(
+                "{provider} returned {status} (refused by policy: the gateway would not pass \
+                 this request, and a retry gets the same answer): {safe}"
+            ),
+            reason: FailoverReason::ContentPolicy,
             status: Some(status.as_u16()),
         },
         403 if body_indicates_cloudflare_block(body) => {
@@ -1201,6 +1215,31 @@ mod tests {
             rendered.contains("restricted region") || rendered.contains("VPN/proxy"),
             "expected actionable region/network hint, got: {rendered}"
         );
+    }
+
+    /// Found live on the hosted Borg: the Adelphi gateway's prompt-injection
+    /// guardrail answered 403 `guardrail_blocked`, Borg read it as a dead key
+    /// ("The model provider rejected the key", with a link to a key the
+    /// person does not have). A gateway's policy refusal is about the
+    /// request: no credential is retired, and the turn is a content refusal.
+    #[test]
+    fn a_gateway_policy_refusal_is_about_the_request_not_the_key() {
+        for (status, body) in [
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                r#"{"error":{"status":403,"code":"guardrail_blocked","message":"blocked by guardrail injection-block","type":"invalid_request_error"}}"#,
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                r#"{"error":{"status":403,"code":"policy_denied","message":"denied by policy"}}"#,
+            ),
+        ] {
+            let err = classify_status(status, body, Provider::Custom);
+            assert_eq!(err.reason(), FailoverReason::ContentPolicy, "{body}");
+            assert!(!err.is_retryable(), "{body}");
+            assert!(!err.should_rotate_credential(), "{body}");
+            assert!(err.to_string().contains("refused by policy"), "{err}");
+        }
     }
 
     #[test]

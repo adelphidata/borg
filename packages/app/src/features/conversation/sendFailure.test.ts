@@ -177,6 +177,16 @@ describe("classifyFailure — the daemon's own diagnosis", () => {
       "anthropic returned 403 (auth permanent): forbidden",
       { layer: "auth", retryable: false, settings: true },
     ],
+    // Found live on the hosted Borg: the gateway's guardrail refused a turn
+    // and the card blamed the key. The exact text `classify_status` writes.
+    [
+      'custom returned 403 Forbidden (refused by policy: the gateway would not pass this request, and a retry gets the same answer): {"error":{"status":403,"code":"guardrail_blocked"}}',
+      { layer: "policy", retryable: false, settings: false },
+    ],
+    [
+      "bedrock refused this content (content policy). The provider will not answer this request as written; change the request or use another provider: blocked",
+      { layer: "policy", retryable: false, settings: false },
+    ],
   ] as const)("trusts %j over the bare status code", (raw, expected) => {
     expect(classifyFailure({ message: raw })).toMatchObject(expected);
   });
