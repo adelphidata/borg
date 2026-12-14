@@ -91,6 +91,21 @@ describe("fetchTransport", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("with no sign-in in front, a redirect fails the call and nothing more", async () => {
+    // A token-mode Borg behind some proxy that redirects: ending a sign-in
+    // that does not exist would strand the page.
+    const fetch = vi.fn(async () => signInRedirect());
+    vi.stubGlobal("fetch", fetch);
+    const transport = fetchTransport();
+
+    const first = await failure(call(transport));
+    await failure(call(transport));
+
+    expect(first.code).toBe(Status.UNKNOWN);
+    expect(first.details).toContain("redirect");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it("calls in flight when the sign-in ends report it only once", async () => {
     vi.stubGlobal(
       "fetch",
@@ -125,15 +140,19 @@ describe("fetchTransport", () => {
     expect(onSignedOut).not.toHaveBeenCalled();
   });
 
-  it("decodes binary headers", async () => {
+  it("decodes binary headers, URL-safe base64 included", async () => {
+    // 0xfb 0xff is "+/8=" in standard base64 and "-_8=" in URL-safe.
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => new Response(null, { headers: { "x-trace-bin": btoa("\u0001\u0002") } })),
+      vi.fn(
+        async () => new Response(null, { headers: { "x-std-bin": "+/8=", "x-url-bin": "-_8" } }),
+      ),
     );
 
     const [header] = (await drain(call(fetchTransport(() => {})))) as Array<{ header: Metadata }>;
 
-    expect([...(header!.header.get("x-trace-bin") as Uint8Array)]).toEqual([1, 2]);
+    expect([...(header!.header.get("x-std-bin") as Uint8Array)]).toEqual([0xfb, 0xff]);
+    expect([...(header!.header.get("x-url-bin") as Uint8Array)]).toEqual([0xfb, 0xff]);
   });
 
   it("stops reading a reply when the call is cancelled", async () => {
@@ -160,8 +179,9 @@ describe("fetchTransport", () => {
     await frames.next(); // the first data frame
     const pending = frames.next();
     controller.abort();
-    await pending.catch(() => {});
 
+    // The call ends as an abort, not as a reply that stopped short.
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(cancelled).toBe(true);
   });
 });

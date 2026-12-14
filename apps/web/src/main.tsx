@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BorgApp, type Platform } from "@borg/app";
 import { createWebTransport } from "@borg/client/web";
 import { STORAGE_KEYS } from "@borg/ui";
-import { TokenGate, createSignIn } from "./TokenGate";
+import { TokenGate, createSignIn, signedInByProxy } from "./TokenGate";
 import "@borg/ui/styles/fonts.css";
 import "@borg/ui/styles/app.css";
 
@@ -21,7 +21,7 @@ const platform: Platform = {
   kind: "web",
   transport: createWebTransport({
     getToken: () => localStorage.getItem(STORAGE_KEYS.token),
-    onSignedOut: signIn.end,
+    onSignedOut: signedInByProxy() ? signIn.end : undefined,
   }),
   // A browser tab already has window chrome; no drag strip to reserve.
   titleBarDrag: false,

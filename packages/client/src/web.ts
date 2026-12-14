@@ -17,19 +17,16 @@ export interface WebTransportOptions {
   /** Returns the current client token, or null before the user has entered one. */
   getToken: () => string | null;
   /**
-   * Runs once when the sign-in in front of this page has ended (a hosted Borg
-   * behind its organization's sign-in); every call fails as unauthenticated
-   * from then on. See `fetchTransport`.
+   * Given only behind a sign-in (a hosted Borg behind its organization's):
+   * runs once when that sign-in has ended, and every call fails as
+   * unauthenticated from then on. See `fetchTransport`.
    */
   onSignedOut?: () => void;
 }
 
 export function createWebTransport(options: WebTransportOptions): BorgTransport {
   const baseUrl = (options.baseUrl ?? globalThis.location.origin).replace(/\/$/, "");
-  const channel = createChannel(
-    `${baseUrl}/grpc`,
-    fetchTransport(options.onSignedOut ?? (() => {})),
-  );
+  const channel = createChannel(`${baseUrl}/grpc`, fetchTransport(options.onSignedOut));
   const clients = indexClients(WEB_SERVICES, (definition) =>
     createClient(definition as never, channel),
   );

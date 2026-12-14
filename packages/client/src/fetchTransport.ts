@@ -12,11 +12,12 @@ export type Transport = NonNullable<Parameters<typeof createChannel>[1]>;
  * provider, and starts a new login each time it does. Followed, the redirect
  * fails as a cross-origin fetch, which reads as "Borg is not running", so the
  * page retries, and every retry replaces the login the person is completing in
- * another tab, which then fails. So the first redirect ends the tab's
- * sign-in: `onSignedOut` runs once, and from then on every call fails at once
- * as unauthenticated without reaching the network.
+ * another tab, which then fails. So, behind a sign-in (`onSignedOut` given),
+ * the first redirect ends the tab's sign-in: `onSignedOut` runs once, and from
+ * then on every call fails at once as unauthenticated without reaching the
+ * network. With no sign-in in front, a redirect is only a failed call.
  */
-export function fetchTransport(onSignedOut: () => void): Transport {
+export function fetchTransport(onSignedOut?: () => void): Transport {
   let signedOut = false;
 
   return async function* ({ url, body, metadata, signal, method }) {
@@ -39,6 +40,9 @@ export function fetchTransport(onSignedOut: () => void): Transport {
     });
 
     if (response.type === "opaqueredirect") {
+      if (!onSignedOut) {
+        throw new ClientError(method.path, Status.UNKNOWN, `${url} answered with a redirect`);
+      }
       if (!signedOut) {
         signedOut = true;
         onSignedOut();
@@ -57,6 +61,8 @@ export function fetchTransport(onSignedOut: () => void): Transport {
       );
     }
 
+    // A cancelled call ends as an abort, never as a reply that just stopped.
+    signal.throwIfAborted();
     if (!response.body) return;
     const reader = response.body.getReader();
     const cancel = () => void reader.cancel().catch(() => {});
@@ -69,6 +75,7 @@ export function fetchTransport(onSignedOut: () => void): Transport {
       }
     } finally {
       signal.removeEventListener("abort", cancel);
+      signal.throwIfAborted();
     }
   };
 }
@@ -93,7 +100,7 @@ function toMetadata(headers: Headers): Metadata {
       for (const item of value.split(/,\s?/)) {
         metadata.append(
           key,
-          Uint8Array.from(atob(item), (c) => c.charCodeAt(0)),
+          Uint8Array.from(atob(item.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)),
         );
       }
     } else {
