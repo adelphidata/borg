@@ -507,6 +507,19 @@ export interface SettingsSnapshot {
   entries: SettingEntry[];
 }
 
+/** The stored agent picture. `png` is empty while the default head shows. */
+export interface AgentImage {
+  png: Uint8Array;
+}
+
+/**
+ * An image file as picked. Its name and type are not sent: the daemon goes
+ * by the bytes alone.
+ */
+export interface AgentImageUpload {
+  data: Uint8Array;
+}
+
 export interface SessionList {
   sessions: SessionSummary[];
 }
@@ -7535,6 +7548,140 @@ export const SettingsSnapshot: MessageFns<SettingsSnapshot> = {
   fromPartial<I extends Exact<DeepPartial<SettingsSnapshot>, I>>(object: I): SettingsSnapshot {
     const message = createBaseSettingsSnapshot();
     message.entries = object.entries?.map((e) => SettingEntry.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseAgentImage(): AgentImage {
+  return { png: new Uint8Array(0) };
+}
+
+export const AgentImage: MessageFns<AgentImage> = {
+  encode(message: AgentImage, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.png.length !== 0) {
+      writer.uint32(10).bytes(message.png);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AgentImage {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseAgentImage();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.png = reader.bytes();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): AgentImage {
+    return { png: isSet(object.png) ? bytesFromBase64(object.png) : new Uint8Array(0) };
+  },
+
+  toJSON(message: AgentImage): unknown {
+    const obj: any = {};
+    if (message.png.length !== 0) {
+      obj.png = base64FromBytes(message.png);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AgentImage>, I>>(base?: I): AgentImage {
+    return AgentImage.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AgentImage>, I>>(object: I): AgentImage {
+    const message = createBaseAgentImage();
+    message.png = object.png ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBaseAgentImageUpload(): AgentImageUpload {
+  return { data: new Uint8Array(0) };
+}
+
+export const AgentImageUpload: MessageFns<AgentImageUpload> = {
+  encode(message: AgentImageUpload, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.data.length !== 0) {
+      writer.uint32(10).bytes(message.data);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AgentImageUpload {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseAgentImageUpload();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.data = reader.bytes();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): AgentImageUpload {
+    return { data: isSet(object.data) ? bytesFromBase64(object.data) : new Uint8Array(0) };
+  },
+
+  toJSON(message: AgentImageUpload): unknown {
+    const obj: any = {};
+    if (message.data.length !== 0) {
+      obj.data = base64FromBytes(message.data);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<AgentImageUpload>, I>>(base?: I): AgentImageUpload {
+    return AgentImageUpload.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<AgentImageUpload>, I>>(object: I): AgentImageUpload {
+    const message = createBaseAgentImageUpload();
+    message.data = object.data ?? new Uint8Array(0);
     return message;
   },
 };
@@ -21678,6 +21825,36 @@ export const AdminDefinition = {
     unsetSetting: {
       name: "UnsetSetting",
       requestType: SettingKey as typeof SettingKey,
+      requestStream: false,
+      responseType: Empty as typeof Empty,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * The picture shown beside the agent's name in place of the Borg head.
+     * Set checks the upload (PNG, JPEG, GIF or WebP by content, 2 MB, 4096 px)
+     * and stores a re-encoded PNG; a refusal is INVALID_ARGUMENT with a
+     * message fit to show as it is. Clear goes back to the default head.
+     */
+    getAgentImage: {
+      name: "GetAgentImage",
+      requestType: Empty as typeof Empty,
+      requestStream: false,
+      responseType: AgentImage as typeof AgentImage,
+      responseStream: false,
+      options: {},
+    },
+    setAgentImage: {
+      name: "SetAgentImage",
+      requestType: AgentImageUpload as typeof AgentImageUpload,
+      requestStream: false,
+      responseType: AgentImage as typeof AgentImage,
+      responseStream: false,
+      options: {},
+    },
+    clearAgentImage: {
+      name: "ClearAgentImage",
+      requestType: Empty as typeof Empty,
       requestStream: false,
       responseType: Empty as typeof Empty,
       responseStream: false,

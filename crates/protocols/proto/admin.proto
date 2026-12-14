@@ -16,6 +16,14 @@ service Admin {
   rpc SetSetting(SettingMutation) returns (Empty);
   rpc UnsetSetting(SettingKey) returns (Empty);
 
+  // The picture shown beside the agent's name in place of the Borg head.
+  // Set checks the upload (PNG, JPEG, GIF or WebP by content, 2 MB, 4096 px)
+  // and stores a re-encoded PNG; a refusal is INVALID_ARGUMENT with a
+  // message fit to show as it is. Clear goes back to the default head.
+  rpc GetAgentImage(Empty) returns (AgentImage);
+  rpc SetAgentImage(AgentImageUpload) returns (AgentImage);
+  rpc ClearAgentImage(Empty) returns (Empty);
+
   // Sessions.
   rpc ListSessions(ListSessionsRequest) returns (SessionList);
   rpc GetSession(SessionRef) returns (SessionDetail);
@@ -656,6 +664,12 @@ message SettingEntry {
   string group = 6;
 }
 message SettingsSnapshot { repeated SettingEntry entries = 1; }
+
+// The stored agent picture. `png` is empty while the default head shows.
+message AgentImage { bytes png = 1; }
+// An image file as picked. Its name and type are not sent: the daemon goes
+// by the bytes alone.
+message AgentImageUpload { bytes data = 1; }
 
 message SessionList {
   repeated SessionSummary sessions = 1;

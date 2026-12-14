@@ -58,6 +58,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+image = { workspace = true }
 base64 = { workspace = true }
 # LAN discovery — `mdns-sd` is pure-Rust (no system avahi/bonjour link)
 # and runs on macOS + Linux without extra deps. `hostname` resolves the
@@ -94,3 +95,4 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 chrono = { workspace = true }
+image = { workspace = true }

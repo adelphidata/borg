@@ -435,6 +435,24 @@ impl Admin for AdminSvc {
         Ok(Response::new(Empty {}))
     }
 
+    async fn get_agent_image(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<protocols::admin::AgentImage>, TStatus> {
+        agent_image::get_agent_image().await
+    }
+
+    async fn set_agent_image(
+        &self,
+        req: Request<protocols::admin::AgentImageUpload>,
+    ) -> Result<Response<protocols::admin::AgentImage>, TStatus> {
+        agent_image::set_agent_image(req).await
+    }
+
+    async fn clear_agent_image(&self, _req: Request<Empty>) -> Result<Response<Empty>, TStatus> {
+        agent_image::clear_agent_image().await
+    }
+
     async fn list_sessions(
         &self,
         req: Request<ListSessionsRequest>,
@@ -1925,6 +1943,7 @@ impl Admin for AdminSvc {
     }
 }
 
+mod agent_image;
 mod agents;
 mod browser;
 mod credentials;
