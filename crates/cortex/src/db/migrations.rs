@@ -387,6 +387,28 @@ impl Database {
         Ok(())
     }
 
+    /// v13: the conversation, provider ids and duration of each model call,
+    /// so the Usage page can list them. `SCHEMA_SQL` carries the columns for
+    /// a fresh database; a call recorded before them has none of these.
+    pub(super) async fn migrate_v13(&self) -> Result<()> {
+        for (column, decl) in [
+            ("session_id", "TEXT"),
+            ("response_id", "TEXT"),
+            ("request_id", "TEXT"),
+            ("duration_ms", "INTEGER"),
+        ] {
+            if !self.column_exists("token_usage", column).await? {
+                self.conn
+                    .execute(
+                        &format!("ALTER TABLE token_usage ADD COLUMN {column} {decl}"),
+                        (),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove `tools.include` from every server whose list is empty; returns
     /// the names of the servers that changed.
     fn drop_empty_include_lists(servers: &mut serde_json::Value) -> Vec<String> {
@@ -879,7 +901,13 @@ CREATE TABLE IF NOT EXISTS token_usage (
     model TEXT,
     cost_usd REAL,
     cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-    cache_creation_tokens INTEGER NOT NULL DEFAULT 0
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    -- The conversation the call ran in; NULL for calls made outside one.
+    session_id TEXT,
+    -- The provider's body id (msg_..., chatcmpl-...) and header request id.
+    response_id TEXT,
+    request_id TEXT,
+    duration_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_ts ON token_usage(timestamp);
 CREATE INDEX IF NOT EXISTS idx_token_usage_model ON token_usage(model);
@@ -2020,6 +2048,50 @@ mod tests {
         assert_eq!(gates[0].command, "cargo test");
         assert_eq!(gates[0].frozen, []);
         assert_eq!(gates[1].frozen, [frozen]);
+    }
+
+    /// A call recorded by the previous release keeps its numbers and names
+    /// no conversation; the upgraded table records the conversation.
+    #[tokio::test]
+    async fn a_v12_database_keeps_its_calls_and_records_their_conversation() {
+        let db = Database::test_db().await;
+        db.log_token_usage(10, 5, 15, "openai", "gpt-4o", Some(0.5))
+            .await
+            .unwrap();
+        for column in ["session_id", "response_id", "request_id", "duration_ms"] {
+            db.conn
+                .execute(&format!("ALTER TABLE token_usage DROP COLUMN {column}"), ())
+                .await
+                .expect("rebuild the v12 table");
+        }
+        db.set_meta("schema_version", "12").await.unwrap();
+
+        db.run_migrations().await.unwrap();
+
+        db.upsert_session("s", 0, 0, 0, "m", "Chat").await.unwrap();
+        db.log_api_call(&crate::db::NewApiCall {
+            provider: "anthropic",
+            model: "m",
+            session_id: Some("s"),
+            request_id: Some("req_1"),
+            duration_ms: Some(900),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (calls, _) = db.list_api_calls("", None, 10).await.unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].session_title, "Chat");
+        assert_eq!(
+            (calls[0].request_id.as_str(), calls[0].duration_ms),
+            ("req_1", Some(900))
+        );
+        assert_eq!(calls[1].duration_ms, None);
+        assert_eq!(
+            (calls[1].model.as_str(), calls[1].cost_usd),
+            ("gpt-4o", Some(0.5))
+        );
+        assert_eq!(calls[1].session_id, "");
     }
 
     /// A fresh database and an upgraded one must have the same columns, or

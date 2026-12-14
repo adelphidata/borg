@@ -131,6 +131,8 @@ service Admin {
   // DB reads from the cli.
   rpc GetMonthlyTokenTotal(Empty) returns (MonthlyTokenTotal);
   rpc GetMonthlyTotalCost(Empty) returns (MonthlyTotalCost);
+  // Recorded model calls, newest first: metadata only, never content.
+  rpc ListApiCalls(ListApiCallsRequest) returns (ListApiCallsResponse);
 
   // BYO providers — writer-only RPCs. Reads can use Database::open_readonly.
   rpc AddProvider(AddProviderRequest) returns (Empty);
@@ -392,6 +394,45 @@ message MonthlyTokenTotal { uint64 total = 1; }
 // rows would silently render "$0.0000" in /usage instead of hiding the
 // estimated-cost line.
 message MonthlyTotalCost { double cost = 1; bool present = 2; }
+
+message ListApiCallsRequest {
+  // Words that must all appear in the provider, model, conversation title
+  // or one of the call's ids; empty lists every call.
+  string query = 1;
+  // Continue after this call id (the last one of the previous page); 0
+  // starts at the newest call.
+  int64 before_id = 2;
+  // Page size; 0 means the daemon's default.
+  uint32 limit = 3;
+}
+
+message ApiCall {
+  int64 id = 1;
+  int64 timestamp_unix = 2;
+  string provider = 3;
+  string model = 4;
+  uint64 prompt_tokens = 5;
+  uint64 completion_tokens = 6;
+  uint64 cached_input_tokens = 7;
+  uint64 cache_creation_tokens = 8;
+  double cost_usd = 9;
+  // False when the model has no price: unknown, not $0.
+  bool cost_present = 10;
+  string session_id = 11;
+  string session_title = 12;
+  // The provider's response id (msg_..., chatcmpl-...).
+  string response_id = 13;
+  // The provider's request id header (request-id, x-request-id,
+  // x-amzn-requestid), the one its support asks for.
+  string request_id = 14;
+  uint64 duration_ms = 15;
+  bool duration_present = 16;
+}
+
+message ListApiCallsResponse {
+  repeated ApiCall calls = 1;
+  bool has_more = 2;
+}
 
 message KeychainRef {
   string service = 1;

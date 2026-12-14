@@ -209,6 +209,51 @@ export interface MonthlyTotalCost {
   present: boolean;
 }
 
+export interface ListApiCallsRequest {
+  /**
+   * Words that must all appear in the provider, model, conversation title
+   * or one of the call's ids; empty lists every call.
+   */
+  query: string;
+  /**
+   * Continue after this call id (the last one of the previous page); 0
+   * starts at the newest call.
+   */
+  beforeId: number;
+  /** Page size; 0 means the daemon's default. */
+  limit: number;
+}
+
+export interface ApiCall {
+  id: number;
+  timestampUnix: number;
+  provider: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  cachedInputTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number;
+  /** False when the model has no price: unknown, not $0. */
+  costPresent: boolean;
+  sessionId: string;
+  sessionTitle: string;
+  /** The provider's response id (msg_..., chatcmpl-...). */
+  responseId: string;
+  /**
+   * The provider's request id header (request-id, x-request-id,
+   * x-amzn-requestid), the one its support asks for.
+   */
+  requestId: string;
+  durationMs: number;
+  durationPresent: boolean;
+}
+
+export interface ListApiCallsResponse {
+  calls: ApiCall[];
+  hasMore: boolean;
+}
+
 export interface KeychainRef {
   service: string;
   account: string;
@@ -3595,6 +3640,578 @@ export const MonthlyTotalCost: MessageFns<MonthlyTotalCost> = {
     const message = createBaseMonthlyTotalCost();
     message.cost = object.cost ?? 0;
     message.present = object.present ?? false;
+    return message;
+  },
+};
+
+function createBaseListApiCallsRequest(): ListApiCallsRequest {
+  return { query: "", beforeId: 0, limit: 0 };
+}
+
+export const ListApiCallsRequest: MessageFns<ListApiCallsRequest> = {
+  encode(message: ListApiCallsRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.query !== "") {
+      writer.uint32(10).string(message.query);
+    }
+    if (message.beforeId !== 0) {
+      writer.uint32(16).int64(message.beforeId);
+    }
+    if (message.limit !== 0) {
+      writer.uint32(24).uint32(message.limit);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ListApiCallsRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseListApiCallsRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.query = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.beforeId = longToNumber(reader.int64());
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.limit = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ListApiCallsRequest {
+    return {
+      query: isSet(object.query) ? globalThis.String(object.query) : "",
+      beforeId: isSet(object.beforeId)
+        ? globalThis.Number(object.beforeId)
+        : isSet(object.before_id)
+        ? globalThis.Number(object.before_id)
+        : 0,
+      limit: isSet(object.limit) ? globalThis.Number(object.limit) : 0,
+    };
+  },
+
+  toJSON(message: ListApiCallsRequest): unknown {
+    const obj: any = {};
+    if (message.query !== "") {
+      obj.query = message.query;
+    }
+    if (message.beforeId !== 0) {
+      obj.beforeId = Math.round(message.beforeId);
+    }
+    if (message.limit !== 0) {
+      obj.limit = Math.round(message.limit);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ListApiCallsRequest>, I>>(base?: I): ListApiCallsRequest {
+    return ListApiCallsRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ListApiCallsRequest>, I>>(object: I): ListApiCallsRequest {
+    const message = createBaseListApiCallsRequest();
+    message.query = object.query ?? "";
+    message.beforeId = object.beforeId ?? 0;
+    message.limit = object.limit ?? 0;
+    return message;
+  },
+};
+
+function createBaseApiCall(): ApiCall {
+  return {
+    id: 0,
+    timestampUnix: 0,
+    provider: "",
+    model: "",
+    promptTokens: 0,
+    completionTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    costUsd: 0,
+    costPresent: false,
+    sessionId: "",
+    sessionTitle: "",
+    responseId: "",
+    requestId: "",
+    durationMs: 0,
+    durationPresent: false,
+  };
+}
+
+export const ApiCall: MessageFns<ApiCall> = {
+  encode(message: ApiCall, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.id !== 0) {
+      writer.uint32(8).int64(message.id);
+    }
+    if (message.timestampUnix !== 0) {
+      writer.uint32(16).int64(message.timestampUnix);
+    }
+    if (message.provider !== "") {
+      writer.uint32(26).string(message.provider);
+    }
+    if (message.model !== "") {
+      writer.uint32(34).string(message.model);
+    }
+    if (message.promptTokens !== 0) {
+      writer.uint32(40).uint64(message.promptTokens);
+    }
+    if (message.completionTokens !== 0) {
+      writer.uint32(48).uint64(message.completionTokens);
+    }
+    if (message.cachedInputTokens !== 0) {
+      writer.uint32(56).uint64(message.cachedInputTokens);
+    }
+    if (message.cacheCreationTokens !== 0) {
+      writer.uint32(64).uint64(message.cacheCreationTokens);
+    }
+    if (message.costUsd !== 0) {
+      writer.uint32(73).double(message.costUsd);
+    }
+    if (message.costPresent !== false) {
+      writer.uint32(80).bool(message.costPresent);
+    }
+    if (message.sessionId !== "") {
+      writer.uint32(90).string(message.sessionId);
+    }
+    if (message.sessionTitle !== "") {
+      writer.uint32(98).string(message.sessionTitle);
+    }
+    if (message.responseId !== "") {
+      writer.uint32(106).string(message.responseId);
+    }
+    if (message.requestId !== "") {
+      writer.uint32(114).string(message.requestId);
+    }
+    if (message.durationMs !== 0) {
+      writer.uint32(120).uint64(message.durationMs);
+    }
+    if (message.durationPresent !== false) {
+      writer.uint32(128).bool(message.durationPresent);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ApiCall {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseApiCall();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.id = longToNumber(reader.int64());
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.timestampUnix = longToNumber(reader.int64());
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.provider = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.model = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.promptTokens = longToNumber(reader.uint64());
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.completionTokens = longToNumber(reader.uint64());
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.cachedInputTokens = longToNumber(reader.uint64());
+            continue;
+          }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.cacheCreationTokens = longToNumber(reader.uint64());
+            continue;
+          }
+          case 9: {
+            if (tag !== 73) {
+              break;
+            }
+
+            message.costUsd = reader.double();
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.costPresent = reader.bool();
+            continue;
+          }
+          case 11: {
+            if (tag !== 90) {
+              break;
+            }
+
+            message.sessionId = reader.string();
+            continue;
+          }
+          case 12: {
+            if (tag !== 98) {
+              break;
+            }
+
+            message.sessionTitle = reader.string();
+            continue;
+          }
+          case 13: {
+            if (tag !== 106) {
+              break;
+            }
+
+            message.responseId = reader.string();
+            continue;
+          }
+          case 14: {
+            if (tag !== 114) {
+              break;
+            }
+
+            message.requestId = reader.string();
+            continue;
+          }
+          case 15: {
+            if (tag !== 120) {
+              break;
+            }
+
+            message.durationMs = longToNumber(reader.uint64());
+            continue;
+          }
+          case 16: {
+            if (tag !== 128) {
+              break;
+            }
+
+            message.durationPresent = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ApiCall {
+    return {
+      id: isSet(object.id) ? globalThis.Number(object.id) : 0,
+      timestampUnix: isSet(object.timestampUnix)
+        ? globalThis.Number(object.timestampUnix)
+        : isSet(object.timestamp_unix)
+        ? globalThis.Number(object.timestamp_unix)
+        : 0,
+      provider: isSet(object.provider) ? globalThis.String(object.provider) : "",
+      model: isSet(object.model) ? globalThis.String(object.model) : "",
+      promptTokens: isSet(object.promptTokens)
+        ? globalThis.Number(object.promptTokens)
+        : isSet(object.prompt_tokens)
+        ? globalThis.Number(object.prompt_tokens)
+        : 0,
+      completionTokens: isSet(object.completionTokens)
+        ? globalThis.Number(object.completionTokens)
+        : isSet(object.completion_tokens)
+        ? globalThis.Number(object.completion_tokens)
+        : 0,
+      cachedInputTokens: isSet(object.cachedInputTokens)
+        ? globalThis.Number(object.cachedInputTokens)
+        : isSet(object.cached_input_tokens)
+        ? globalThis.Number(object.cached_input_tokens)
+        : 0,
+      cacheCreationTokens: isSet(object.cacheCreationTokens)
+        ? globalThis.Number(object.cacheCreationTokens)
+        : isSet(object.cache_creation_tokens)
+        ? globalThis.Number(object.cache_creation_tokens)
+        : 0,
+      costUsd: isSet(object.costUsd)
+        ? globalThis.Number(object.costUsd)
+        : isSet(object.cost_usd)
+        ? globalThis.Number(object.cost_usd)
+        : 0,
+      costPresent: isSet(object.costPresent)
+        ? globalThis.Boolean(object.costPresent)
+        : isSet(object.cost_present)
+        ? globalThis.Boolean(object.cost_present)
+        : false,
+      sessionId: isSet(object.sessionId)
+        ? globalThis.String(object.sessionId)
+        : isSet(object.session_id)
+        ? globalThis.String(object.session_id)
+        : "",
+      sessionTitle: isSet(object.sessionTitle)
+        ? globalThis.String(object.sessionTitle)
+        : isSet(object.session_title)
+        ? globalThis.String(object.session_title)
+        : "",
+      responseId: isSet(object.responseId)
+        ? globalThis.String(object.responseId)
+        : isSet(object.response_id)
+        ? globalThis.String(object.response_id)
+        : "",
+      requestId: isSet(object.requestId)
+        ? globalThis.String(object.requestId)
+        : isSet(object.request_id)
+        ? globalThis.String(object.request_id)
+        : "",
+      durationMs: isSet(object.durationMs)
+        ? globalThis.Number(object.durationMs)
+        : isSet(object.duration_ms)
+        ? globalThis.Number(object.duration_ms)
+        : 0,
+      durationPresent: isSet(object.durationPresent)
+        ? globalThis.Boolean(object.durationPresent)
+        : isSet(object.duration_present)
+        ? globalThis.Boolean(object.duration_present)
+        : false,
+    };
+  },
+
+  toJSON(message: ApiCall): unknown {
+    const obj: any = {};
+    if (message.id !== 0) {
+      obj.id = Math.round(message.id);
+    }
+    if (message.timestampUnix !== 0) {
+      obj.timestampUnix = Math.round(message.timestampUnix);
+    }
+    if (message.provider !== "") {
+      obj.provider = message.provider;
+    }
+    if (message.model !== "") {
+      obj.model = message.model;
+    }
+    if (message.promptTokens !== 0) {
+      obj.promptTokens = Math.round(message.promptTokens);
+    }
+    if (message.completionTokens !== 0) {
+      obj.completionTokens = Math.round(message.completionTokens);
+    }
+    if (message.cachedInputTokens !== 0) {
+      obj.cachedInputTokens = Math.round(message.cachedInputTokens);
+    }
+    if (message.cacheCreationTokens !== 0) {
+      obj.cacheCreationTokens = Math.round(message.cacheCreationTokens);
+    }
+    if (message.costUsd !== 0) {
+      obj.costUsd = floatToJson(message.costUsd);
+    }
+    if (message.costPresent !== false) {
+      obj.costPresent = message.costPresent;
+    }
+    if (message.sessionId !== "") {
+      obj.sessionId = message.sessionId;
+    }
+    if (message.sessionTitle !== "") {
+      obj.sessionTitle = message.sessionTitle;
+    }
+    if (message.responseId !== "") {
+      obj.responseId = message.responseId;
+    }
+    if (message.requestId !== "") {
+      obj.requestId = message.requestId;
+    }
+    if (message.durationMs !== 0) {
+      obj.durationMs = Math.round(message.durationMs);
+    }
+    if (message.durationPresent !== false) {
+      obj.durationPresent = message.durationPresent;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ApiCall>, I>>(base?: I): ApiCall {
+    return ApiCall.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ApiCall>, I>>(object: I): ApiCall {
+    const message = createBaseApiCall();
+    message.id = object.id ?? 0;
+    message.timestampUnix = object.timestampUnix ?? 0;
+    message.provider = object.provider ?? "";
+    message.model = object.model ?? "";
+    message.promptTokens = object.promptTokens ?? 0;
+    message.completionTokens = object.completionTokens ?? 0;
+    message.cachedInputTokens = object.cachedInputTokens ?? 0;
+    message.cacheCreationTokens = object.cacheCreationTokens ?? 0;
+    message.costUsd = object.costUsd ?? 0;
+    message.costPresent = object.costPresent ?? false;
+    message.sessionId = object.sessionId ?? "";
+    message.sessionTitle = object.sessionTitle ?? "";
+    message.responseId = object.responseId ?? "";
+    message.requestId = object.requestId ?? "";
+    message.durationMs = object.durationMs ?? 0;
+    message.durationPresent = object.durationPresent ?? false;
+    return message;
+  },
+};
+
+function createBaseListApiCallsResponse(): ListApiCallsResponse {
+  return { calls: [], hasMore: false };
+}
+
+export const ListApiCallsResponse: MessageFns<ListApiCallsResponse> = {
+  encode(message: ListApiCallsResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.calls) {
+      ApiCall.encode(v!, writer.uint32(10).fork()).join();
+    }
+    if (message.hasMore !== false) {
+      writer.uint32(16).bool(message.hasMore);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ListApiCallsResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseListApiCallsResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.calls.push(ApiCall.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.hasMore = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ListApiCallsResponse {
+    return {
+      calls: globalThis.Array.isArray(object?.calls) ? object.calls.map((e: any) => ApiCall.fromJSON(e)) : [],
+      hasMore: isSet(object.hasMore)
+        ? globalThis.Boolean(object.hasMore)
+        : isSet(object.has_more)
+        ? globalThis.Boolean(object.has_more)
+        : false,
+    };
+  },
+
+  toJSON(message: ListApiCallsResponse): unknown {
+    const obj: any = {};
+    if (message.calls?.length) {
+      obj.calls = message.calls.map((e) => ApiCall.toJSON(e));
+    }
+    if (message.hasMore !== false) {
+      obj.hasMore = message.hasMore;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ListApiCallsResponse>, I>>(base?: I): ListApiCallsResponse {
+    return ListApiCallsResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ListApiCallsResponse>, I>>(object: I): ListApiCallsResponse {
+    const message = createBaseListApiCallsResponse();
+    message.calls = object.calls?.map((e) => ApiCall.fromPartial(e)) || [];
+    message.hasMore = object.hasMore ?? false;
     return message;
   },
 };
@@ -21543,6 +22160,15 @@ export const AdminDefinition = {
       requestType: Empty as typeof Empty,
       requestStream: false,
       responseType: MonthlyTotalCost as typeof MonthlyTotalCost,
+      responseStream: false,
+      options: {},
+    },
+    /** Recorded model calls, newest first: metadata only, never content. */
+    listApiCalls: {
+      name: "ListApiCalls",
+      requestType: ListApiCallsRequest as typeof ListApiCallsRequest,
+      requestStream: false,
+      responseType: ListApiCallsResponse as typeof ListApiCallsResponse,
       responseStream: false,
       options: {},
     },

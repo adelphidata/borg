@@ -101,6 +101,7 @@ pub const HOSTED_ALLOWED: &[&str] = &[
     "borg.admin.v1.Admin/GetSetupStatus",
     "borg.admin.v1.Admin/GetMonthlyTokenTotal",
     "borg.admin.v1.Admin/GetMonthlyTotalCost",
+    "borg.admin.v1.Admin/ListApiCalls",
     "borg.admin.v1.Admin/DoctorSquelchSet",
     "borg.admin.v1.Admin/DoctorSquelchClear",
     "borg.admin.v1.Admin/GetGoal",

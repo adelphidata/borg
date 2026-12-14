@@ -28,19 +28,20 @@ use protocols::admin::{
     GoalEvent as PbGoalEvent, GoalMutation, GoalRef, HandoffClaimRequest, HandoffClaimResponse,
     HandoffFailRequest, HandoffRequest, HandoffStatusReply, HealReport,
     HeartbeatEvent as PbHeartbeatEvent, IssueClientTokenRequest, IssueClientTokenResponse,
-    KeychainRef, ListCredentialsRequest, ListSessionsRequest, LogActivityRequest, McpReloadFailure,
-    MessageView, MonthlyTokenTotal, MonthlyTotalCost, OnboardingState, PairCredentialRequest,
-    PairCredentialResponse, PairingApproval, PairingFilter, PairingRequestList,
-    PluginInstallRequest, PluginInstallResponse, ReloadRequest, ReloadResponse,
-    RemoveCredentialRequest, RemoveProviderRequest, ResetCredentialsRequest,
-    ResetCredentialsResponse, RevokedClientToken, ScheduledTask, ScheduledTaskCreate,
-    ScheduledTaskDetail, ScheduledTaskList, ScheduledTaskRef, ScheduledTaskRunList,
-    ScheduledTaskUpdate, SessionActivityEvent as PbSessionActivityEvent, SessionArchiveMutation,
-    SessionDetail, SessionList, SessionPinMutation, SessionRef, SessionSummary,
-    SessionTitleMutation, SetCredentialPriorityRequest, SetCredentialPriorityResponse,
-    SetCredentialStrategyRequest, SetSubprocessPinnedRequest, SettingEntry, SettingKey,
-    SettingMutation, SettingsSnapshot, SkillEntry as PbSkillEntry, SkillList as PbSkillList,
-    SubprocessSnapshot, TriggerHeartbeatRequest, TunnelStatusReply, WarningList, WebhookRef,
+    KeychainRef, ListApiCallsRequest, ListApiCallsResponse, ListCredentialsRequest,
+    ListSessionsRequest, LogActivityRequest, McpReloadFailure, MessageView, MonthlyTokenTotal,
+    MonthlyTotalCost, OnboardingState, PairCredentialRequest, PairCredentialResponse,
+    PairingApproval, PairingFilter, PairingRequestList, PluginInstallRequest,
+    PluginInstallResponse, ReloadRequest, ReloadResponse, RemoveCredentialRequest,
+    RemoveProviderRequest, ResetCredentialsRequest, ResetCredentialsResponse, RevokedClientToken,
+    ScheduledTask, ScheduledTaskCreate, ScheduledTaskDetail, ScheduledTaskList, ScheduledTaskRef,
+    ScheduledTaskRunList, ScheduledTaskUpdate, SessionActivityEvent as PbSessionActivityEvent,
+    SessionArchiveMutation, SessionDetail, SessionList, SessionPinMutation, SessionRef,
+    SessionSummary, SessionTitleMutation, SetCredentialPriorityRequest,
+    SetCredentialPriorityResponse, SetCredentialStrategyRequest, SetSubprocessPinnedRequest,
+    SettingEntry, SettingKey, SettingMutation, SettingsSnapshot, SkillEntry as PbSkillEntry,
+    SkillList as PbSkillList, SubprocessSnapshot, TriggerHeartbeatRequest, TunnelStatusReply,
+    WarningList, WebhookRef,
 };
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1404,6 +1405,13 @@ impl Admin for AdminSvc {
         }))
     }
 
+    async fn list_api_calls(
+        &self,
+        req: Request<ListApiCallsRequest>,
+    ) -> Result<Response<ListApiCallsResponse>, TStatus> {
+        usage::list_api_calls(req).await
+    }
+
     // ── Provider CRUD (writer-only) ──────────────────────────────────────
 
     async fn add_provider(
@@ -1927,6 +1935,7 @@ mod helpers;
 mod scheduled_tasks;
 mod setup;
 mod subscriptions;
+mod usage;
 use helpers::NameSetting;
 use helpers::{
     approved_sender_row_to_proto, build_primary_pool, credential_pool_to_proto, goal_to_detail,

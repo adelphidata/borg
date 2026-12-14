@@ -2160,16 +2160,20 @@ impl Agent {
         }
         let cost = crate::llm::call_cost_usd(usage, cache_ttl);
         if let Err(e) = db
-            .log_token_usage_with_cache(
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                total,
-                usage.cached_input_tokens,
-                usage.cache_creation_tokens,
-                &usage.provider,
-                &usage.model,
-                cost,
-            )
+            .log_api_call(&crate::db::NewApiCall {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                total_tokens: total,
+                cached_input_tokens: usage.cached_input_tokens,
+                cache_creation_tokens: usage.cache_creation_tokens,
+                provider: &usage.provider,
+                model: &usage.model,
+                cost_usd: cost,
+                session_id,
+                response_id: usage.response_id.as_deref(),
+                request_id: usage.request_id.as_deref(),
+                duration_ms: usage.duration_ms,
+            })
             .await
         {
             warn!("Failed to log token usage: {e}");

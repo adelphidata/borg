@@ -7,5 +7,6 @@
   "unread": "borg.unread.v2",
   "sidebarCollapsed": "borg.sidebarCollapsed",
   "settingsAdvanced": "borg.settingsAdvanced",
-  "skillFolds": "borg.skillFolds"
+  "skillFolds": "borg.skillFolds",
+  "usageCalls": "borg.usageCalls"
 }
