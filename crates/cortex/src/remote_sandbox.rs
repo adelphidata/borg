@@ -37,10 +37,29 @@ pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 
 /// A command may run for minutes; the connection must not give up first.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How much longer than the time a call asks for its connection is kept, so
+/// the sandbox's own timeout is the one that answers.
+const CALL_MARGIN: Duration = Duration::from_secs(60);
 
-/// What the model is told when the sandbox does not answer, so it can say so
-/// or try again instead of inventing a result.
+/// What the model is told when the sandbox could not be connected to, so it
+/// can say so or try again instead of inventing a result.
 const UNREACHABLE: &str = "Error: the sandbox is not reachable right now (it may still be starting). Nothing ran. Try again in a few seconds.";
+/// What the model is told when a call was sent and no answer came back. The
+/// call may have had its effect, so it must not be told that nothing ran.
+const NO_ANSWER: &str = "Error: the sandbox stopped answering before this call finished. It may have run in part or in full, and may still be running. Check what is in the workspace before running it again.";
+
+/// How long a call's connection is kept: [`CALL_TIMEOUT`], or longer when
+/// the call itself asks for more time than that.
+fn call_budget(args: &Value) -> Duration {
+    let asked = args.get("timeout_ms").and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+    });
+    asked.map_or(CALL_TIMEOUT, |ms| {
+        CALL_TIMEOUT.max(Duration::from_millis(ms).saturating_add(CALL_MARGIN))
+    })
+}
 
 /// One tool call, as the Borg sends it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,8 +165,9 @@ impl RemoteSandbox {
         })
     }
 
-    /// Run one tool in the sandbox. A sandbox that cannot be reached is an
-    /// answer the model can act on, not a failed turn.
+    /// Run one tool in the sandbox. A sandbox that cannot be reached, or
+    /// that stops answering, is an answer the model can act on, not a failed
+    /// turn.
     pub async fn call_tool(&self, name: &str, args: &Value) -> Result<ToolOutput> {
         let request = ToolRequest {
             name: name.to_owned(),
@@ -157,7 +177,7 @@ impl RemoteSandbox {
             .http
             .post(format!("{}/v1/tool", self.url))
             .bearer_auth(&self.token)
-            .timeout(CALL_TIMEOUT)
+            .timeout(call_budget(args))
             .json(&request)
             .send()
             .await;
@@ -165,7 +185,13 @@ impl RemoteSandbox {
             Ok(response) => response,
             Err(e) => {
                 tracing::warn!(error = %e, "the sandbox did not answer");
-                return Ok(ToolOutput::Text(UNREACHABLE.to_owned()));
+                // Only a call that never connected is known not to have run.
+                let told = if e.is_connect() {
+                    UNREACHABLE
+                } else {
+                    NO_ANSWER
+                };
+                return Ok(ToolOutput::Text(told.to_owned()));
             }
         };
         let status = response.status();
@@ -173,7 +199,14 @@ impl RemoteSandbox {
             tracing::warn!(%status, "the sandbox refused a tool call");
             return Err(anyhow!("the sandbox refused the call ({status})"));
         }
-        response.json::<ToolReply>().await?.into_output()
+        match response.json::<ToolReply>().await {
+            Ok(reply) => reply.into_output(),
+            // The call was accepted and its answer was cut off.
+            Err(e) => {
+                tracing::warn!(error = %e, "the sandbox's answer did not arrive whole");
+                Ok(ToolOutput::Text(NO_ANSWER.to_owned()))
+            }
+        }
     }
 
     /// The bytes of one file in the sandbox, refused past [`MAX_FILE_BYTES`].
@@ -361,6 +394,45 @@ mod tests {
             failed.into_output().unwrap_err().to_string(),
             "no such file"
         );
+    }
+
+    #[test]
+    fn a_call_that_asks_for_more_time_keeps_its_connection_longer() {
+        assert_eq!(call_budget(&json!({"command": "ls"})), CALL_TIMEOUT);
+        assert_eq!(call_budget(&json!({"timeout_ms": 1000})), CALL_TIMEOUT);
+        let hour = 60 * 60 * 1000;
+        let asked = Duration::from_millis(hour) + CALL_MARGIN;
+        assert_eq!(call_budget(&json!({"timeout_ms": hour})), asked);
+        assert_eq!(call_budget(&json!({"timeout_ms": hour.to_string()})), asked);
+        assert!(call_budget(&json!({"timeout_ms": u64::MAX})) > asked);
+    }
+
+    #[tokio::test]
+    async fn only_a_call_that_never_connected_is_said_not_to_have_run() {
+        let text = |output| match output {
+            ToolOutput::Text(text) => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        // A port nothing listens on: the call never left.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nowhere = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let sandbox = RemoteSandbox::new(&nowhere, "t").unwrap();
+        let refused = sandbox.call_tool(tn::RUN_SHELL, &json!({})).await.unwrap();
+        assert_eq!(text(refused), UNREACHABLE);
+
+        // A sandbox that takes the call and goes away before answering.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+        });
+        let sandbox = RemoteSandbox::new(&url, "t").unwrap();
+        let dropped = sandbox.call_tool(tn::RUN_SHELL, &json!({})).await.unwrap();
+        assert_eq!(text(dropped), NO_ANSWER);
     }
 
     #[test]
