@@ -95,6 +95,7 @@ export {
   useTheme,
 } from "./lib/theme";
 export type { Theme, ThemePreference } from "./lib/theme";
+export { AgentImageSource, useAgentImageSrc } from "./lib/agentImage";
 export { useIsMobile } from "./lib/useIsMobile";
 export { usePauseAnimationsWhenHidden } from "./lib/pauseWhenHidden";
 export { STORAGE_KEYS } from "./lib/storageKeys";

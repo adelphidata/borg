@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { Sidebar } from "./Sidebar";
 import { ChatIcon } from "../components/icons";
+import { AgentImageSource } from "../lib/agentImage";
 import type { AppRoute } from "../types";
 import type { SidebarProps } from "./Sidebar";
 
@@ -214,6 +215,33 @@ describe("Sidebar collapse", () => {
       // Decorative: open, the agent's name sits beside it.
       const head = screen.getByRole("presentation") as HTMLImageElement;
       expect(head.getAttribute("src")).toContain("borg-head");
+      cleanup();
+    }
+  });
+
+  it("wears the owner's chosen picture in place of the head, square and unstretched", () => {
+    const src = "data:image/png;base64,AAAA";
+    for (const collapsed of [false, true]) {
+      render(
+        <AgentImageSource src={src}>
+          <MemoryRouter>
+            <Sidebar
+              routes={[]}
+              recents={[]}
+              onOpenRecent={() => {}}
+              onArchiveRecent={() => {}}
+              onNewConversation={() => {}}
+              onSeeAllConversations={() => {}}
+              collapsed={collapsed}
+              onToggleCollapsed={() => {}}
+            />
+          </MemoryRouter>
+        </AgentImageSource>,
+      );
+      const head = screen.getByRole("presentation") as HTMLImageElement;
+      expect(head.getAttribute("src")).toBe(src);
+      expect(head.getAttribute("height")).toBe(head.getAttribute("width"));
+      expect(head.style.objectFit).toBe("contain");
       cleanup();
     }
   });

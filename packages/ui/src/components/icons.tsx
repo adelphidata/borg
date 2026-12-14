@@ -40,6 +40,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { useAgentImageSrc } from "../lib/agentImage";
 
 export type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 
@@ -63,18 +64,24 @@ const HEAD_SRC = new URL("../assets/borg-head.webp", import.meta.url).href;
 const HEAD_ASPECT = 264 / 384;
 
 /**
- * Borg's face, the brand mark. Decorative: wherever it shows, the name next to
- * it or the greeting under it already says who this is.
+ * Borg's face, the brand mark, or the picture the owner chose in its place
+ * (`AgentImageSource`). Decorative: wherever it shows, the name next to it or
+ * the greeting under it already says who this is.
+ *
+ * A chosen picture can be any shape, so it gets a square of the same width
+ * and is fitted inside it whole rather than stretched to the head's cut-out.
  */
 export function BorgHead({ width, className }: { width: number; className?: string }) {
+  const custom = useAgentImageSrc();
   return (
     <img
-      src={HEAD_SRC}
+      src={custom ?? HEAD_SRC}
       alt=""
       width={width}
-      height={Math.round(width * HEAD_ASPECT)}
+      height={custom ? width : Math.round(width * HEAD_ASPECT)}
       draggable={false}
       className={className}
+      style={custom ? { objectFit: "contain" } : undefined}
     />
   );
 }
