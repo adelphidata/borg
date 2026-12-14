@@ -712,6 +712,8 @@ mod tests {
                 provider_cost_usd: None,
                 response_id: None,
                 upstream: None,
+                request_id: None,
+                duration_ms: None,
             })
         };
         let first = serde_json::json!({"type": "thinking", "thinking": "stale", "signature": "s0"});
@@ -815,6 +817,8 @@ mod tests {
                     provider_cost_usd: None,
                     response_id: None,
                     upstream: None,
+                    request_id: None,
+                    duration_ms: None,
                 }),
                 StreamEvent::Done,
             ] {

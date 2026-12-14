@@ -252,6 +252,8 @@ mod tests {
             provider_cost_usd: None,
             response_id: None,
             upstream: None,
+            request_id: None,
+            duration_ms: None,
         })));
         assert_eq!(w.idle_cycles(), 0);
         for _ in 0..(THRESHOLD - 1) {

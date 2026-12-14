@@ -584,6 +584,20 @@ impl Provider {
         self.meta().name
     }
 
+    /// The response header that carries this provider's request id, the
+    /// handle its support asks for. Recorded per call on the Usage page.
+    pub fn request_id_header(self) -> Option<&'static str> {
+        match self {
+            Provider::OpenAi => Some("x-request-id"),
+            Provider::Anthropic | Provider::ClaudeCodeOAuth => Some("request-id"),
+            Provider::Bedrock => Some("x-amzn-requestid"),
+            // TODO: the other providers' request-id headers (Azure
+            // `apim-request-id`, Gemini/Vertex, xAI, OpenRouter, ...) once
+            // each is checked against a live response.
+            _ => None,
+        }
+    }
+
     /// Infer the provider from an API key's distinctive prefix.
     ///
     /// Returns `Some(provider)` only when the prefix is unambiguous

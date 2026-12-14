@@ -50,6 +50,15 @@ fn read_request(sock: &mut std::net::TcpStream) -> String {
 /// recorded before its reply is sent, so a client that has its reply sees
 /// its request counted.
 pub(crate) fn serve_sse<B: AsRef<str> + Send + 'static>(bodies: Vec<B>) -> (String, Requests) {
+    serve_sse_with_headers(bodies, "")
+}
+
+/// [`serve_sse`], with `headers` (each line ending in `\r\n`) added to
+/// every reply.
+pub(crate) fn serve_sse_with_headers<B: AsRef<str> + Send + 'static>(
+    bodies: Vec<B>,
+    headers: &'static str,
+) -> (String, Requests) {
     use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let port = listener.local_addr().expect("local addr").port();
@@ -69,7 +78,7 @@ pub(crate) fn serve_sse<B: AsRef<str> + Send + 'static>(bodies: Vec<B>) -> (Stri
             let _ = sock.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-                     Connection: close\r\n\r\n{}",
+                     {headers}Connection: close\r\n\r\n{}",
                     body.as_ref()
                 )
                 .as_bytes(),

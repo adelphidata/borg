@@ -405,6 +405,8 @@ fn event_to_stream(event: CliEvent) -> Option<StreamEvent> {
                 provider_cost_usd: None,
                 response_id: None,
                 upstream: None,
+                request_id: None,
+                duration_ms: None,
             })
         }),
         "result" => {

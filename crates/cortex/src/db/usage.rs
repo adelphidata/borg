@@ -3,7 +3,7 @@ use chrono::Datelike;
 use libsql::params;
 use tracing::instrument;
 
-use super::models::{ModelUsageRow, TokenSummary};
+use super::models::{ApiCallRow, ModelUsageRow, NewApiCall, TokenSummary};
 use super::Database;
 
 impl Database {
@@ -44,23 +44,114 @@ impl Database {
         model: &str,
         cost_usd: Option<f64>,
     ) -> Result<()> {
+        self.log_api_call(&NewApiCall {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: total,
+            cached_input_tokens: cached_input,
+            cache_creation_tokens: cache_creation,
+            provider,
+            model,
+            cost_usd,
+            ..NewApiCall::default()
+        })
+        .await
+    }
+
+    /// Record one model call: its token counts, cost and identifiers.
+    pub async fn log_api_call(&self, call: &NewApiCall<'_>) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
-        self.conn.execute(
-            "INSERT INTO token_usage (timestamp, prompt_tokens, completion_tokens, total_tokens, provider, model, cost_usd, cached_input_tokens, cache_creation_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params!(
-                now,
-                prompt as i64,
-                completion as i64,
-                total as i64,
-                provider,
-                model,
-                cost_usd,
-                cached_input as i64,
-                cache_creation as i64,
-            ),
-        ).await?;
+        self.conn
+            .execute(
+                "INSERT INTO token_usage (timestamp, prompt_tokens, completion_tokens, total_tokens,
+                     provider, model, cost_usd, cached_input_tokens, cache_creation_tokens,
+                     session_id, response_id, request_id, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params!(
+                    now,
+                    call.prompt_tokens as i64,
+                    call.completion_tokens as i64,
+                    call.total_tokens as i64,
+                    call.provider,
+                    call.model,
+                    call.cost_usd,
+                    call.cached_input_tokens as i64,
+                    call.cache_creation_tokens as i64,
+                    call.session_id,
+                    call.response_id,
+                    call.request_id,
+                    call.duration_ms.map(|ms| ms as i64),
+                ),
+            )
+            .await?;
         Ok(())
+    }
+
+    /// One page of recorded model calls, newest first: what each call cost
+    /// and which model, provider and conversation it was. No content.
+    ///
+    /// `search` is split on whitespace and every word must appear in the
+    /// provider, the model, the conversation's title or one of the call's
+    /// ids (case-insensitive).
+    /// `before_id` continues from the last row of the previous page. Returns
+    /// the rows and whether older ones remain.
+    #[instrument(skip_all)]
+    pub async fn list_api_calls(
+        &self,
+        search: &str,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<ApiCallRow>, bool)> {
+        let limit = limit.clamp(1, 500);
+        let mut sql = String::from(
+            "SELECT t.id, t.timestamp, COALESCE(t.provider, ''), COALESCE(t.model, ''),
+                    t.prompt_tokens, t.completion_tokens, t.cached_input_tokens,
+                    t.cache_creation_tokens, t.cost_usd, COALESCE(t.session_id, ''),
+                    COALESCE(s.title, ''), COALESCE(t.response_id, ''),
+                    COALESCE(t.request_id, ''), t.duration_ms
+             FROM token_usage t LEFT JOIN sessions s ON s.id = t.session_id
+             WHERE 1 = 1",
+        );
+        let mut args: Vec<libsql::Value> = Vec::new();
+        if let Some(id) = before_id {
+            args.push(id.into());
+            sql.push_str(&format!(" AND t.id < ?{}", args.len()));
+        }
+        for word in search.split_whitespace() {
+            args.push(format!("%{}%", escape_like(word)).into());
+            let n = args.len();
+            sql.push_str(&format!(
+                " AND (t.provider LIKE ?{n} ESCAPE '\\' OR t.model LIKE ?{n} ESCAPE '\\' \
+                 OR s.title LIKE ?{n} ESCAPE '\\' OR t.response_id LIKE ?{n} ESCAPE '\\' \
+                 OR t.request_id LIKE ?{n} ESCAPE '\\')"
+            ));
+        }
+        args.push(i64::from(limit + 1).into());
+        sql.push_str(&format!(" ORDER BY t.id DESC LIMIT ?{}", args.len()));
+
+        let mut rows = self.conn.query(&sql, args).await?;
+        let mut calls = Vec::new();
+        while let Some(row) = rows.next().await? {
+            calls.push(ApiCallRow {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                provider: row.get(2)?,
+                model: row.get(3)?,
+                prompt_tokens: row.get::<i64>(4)?.max(0) as u64,
+                completion_tokens: row.get::<i64>(5)?.max(0) as u64,
+                cached_input_tokens: row.get::<i64>(6)?.max(0) as u64,
+                cache_creation_tokens: row.get::<i64>(7)?.max(0) as u64,
+                cost_usd: row.get(8)?,
+                session_id: row.get(9)?,
+                session_title: row.get(10)?,
+                response_id: row.get(11)?,
+                request_id: row.get(12)?,
+                duration_ms: row.get::<Option<i64>>(13)?.map(|ms| ms.max(0) as u64),
+            });
+        }
+        let has_more = calls.len() > limit as usize;
+        calls.truncate(limit as usize);
+        Ok((calls, has_more))
     }
 
     /// Cumulative prompt cache tokens since `since_ts` (Unix seconds).
@@ -231,12 +322,137 @@ impl Database {
     }
 }
 
+/// Escape `%`, `_` and the escape character itself, so a searched word
+/// matches literally inside a `LIKE ... ESCAPE '\'` pattern.
+fn escape_like(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     async fn fresh_db() -> Database {
         Database::test_db().await
+    }
+
+    async fn log_call(
+        db: &Database,
+        provider: &str,
+        model: &str,
+        cost_usd: Option<f64>,
+        session_id: Option<&str>,
+    ) {
+        db.log_api_call(&NewApiCall {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            cached_input_tokens: 80,
+            cache_creation_tokens: 5,
+            provider,
+            model,
+            cost_usd,
+            session_id,
+            ..NewApiCall::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_api_calls_returns_metadata_newest_first_with_the_conversation_title() {
+        let db = fresh_db().await;
+        db.upsert_session("s1", 0, 0, 0, "m", "Plan the trip")
+            .await
+            .unwrap();
+        log_call(&db, "anthropic", "claude-sonnet-4", Some(0.25), Some("s1")).await;
+        log_call(&db, "openai", "gpt-4o", None, None).await;
+
+        let (calls, more) = db.list_api_calls("", None, 50).await.unwrap();
+        assert!(!more);
+        assert_eq!(calls.len(), 2);
+        // Newest first: the unpriced call outside any conversation.
+        assert_eq!(calls[0].provider, "openai");
+        assert_eq!(calls[0].cost_usd, None);
+        assert_eq!(calls[0].session_title, "");
+        let first = &calls[1];
+        assert_eq!(
+            (
+                first.model.as_str(),
+                first.prompt_tokens,
+                first.completion_tokens
+            ),
+            ("claude-sonnet-4", 100, 20)
+        );
+        assert_eq!(
+            (first.cached_input_tokens, first.cache_creation_tokens),
+            (80, 5)
+        );
+        assert_eq!(first.cost_usd, Some(0.25));
+        assert_eq!(first.session_id, "s1");
+        assert_eq!(first.session_title, "Plan the trip");
+    }
+
+    #[tokio::test]
+    async fn list_api_calls_pages_without_skipping_or_repeating() {
+        let db = fresh_db().await;
+        for i in 0..5 {
+            log_call(&db, "p", &format!("m{i}"), None, None).await;
+        }
+        let (page1, more1) = db.list_api_calls("", None, 2).await.unwrap();
+        let (page2, more2) = db.list_api_calls("", Some(page1[1].id), 2).await.unwrap();
+        let (page3, more3) = db.list_api_calls("", Some(page2[1].id), 2).await.unwrap();
+        let models: Vec<_> = [page1, page2, page3]
+            .concat()
+            .into_iter()
+            .map(|c| c.model)
+            .collect();
+        assert_eq!(models, ["m4", "m3", "m2", "m1", "m0"]);
+        assert_eq!((more1, more2, more3), (true, true, false));
+    }
+
+    #[tokio::test]
+    async fn list_api_calls_search_needs_every_word_across_provider_model_and_title() {
+        let db = fresh_db().await;
+        db.upsert_session("s1", 0, 0, 0, "m", "Weekly report")
+            .await
+            .unwrap();
+        log_call(&db, "anthropic", "claude-sonnet-4", None, Some("s1")).await;
+        log_call(&db, "anthropic", "claude-haiku-4", None, None).await;
+        log_call(&db, "openai", "gpt-4o", None, Some("s1")).await;
+
+        let models =
+            |calls: Vec<ApiCallRow>| calls.into_iter().map(|c| c.model).collect::<Vec<_>>();
+        let search = |q: &'static str| {
+            let db = &db;
+            async move { models(db.list_api_calls(q, None, 50).await.unwrap().0) }
+        };
+        assert_eq!(
+            search("ANTHROPIC").await,
+            ["claude-haiku-4", "claude-sonnet-4"]
+        );
+        assert_eq!(search("weekly").await, ["gpt-4o", "claude-sonnet-4"]);
+        assert_eq!(search("anthropic  weekly").await, ["claude-sonnet-4"]);
+        assert!(search("mistral").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_api_calls_search_treats_like_wildcards_literally() {
+        let db = fresh_db().await;
+        log_call(&db, "p", "gpt-4o", None, None).await;
+        log_call(&db, "p", "my_model", None, None).await;
+        let (calls, _) = db.list_api_calls("%", None, 50).await.unwrap();
+        assert!(calls.is_empty(), "a bare % must not match everything");
+        let (calls, _) = db.list_api_calls("_", None, 50).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, "my_model");
     }
 
     #[tokio::test]

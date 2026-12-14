@@ -628,6 +628,70 @@ pub struct ModelUsageRow {
 /// `cost_present` is `false` when no row in the window had a non-null
 /// `cost_usd` — the formatter uses this to hide the cost section rather
 /// than render a misleading `$0.00`.
+/// One recorded model call, as the Usage page lists it: metadata only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiCallRow {
+    /// Row id; newer calls have larger ids.
+    pub id: i64,
+    /// When the call finished, Unix seconds.
+    pub timestamp: i64,
+    /// Provider id (`anthropic`, `openai`, ...); empty when unrecorded.
+    pub provider: String,
+    /// Model id sent to the provider; empty when unrecorded.
+    pub model: String,
+    /// Input tokens.
+    pub prompt_tokens: u64,
+    /// Output tokens.
+    pub completion_tokens: u64,
+    /// Input tokens served from the prompt cache.
+    pub cached_input_tokens: u64,
+    /// Input tokens written to the prompt cache.
+    pub cache_creation_tokens: u64,
+    /// Cost in USD; `None` when the model has no price.
+    pub cost_usd: Option<f64>,
+    /// Conversation the call ran in; empty when none.
+    pub session_id: String,
+    /// That conversation's title; empty when none or untitled.
+    pub session_title: String,
+    /// The provider's id for the response body (`msg_…`, `chatcmpl-…`);
+    /// empty when the wire carried none.
+    pub response_id: String,
+    /// The provider's request id from its response headers, the one its
+    /// support asks for; empty when unrecorded.
+    pub request_id: String,
+    /// Wall-clock time from sending the request to the end of the answer.
+    pub duration_ms: Option<u64>,
+}
+
+/// One model call to record, as [`Database::log_api_call`] takes it.
+#[derive(Debug, Default)]
+pub struct NewApiCall<'a> {
+    /// Input tokens.
+    pub prompt_tokens: u64,
+    /// Output tokens.
+    pub completion_tokens: u64,
+    /// Total tokens as the provider counted them.
+    pub total_tokens: u64,
+    /// Input tokens served from the prompt cache.
+    pub cached_input_tokens: u64,
+    /// Input tokens written to the prompt cache.
+    pub cache_creation_tokens: u64,
+    /// Provider id.
+    pub provider: &'a str,
+    /// Model id.
+    pub model: &'a str,
+    /// Cost in USD; `None` when the model has no price.
+    pub cost_usd: Option<f64>,
+    /// Conversation the call ran in.
+    pub session_id: Option<&'a str>,
+    /// The provider's response id.
+    pub response_id: Option<&'a str>,
+    /// The provider's request id header.
+    pub request_id: Option<&'a str>,
+    /// Wall-clock duration of the call.
+    pub duration_ms: Option<u64>,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct TokenSummary {
     /// Sum of `prompt_tokens` over the window.

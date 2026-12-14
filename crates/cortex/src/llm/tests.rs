@@ -535,6 +535,8 @@ async fn openrouter_cost_event_uses_usage_cost_verbatim() {
         provider_cost_usd: Some("0.000123".to_string()),
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-1", Some(&usage), "openai/gpt-4o-mini");
@@ -564,6 +566,8 @@ async fn openrouter_missing_cost_emits_unknown_cost() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-2", Some(&usage), "openai/gpt-4o-mini");
@@ -875,6 +879,8 @@ async fn openai_cost_event_uses_static_price_table() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-3", Some(&usage), "gpt-4.1");
@@ -905,6 +911,8 @@ async fn xai_cost_event_uses_static_price_table() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-xai", Some(&usage), "grok-4");
@@ -934,6 +942,8 @@ async fn anthropic_cost_event_uses_static_price_table() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-4", Some(&usage), "claude-sonnet-4");
@@ -962,6 +972,8 @@ async fn anthropic_cost_event_prices_prompt_cache_reads_and_writes() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-4b", Some(&usage), "claude-sonnet-4");
@@ -990,6 +1002,8 @@ async fn unknown_openai_model_emits_unknown_cost() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     client.emit_cost_event_best_effort("req-5", Some(&usage), "missing-model");
@@ -1041,6 +1055,8 @@ async fn sink_panic_is_caught_and_does_not_propagate() {
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     };
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6088,4 +6104,113 @@ fn a_pool_with_every_key_removed_names_the_fix() {
     // Keys that are only cooling are a wait, not a dead key.
     let cooling = pool_exhausted_message(Provider::Anthropic, true);
     assert!(!cooling.to_lowercase().contains("api key"), "{cooling}");
+}
+
+/// Each provider names its request id in its own response header; the
+/// Usage page shows that id, so the right header must be read for each, and
+/// a provider whose header is not known records none rather than a guess.
+#[test]
+fn header_request_id_reads_each_providers_own_header() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-request-id", "req_openai"),
+        ("request-id", "req_anthropic"),
+        ("x-amzn-requestid", "bedrock-uuid"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    for (provider, expected) in [
+        (Provider::OpenAi, Some("req_openai")),
+        (Provider::Anthropic, Some("req_anthropic")),
+        (Provider::ClaudeCodeOAuth, Some("req_anthropic")),
+        (Provider::Bedrock, Some("bedrock-uuid")),
+        (Provider::Gemini, None),
+    ] {
+        assert_eq!(
+            header_request_id(provider, &headers).as_deref(),
+            expected,
+            "{provider:?}"
+        );
+    }
+    let mut blank = HeaderMap::new();
+    blank.insert("request-id", HeaderValue::from_static("  "));
+    assert_eq!(header_request_id(Provider::Anthropic, &blank), None);
+}
+
+/// A real call through each first-party wire carries the header request id
+/// and the call's duration on the usage it reports, next to the body's own
+/// response id.
+#[tokio::test]
+async fn usage_carries_the_header_request_id_and_duration_for_openai_and_anthropic() {
+    use super::test_server::serve_sse_with_headers;
+    const OPENAI_STREAM: &str = concat!(
+        "data: {\"id\":\"chatcmpl-9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"chatcmpl-9\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const ANTHROPIC_STREAM: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_9\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[],\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    for (provider, model, body, header, request_id, response_id) in [
+        (
+            "openai",
+            "gpt-4.1",
+            OPENAI_STREAM,
+            "x-request-id: req_oa\r\n",
+            "req_oa",
+            "chatcmpl-9",
+        ),
+        (
+            "anthropic",
+            "claude-sonnet-4",
+            ANTHROPIC_STREAM,
+            "request-id: req_ant\r\n",
+            "req_ant",
+            "msg_9",
+        ),
+    ] {
+        let (url, _) = serve_sse_with_headers(vec![body], header);
+        let env_var = format!("BORG_TEST_{}_REQUEST_ID", provider.to_uppercase());
+        std::env::set_var(&env_var, "sk-test");
+        let mut config = Config::default();
+        config.llm.provider = Some(provider.to_string());
+        config.llm.api_key_env = env_var;
+        config.llm.model = model.to_string();
+        config.llm.base_url = Some(url);
+        config.llm.max_retries = 0;
+        let mut client = LlmClient::new(&config).await.expect("client builds");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.chat_streamed_checked(&[Message::user("hi")]),
+        )
+        .await
+        .expect("the call must complete promptly")
+        .unwrap_or_else(|e| panic!("{provider}: {e}"));
+
+        let usage = client.take_usage();
+        let last = usage
+            .last()
+            .unwrap_or_else(|| panic!("{provider}: no usage"));
+        assert_eq!(last.request_id.as_deref(), Some(request_id), "{provider}");
+        assert_eq!(last.response_id.as_deref(), Some(response_id), "{provider}");
+        assert!(last.duration_ms.is_some(), "{provider}: no duration");
+        assert_eq!(
+            (last.prompt_tokens, last.completion_tokens),
+            (11, 7),
+            "{provider}"
+        );
+    }
 }

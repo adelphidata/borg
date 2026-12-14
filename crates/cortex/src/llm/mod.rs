@@ -30,6 +30,28 @@ fn short_request_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// The provider's request id, read from the response header that provider
+/// uses for it. `None` when the provider's header is not known or absent.
+fn header_request_id(provider: Provider, headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(provider.request_id_header()?)?
+        .to_str()
+        .ok()?
+        .trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Fill in what only the client knows about a call: the header request id
+/// and how long the call took. A value the parser already set is kept.
+fn stamp_call_metadata(usage: &mut UsageData, request_id: Option<&str>, elapsed: Duration) {
+    if usage.request_id.is_none() {
+        usage.request_id = request_id.map(str::to_string);
+    }
+    if usage.duration_ms.is_none() {
+        usage.duration_ms = Some(elapsed.as_millis() as u64);
+    }
+}
+
 /// One structured line per completed call — the accounting record an
 /// operator greps for when a bill or a provider ticket needs a response id.
 /// Carries counts and identifiers only; never request or response content.
@@ -254,6 +276,14 @@ pub struct UsageData {
     /// The upstream that actually served the call, when an aggregator names
     /// it (OpenRouter's chunk-level `provider`). `None` on first-party wires.
     pub upstream: Option<String>,
+    /// The provider's request id from its response headers — what its
+    /// support asks for, distinct from `response_id`. Stamped by the client
+    /// from [`Provider::request_id_header`]; `None` when that provider's
+    /// header is not known or was absent.
+    pub request_id: Option<String>,
+    /// Wall-clock time from sending the request to the usage report, which
+    /// providers send at the end of the answer. Stamped by the client.
+    pub duration_ms: Option<u64>,
 }
 
 /// Why a stream is paused before a retry. Only the two causes whose wait is
@@ -2108,14 +2138,19 @@ impl LlmClient {
         transport::extract_provider_cost_usd(usage)
     }
 
+    /// Stamp each usage report in `action` with the call's header request id
+    /// and its duration so far, and keep the last one in `last_usage`.
     fn maybe_capture_usage_from_action(
-        action: &crate::sse::SseAction,
+        action: &mut crate::sse::SseAction,
         last_usage: &mut Option<UsageData>,
+        request_id: Option<&str>,
+        elapsed: Duration,
     ) {
         match action {
             crate::sse::SseAction::Emit(events) | crate::sse::SseAction::Done(events) => {
                 for event in events {
                     if let StreamEvent::Usage(usage) = event {
+                        stamp_call_metadata(usage, request_id, elapsed);
                         *last_usage = Some(usage.clone());
                     }
                 }
@@ -2126,7 +2161,8 @@ impl LlmClient {
 
     /// Read one response stream to its end through `transport`.
     ///
-    /// `observe` sees every parsed action before its events are sent.
+    /// `observe` sees every parsed action before its events are sent, and
+    /// may amend them.
     ///
     /// A connection that closes cleanly is a complete response only when the
     /// parser saw the completion marker of the wire. Without the marker the
@@ -2143,7 +2179,7 @@ impl LlmClient {
         chunk_timeout_secs: u64,
         provider: &str,
         model: &str,
-        mut observe: impl FnMut(&crate::sse::SseAction),
+        mut observe: impl FnMut(&mut crate::sse::SseAction),
     ) -> std::result::Result<(), LlmError>
     where
         S: futures_util::Stream<Item = Result<B, E>> + Unpin,
@@ -2162,8 +2198,9 @@ impl LlmClient {
                     chunk_timeout_secs,
                     MAX_SSE_BUFFER,
                     |line| {
-                        let action = transport.parse_stream_line(line, provider, model, &mut state);
-                        observe(&action);
+                        let mut action =
+                            transport.parse_stream_line(line, provider, model, &mut state);
+                        observe(&mut action);
                         action
                     },
                 )
@@ -2177,9 +2214,9 @@ impl LlmClient {
                     chunk_timeout_secs,
                     MAX_SSE_BUFFER,
                     |payload| {
-                        let action =
+                        let mut action =
                             transport.parse_stream_payload(payload, provider, model, &mut state);
-                        observe(&action);
+                        observe(&mut action);
                         action
                     },
                 )
@@ -3583,6 +3620,7 @@ impl LlmClient {
             }
         };
 
+        let request_id = header_request_id(self.provider, response.headers());
         let stream = response.bytes_stream();
         let provider_str = self.provider.as_str().to_string();
         let model_str = self.llm_config.model.clone();
@@ -3615,7 +3653,12 @@ impl LlmClient {
                     first_byte_ms = Some(lc_start.elapsed().as_millis() as u64);
                 }
                 line_count += 1;
-                Self::maybe_capture_usage_from_action(action, &mut last_usage);
+                Self::maybe_capture_usage_from_action(
+                    action,
+                    &mut last_usage,
+                    request_id.as_deref(),
+                    lc_start.elapsed(),
+                );
             },
         )
         .await;
@@ -3681,6 +3724,7 @@ impl LlmClient {
         let started = Instant::now();
 
         let response = self.send_request(&request_url, &body, &cancel).await?;
+        let request_id = header_request_id(self.provider, response.headers());
         // The `send_request` timeout only bounds the wait for response
         // *headers* — a provider that returns 200 and then stalls the body
         // would otherwise hang this read forever. Same budget, body phase.
@@ -3700,12 +3744,15 @@ impl LlmClient {
 
         // A provider error carried inside a 200 body is already classified
         // by the parser; everything else is a malformed body, which is fatal.
-        let parsed = transport
+        let mut parsed = transport
             .parse_chat_response(response_json, self.provider.as_str(), &request_model)
             .map_err(|e| match e.downcast::<LlmError>() {
                 Ok(classified) => classified,
                 Err(other) => LlmError::fatal(other),
             })?;
+        if let Some(usage) = parsed.usage.as_mut() {
+            stamp_call_metadata(usage, request_id.as_deref(), started.elapsed());
+        }
         log_call_completed(&request_model, parsed.usage.as_ref(), started.elapsed());
         self.emit_cost_event_best_effort(req_id, parsed.usage.as_ref(), &request_model);
         Ok((parsed.message, parsed.usage))

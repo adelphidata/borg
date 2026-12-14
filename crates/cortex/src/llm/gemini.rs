@@ -1010,6 +1010,8 @@ fn parse_gemini_response(
             provider_cost_usd: None,
             response_id: None,
             upstream: None,
+            request_id: None,
+            duration_ms: None,
         }
     });
 
@@ -1225,6 +1227,8 @@ pub(crate) fn parse_gemini_sse_line(
             provider_cost_usd: None,
             response_id: None,
             upstream: None,
+            request_id: None,
+            duration_ms: None,
         };
         state.accumulator.usage = Some(usage.clone());
         events.push(StreamEvent::Usage(usage));

@@ -1026,6 +1026,8 @@ mod tests {
                 provider_cost_usd: None,
                 response_id: None,
                 upstream: None,
+                request_id: None,
+                duration_ms: None,
             }),
             &mut tokens,
             &mut writes,

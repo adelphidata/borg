@@ -565,6 +565,8 @@ pub(crate) fn parse_openai_sse_line(
                     provider_cost_usd,
                     response_id: state.response_id.clone(),
                     upstream: state.upstream.clone(),
+                    request_id: None,
+                    duration_ms: None,
                 }));
             }
 
@@ -824,6 +826,8 @@ pub(crate) fn parse_anthropic_sse_line(
                     provider_cost_usd: None,
                     response_id: pending_response_id.clone(),
                     upstream: None,
+                    request_id: None,
+                    duration_ms: None,
                 }));
             }
             if let Some(stop_reason) = event["delta"]["stop_reason"].as_str() {
@@ -1030,6 +1034,8 @@ impl Transport for OpenAiCompatTransport {
             provider_cost_usd: extract_provider_cost_usd(&usage),
             response_id: non_empty(resp.id.clone()),
             upstream: non_empty(resp.provider.clone()),
+            request_id: None,
+            duration_ms: None,
         });
 
         Ok(TransportResponse { message, usage })
@@ -1148,6 +1154,8 @@ impl Transport for AnthropicTransport {
                 provider_cost_usd: None,
                 response_id: non_empty(response["id"].as_str().map(String::from)),
                 upstream: None,
+                request_id: None,
+                duration_ms: None,
             }
         });
 
@@ -1857,6 +1865,8 @@ fn parse_bedrock_event_payload(
                 provider_cost_usd: None,
                 response_id: None,
                 upstream: None,
+                request_id: None,
+                duration_ms: None,
             })]);
         }
     }
@@ -1964,6 +1974,8 @@ fn parse_bedrock_chat_response(
         provider_cost_usd: None,
         response_id: None,
         upstream: None,
+        request_id: None,
+        duration_ms: None,
     });
 
     Ok(TransportResponse { message, usage })
