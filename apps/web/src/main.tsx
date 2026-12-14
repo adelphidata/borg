@@ -21,7 +21,7 @@ const platform: Platform = {
   kind: "web",
   transport: createWebTransport({
     getToken: () => localStorage.getItem(STORAGE_KEYS.token),
-    onSignedOut: signedInByProxy() ? signIn.end : undefined,
+    signIn: signedInByProxy() ? signIn : undefined,
   }),
   // A browser tab already has window chrome; no drag strip to reserve.
   titleBarDrag: false,

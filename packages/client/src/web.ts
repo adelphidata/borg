@@ -1,6 +1,6 @@
 import { createChannel, createClient, Metadata } from "nice-grpc-web";
 import { indexClients, resolveMethod, toBorgError } from "./dispatch.js";
-import { fetchTransport } from "./fetchTransport.js";
+import { fetchTransport, type SignInLatch } from "./fetchTransport.js";
 import { WEB_SERVICES } from "./services.js";
 import type { BorgTransport, MethodPath, StreamHandlers, Unsubscribe } from "./transport.js";
 
@@ -17,16 +17,16 @@ export interface WebTransportOptions {
   /** Returns the current client token, or null before the user has entered one. */
   getToken: () => string | null;
   /**
-   * Given only behind a sign-in (a hosted Borg behind its organization's):
-   * runs once when that sign-in has ended, and every call fails as
-   * unauthenticated from then on. See `fetchTransport`.
+   * Given only behind a sign-in (a hosted Borg behind its organization's): the
+   * transport ends it on the first redirect to the identity provider, and
+   * makes no call while it is ended. See `fetchTransport`.
    */
-  onSignedOut?: () => void;
+  signIn?: SignInLatch;
 }
 
 export function createWebTransport(options: WebTransportOptions): BorgTransport {
   const baseUrl = (options.baseUrl ?? globalThis.location.origin).replace(/\/$/, "");
-  const channel = createChannel(`${baseUrl}/grpc`, fetchTransport(options.onSignedOut));
+  const channel = createChannel(`${baseUrl}/grpc`, fetchTransport(options.signIn));
   const clients = indexClients(WEB_SERVICES, (definition) =>
     createClient(definition as never, channel),
   );

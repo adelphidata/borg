@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientError, Metadata, Status } from "nice-grpc-web";
-import { fetchTransport, SIGNED_OUT, type Transport } from "./fetchTransport.js";
+import { fetchTransport, SIGNED_OUT, type SignInLatch, type Transport } from "./fetchTransport.js";
 
 /**
  * The transport is driven the way `nice-grpc-web` drives it: one call with a
@@ -48,6 +48,17 @@ const signInRedirect = () => ({ type: "opaqueredirect", status: 0, ok: false }) 
 
 afterEach(() => vi.unstubAllGlobals());
 
+/** A sign-in that ends when told to, as the page's is. */
+function latch(): SignInLatch & { end: ReturnType<typeof vi.fn> } {
+  let ended = false;
+  return {
+    ended: () => ended,
+    end: vi.fn(() => {
+      ended = true;
+    }),
+  };
+}
+
 describe("fetchTransport", () => {
   it("sends the framed request with its metadata and reads the reply back as frames", async () => {
     const fetch = vi.fn(
@@ -58,7 +69,7 @@ describe("fetchTransport", () => {
     );
     vi.stubGlobal("fetch", fetch);
 
-    const frames = (await drain(call(fetchTransport(() => {})))) as Array<{
+    const frames = (await drain(call(fetchTransport(latch())))) as Array<{
       type: string;
       header?: Metadata;
       data?: Uint8Array;
@@ -74,21 +85,37 @@ describe("fetchTransport", () => {
     expect(frames.slice(1).map((f) => [...(f.data ?? [])])).toEqual([[0, 0, 0, 0, 1, 9]]);
   });
 
-  it("ends the sign-in on the first redirect, once, and stops reaching the network", async () => {
+  it("ends the sign-in on the first redirect and stops reaching the network", async () => {
     // The edge's sign-in lapsed: every call is redirected to the identity
     // provider, and each redirect would start another login.
     const fetch = vi.fn(async () => signInRedirect());
     vi.stubGlobal("fetch", fetch);
-    const onSignedOut = vi.fn();
-    const transport = fetchTransport(onSignedOut);
+    const signIn = latch();
+    const transport = fetchTransport(signIn);
 
     const first = await failure(call(transport));
     const later = await failure(call(transport));
 
     expect([first.code, later.code]).toEqual([Status.UNAUTHENTICATED, Status.UNAUTHENTICATED]);
     expect(later.details).toBe(SIGNED_OUT);
-    expect(onSignedOut).toHaveBeenCalledTimes(1);
+    expect(signIn.end).toHaveBeenCalledTimes(1);
+    // When the refused request was sent, so another tab can tell whether
+    // the refusal is older than its own sign-in.
+    expect(signIn.end.mock.calls[0]![0]).toBeLessThanOrEqual(Date.now());
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes no call once the sign-in has ended elsewhere", async () => {
+    // Another tab saw the redirect first; this one must not start a login.
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const signIn = latch();
+    signIn.end(Date.now());
+
+    const error = await failure(call(fetchTransport(signIn)));
+
+    expect(error.code).toBe(Status.UNAUTHENTICATED);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("with no sign-in in front, a redirect fails the call and nothing more", async () => {
@@ -106,19 +133,6 @@ describe("fetchTransport", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("calls in flight when the sign-in ends report it only once", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => signInRedirect()),
-    );
-    const onSignedOut = vi.fn();
-    const transport = fetchTransport(onSignedOut);
-
-    await Promise.all([failure(call(transport)), failure(call(transport))]);
-
-    expect(onSignedOut).toHaveBeenCalledTimes(1);
-  });
-
   it.each([
     [401, Status.UNAUTHENTICATED],
     [403, Status.PERMISSION_DENIED],
@@ -131,13 +145,13 @@ describe("fetchTransport", () => {
       "fetch",
       vi.fn(async () => new Response("no", { status: http })),
     );
-    const onSignedOut = vi.fn();
+    const signIn = latch();
 
-    const error = await failure(call(fetchTransport(onSignedOut)));
+    const error = await failure(call(fetchTransport(signIn)));
 
     expect(error.code).toBe(status);
     expect(error.details).toBe(`Received HTTP ${http} response: no`);
-    expect(onSignedOut).not.toHaveBeenCalled();
+    expect(signIn.end).not.toHaveBeenCalled();
   });
 
   it("decodes binary headers, URL-safe base64 included", async () => {
@@ -149,7 +163,7 @@ describe("fetchTransport", () => {
       ),
     );
 
-    const [header] = (await drain(call(fetchTransport(() => {})))) as Array<{ header: Metadata }>;
+    const [header] = (await drain(call(fetchTransport(latch())))) as Array<{ header: Metadata }>;
 
     expect([...(header!.header.get("x-std-bin") as Uint8Array)]).toEqual([0xfb, 0xff]);
     expect([...(header!.header.get("x-url-bin") as Uint8Array)]).toEqual([0xfb, 0xff]);
@@ -171,10 +185,7 @@ describe("fetchTransport", () => {
       vi.fn(async () => new Response(body)),
     );
 
-    const frames = call(
-      fetchTransport(() => {}),
-      controller.signal,
-    )[Symbol.asyncIterator]();
+    const frames = call(fetchTransport(latch()), controller.signal)[Symbol.asyncIterator]();
     await frames.next(); // header
     await frames.next(); // the first data frame
     const pending = frames.next();
