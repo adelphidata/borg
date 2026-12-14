@@ -64,6 +64,8 @@ pub mod message_processing;
 /// WebUI / the official `openai` SDK point at borg as if it were
 /// OpenAI's API.
 pub mod openai_compat;
+/// Serves the files a Borg has published.
+pub mod published;
 /// Fault-tolerance primitives: backoff, retry, circuit breaker, rate
 /// limit, HTTP retry, challenge throttling.
 pub mod resilience;

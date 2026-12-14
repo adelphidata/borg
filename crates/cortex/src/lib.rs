@@ -155,6 +155,8 @@ pub mod process_registry;
 pub mod project_doc;
 /// Provider trait + registry — uniform interface over all LLM transports.
 pub mod providers;
+/// Files a Borg has published, and the links they are served at.
+pub mod published;
 /// Per-session rate limiting for tool calls and actions.
 pub mod rate_guard;
 /// Shared token-bucket rate limiter (per-MCP-server, per-WASM-plugin throttles).

@@ -1020,6 +1020,9 @@ impl Agent {
                 &self.config,
                 &self.execution_context,
             ),
+            crate::tool::Tool::PublishFile(args) => {
+                crate::tool::publish_file::handle(args, &self.config).await
+            }
             crate::tool::Tool::RunShell(args) => {
                 crate::tool::run_shell::handle(
                     args,

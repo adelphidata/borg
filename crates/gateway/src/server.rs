@@ -1077,7 +1077,8 @@ fn build_router(
         return probes
             .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
             .with_state(state)
-            .merge(web_surface);
+            .merge(web_surface)
+            .merge(crate::published::router(hosted));
     }
 
     probes
@@ -1098,6 +1099,7 @@ fn build_router(
         .merge(build_subscription_events_router(config))
         .merge(build_mcp_http_router(config))
         .merge(web_surface)
+        .merge(crate::published::router(None))
 }
 
 /// Probe `http://{addr}/healthz` to detect an already-running gateway

@@ -54,6 +54,7 @@ const PRIMARY_TOOLS: &[(&str, ToolGroup)] = &[
     (crate::tool::names::APPLY_PATCH, ToolGroup::Fs),
     (crate::tool::names::READ_FILE, ToolGroup::Fs),
     (crate::tool::names::LIST_DIR, ToolGroup::Fs),
+    (crate::tool::names::PUBLISH_FILE, ToolGroup::Fs),
     // Runtime
     (crate::tool::names::RUN_SHELL, ToolGroup::Runtime),
     // Discovery
@@ -936,6 +937,7 @@ mod tests {
             tool_names::RUN_SHELL,
             tool_names::READ_FILE,
             tool_names::LIST_DIR,
+            tool_names::PUBLISH_FILE,
             tool_names::WEB_FETCH,
             tool_names::WEB_SEARCH,
             tool_names::SCHEDULE,

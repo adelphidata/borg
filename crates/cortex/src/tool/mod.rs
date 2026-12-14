@@ -45,6 +45,7 @@ pub(crate) mod meetings;
 pub(crate) mod memory_search;
 pub(crate) mod multi_agent;
 pub(crate) mod phone_call;
+pub(crate) mod publish_file;
 pub(crate) mod read_file;
 pub(crate) mod read_memory;
 pub(crate) mod request_user_input;
@@ -74,6 +75,7 @@ pub(crate) use meetings::MeetingsArgs;
 pub(crate) use memory_search::MemorySearchArgs;
 pub(crate) use multi_agent::MultiAgentArgs;
 pub(crate) use phone_call::PhoneCallArgs;
+pub(crate) use publish_file::PublishFileArgs;
 pub(crate) use read_file::ReadFileArgs;
 pub(crate) use read_memory::ReadMemoryArgs;
 pub(crate) use request_user_input::RequestUserInputArgs;
@@ -109,6 +111,7 @@ pub(crate) enum Tool {
     CreateChannel(ApplyPatchArgs),
     ReadFile(ReadFileArgs),
     ListDir(ListDirArgs),
+    PublishFile(PublishFileArgs),
 
     // Shell
     RunShell(RunShellArgs),
@@ -207,6 +210,7 @@ impl Tool {
             tn::CREATE_CHANNEL => Tool::CreateChannel(from(tn::CREATE_CHANNEL, args)?),
             tn::READ_FILE => Tool::ReadFile(from(tn::READ_FILE, args)?),
             tn::LIST_DIR => Tool::ListDir(from(tn::LIST_DIR, args)?),
+            tn::PUBLISH_FILE => Tool::PublishFile(from(tn::PUBLISH_FILE, args)?),
 
             // Shell
             tn::RUN_SHELL => Tool::RunShell(from(tn::RUN_SHELL, args)?),
@@ -271,6 +275,7 @@ impl Tool {
             Tool::CreateChannel(_) => tn::CREATE_CHANNEL,
             Tool::ReadFile(_) => tn::READ_FILE,
             Tool::ListDir(_) => tn::LIST_DIR,
+            Tool::PublishFile(_) => tn::PUBLISH_FILE,
             Tool::RunShell(_) => tn::RUN_SHELL,
             Tool::WebFetch(_) => tn::WEB_FETCH,
             Tool::WebSearch(_) => tn::WEB_SEARCH,
@@ -329,6 +334,7 @@ impl Tool {
             Tool::Meetings(_)
             | Tool::WriteMemory(_)
             | Tool::CreateChannel(_)
+            | Tool::PublishFile(_)
             | Tool::RunShell(_)
             | Tool::List(_)
             | Tool::Schedule(_)
@@ -388,6 +394,7 @@ impl Tool {
             | Tool::ApplyPatch(_)
             | Tool::ApplySkillPatch(_)
             | Tool::CreateChannel(_)
+            | Tool::PublishFile(_)
             | Tool::RunShell(_)
             | Tool::Schedule(_)
             | Tool::ManageTasks(_)
@@ -419,6 +426,7 @@ impl Tool {
             Tool::ApplyPatch(_)
             | Tool::ApplySkillPatch(_)
             | Tool::CreateChannel(_)
+            | Tool::PublishFile(_)
             | Tool::ReadFile(_)
             | Tool::ListDir(_) => ToolGroup::Fs,
             Tool::RunShell(_) => ToolGroup::Runtime,
@@ -586,6 +594,7 @@ mod tests {
             (tn::CREATE_CHANNEL, json!({"patch":"p"})),
             (tn::READ_FILE, json!({"path":"a.rs"})),
             (tn::LIST_DIR, json!({})),
+            (tn::PUBLISH_FILE, json!({"path":"a.html"})),
             (tn::RUN_SHELL, json!({"command":"true"})),
             (tn::WEB_FETCH, json!({"url":"https://example.com"})),
             (tn::WEB_SEARCH, json!({"query":"rust"})),
@@ -690,6 +699,7 @@ mod tests {
             (tn::CREATE_CHANNEL, json!({"patch":"p"})),
             (tn::READ_FILE, json!({"path":"a.rs"})),
             (tn::LIST_DIR, json!({})),
+            (tn::PUBLISH_FILE, json!({"path":"a.html"})),
             (tn::RUN_SHELL, json!({"command":"true"})),
             (tn::WEB_FETCH, json!({"url":"https://example.com"})),
             (tn::WEB_SEARCH, json!({"query":"q"})),

@@ -12,6 +12,8 @@ pub const APPLY_PATCH: &str = "apply_patch";
 pub const RUN_SHELL: &str = "run_shell";
 pub const READ_FILE: &str = "read_file";
 pub const LIST_DIR: &str = "list_dir";
+/// Take a file out of the sandbox and get the link it is served at.
+pub const PUBLISH_FILE: &str = "publish_file";
 
 // ── Web tools ──
 pub const WEB_FETCH: &str = "web_fetch";
@@ -87,6 +89,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     RUN_SHELL,
     READ_FILE,
     LIST_DIR,
+    PUBLISH_FILE,
     WEB_FETCH,
     WEB_SEARCH,
     SCHEDULE,

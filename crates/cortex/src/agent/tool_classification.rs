@@ -76,6 +76,7 @@ pub fn mutating_tool_names() -> &'static [&'static str] {
         "manage_tasks",
         "phone_call",
         "projects",
+        "publish_file",
         "run_shell",
         "schedule",
         "send_to_agent",

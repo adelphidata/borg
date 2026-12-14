@@ -42,6 +42,10 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
         "Read file contents with line numbers, images, PDFs",
     ),
     (tool_names::LIST_DIR, "List directory contents"),
+    (
+        tool_names::PUBLISH_FILE,
+        "Publish a sandbox file and get a link to it",
+    ),
     (tool_names::WEB_FETCH, "Fetch URL content"),
     (tool_names::WEB_SEARCH, "Search the web"),
     (tool_names::BROWSER, "Control headless Chrome browser (web pages only, not the desktop)"),
@@ -104,7 +108,30 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
 /// Prefer adding actions/parameters to an existing tool over creating a new one.
 /// If a new tool is truly needed, ensure it cannot be achieved via `run_shell` or
 /// an existing tool with an extra action variant.
+/// What the model must know when its file and shell tools run in a sandbox
+/// and not on the Borg's own machine.
+const SANDBOX_NOTE: &str = " This runs in your private sandbox, a separate Linux machine: files live under /workspace, there is no internet access (pip, npm and curl to the outside fail), and python3, node and git are installed. The user cannot see the sandbox's files; use publish_file to give them one.";
+
+/// With a sandbox, say where the file and shell tools run, and offer
+/// `publish_file`, the one way a file leaves it.
+fn describe_sandbox(defs: &mut Vec<ToolDefinition>) {
+    for def in defs.iter_mut() {
+        if def.function.name == tool_names::RUN_SHELL {
+            def.function.description.push_str(SANDBOX_NOTE);
+        }
+    }
+    defs.push(ToolDefinition::new(tool_names::PUBLISH_FILE, "Give the user a file from your sandbox: a web page, PDF, report, spreadsheet, image or any other file you made. Copies the file out of the sandbox and returns a link the user can open (web pages open in the browser, other files download). This is the only way to hand over a file or a link; never invent a URL. A web page must be one self-contained HTML file with its CSS and JavaScript inline.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file in the sandbox (relative to /workspace or absolute)"}},"required":["path"]})));
+}
+
 pub async fn core_tool_definitions(config: &Config) -> Vec<ToolDefinition> {
+    core_tool_definitions_for(config, crate::remote_sandbox::current().is_some()).await
+}
+
+/// [`core_tool_definitions`], for a Borg that has a sandbox or has none.
+pub(crate) async fn core_tool_definitions_for(
+    config: &Config,
+    sandboxed: bool,
+) -> Vec<ToolDefinition> {
     let mut defs = vec![
         ToolDefinition::new(tool_names::WRITE_MEMORY, "Write/append/patch/remove long-term memory. SINGLE op: give 'filename'+'content' (overwrites; set 'append' to add, or 'old_text' to replace exactly one matching span and keep the rest). BATCH: give 'operations' to apply several add/replace/remove changes in ONE atomic call (e.g. free space by removing/replacing AND add a new entry) instead of spreading them over multiple turns — if any op is invalid the whole batch is rejected and nothing is written. A successful batch is final; do not repeat it. Use scope='global' or a scoped key such as 'project:abc' when isolation matters; a top-level scope applies to every op. When the owner tells you what to call them, pass 'user_name' (alone or with an entry).", serde_json::json!({"type":"object","properties":{"filename":{"type":"string","description":"Memory entry name (single-op mode). A trailing .md is stripped for backward compatibility."},"content":{"type":"string","description":"Content to write (single-op mode)."},"old_text":{"type":"string","description":"Exact current text that 'content' replaces; must match exactly once (single-op mode)."},"append":{"type":"boolean","description":"Append instead of overwriting (single-op mode).","default":false},"scope":{"type":"string","description":"Memory scope. Defaults to 'global'; may also be values like 'project:abc' or another configured scoped-memory key.","default":"global"},"operations":{"type":"array","description":"Batch mode: a list of memory changes applied atomically against the final per-entry token budget. When present, the single-op fields above are ignored.","items":{"type":"object","properties":{"action":{"type":"string","enum":["add","replace","remove"],"description":"add appends (creates if missing); replace overwrites; remove deletes. With old_text either verb patches one span."},"filename":{"type":"string","description":"Memory entry name."},"content":{"type":"string","description":"Content for add/replace (omit for remove)."},"old_text":{"type":"string","description":"Exact current text that 'content' replaces; must match exactly once."},"append":{"type":"boolean","description":"Append instead of overwrite for add/replace.","default":false},"scope":{"type":"string","description":"Memory scope; inherits the top-level scope (default 'global'). Must not conflict with it."}},"required":["action","filename"]}},"user_name":{"type":"string","description":"What the owner wants to be called. Saved to settings and shown in the app."}}})),
         ToolDefinition::new(tool_names::READ_MEMORY, "Read a long-term memory entry by name and optional scope.", serde_json::json!({"type":"object","properties":{"filename":{"type":"string","description":"Memory entry name to read"},"scope":{"type":"string","description":"Memory scope. Defaults to 'global'.","default":"global"}},"required":["filename"]})),
@@ -115,6 +142,10 @@ pub async fn core_tool_definitions(config: &Config) -> Vec<ToolDefinition> {
         ToolDefinition::new(tool_names::READ_FILE, "Read a file's contents. Returns raw file text for code and data files (including CSV), renders images visually, and auto-converts documents to Markdown — PDF, Word (.doc/.docx), PowerPoint (.ppt/.pptx), Excel (.xls/.xlsx), OpenDocument (.odt/.ods/.odp), RTF and EPUB. Conversion happens locally. A converted document is a read-only view: the file on disk stays binary and cannot be edited with apply_patch. Use offset/limit to read specific line ranges of large files.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"File path (relative to cwd or absolute)"},"offset":{"type":"integer","description":"Start line, 1-based (default: 1)"},"limit":{"type":"integer","description":"Max lines to read (default: all, truncated at max_chars)"},"max_chars":{"type":"integer","description":"Max characters to return (default: 50000)"}},"required":["path"]})),
         ToolDefinition::new(tool_names::LIST_DIR, "List the contents of a directory. Returns file and subdirectory names with types and sizes. Pass `fuzzy_match` to instead get a ranked, flat list of files whose paths fuzzy-match the query (e.g. \"parser\", \"agent loop\") — useful for locating files by approximate name without invoking shell `find`/`rg`.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Directory path (relative to cwd or absolute). Defaults to current directory."},"depth":{"type":"integer","description":"Maximum depth to recurse (default: 1, max: 3). Ignored when fuzzy_match is set (walk uses an internal noisy-dir filter)."},"include_hidden":{"type":"boolean","description":"Include hidden files/dirs (default: false)"},"fuzzy_match":{"type":"string","description":"Optional fuzzy query. When provided, returns the top-ranked file paths under `path` instead of the directory tree."},"max_results":{"type":"integer","description":"Cap on fuzzy-match results (default: 50, max: 500)."},"offset":{"type":"integer","description":"0-based line offset into the rendered listing for pagination."},"limit":{"type":"integer","description":"Maximum number of lines to return after offset (max: 500). Output will include a footer reporting the window."}}})),
     ];
+
+    if sandboxed {
+        describe_sandbox(&mut defs);
+    }
 
     if config.web.enabled {
         defs.push(ToolDefinition::new(tool_names::WEB_FETCH, "Fetch a URL and return its text content. HTML pages are automatically converted to plain text.", serde_json::json!({"type":"object","properties":{"url":{"type":"string","description":"The URL to fetch"},"max_chars":{"type":"integer","description":"Maximum characters to return (default: 50000)","default":50000}},"required":["url"]})));
@@ -838,7 +869,8 @@ mod tests {
         // matched against its summary (both directions of the guard).
         config.mcp.enabled = true;
         config.mcp.tool_search_mode = crate::config::mcp::McpToolSearchMode::On;
-        let defs = core_tool_definitions(&config).await;
+        // With a sandbox, so `publish_file` is produced too.
+        let defs = core_tool_definitions_for(&config, true).await;
 
         let summary_names: std::collections::HashSet<&str> =
             TOOL_SUMMARIES.iter().map(|(n, _)| *n).collect();
