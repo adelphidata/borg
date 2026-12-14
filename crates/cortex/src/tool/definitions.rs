@@ -120,7 +120,7 @@ fn describe_sandbox(defs: &mut Vec<ToolDefinition>) {
             def.function.description.push_str(SANDBOX_NOTE);
         }
     }
-    defs.push(ToolDefinition::new(tool_names::PUBLISH_FILE, "Give the user a file from your sandbox: a web page, PDF, report, spreadsheet, image or any other file you made. Copies the file out of the sandbox and returns a link the user can open (web pages open in the browser, other files download). This is the only way to hand over a file or a link; never invent a URL. A web page must be one self-contained HTML file with its CSS and JavaScript inline.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file in the sandbox (relative to /workspace or absolute)"}},"required":["path"]})));
+    defs.push(ToolDefinition::new(tool_names::PUBLISH_FILE, "Give the user a file from your sandbox: a web page, PDF, report, spreadsheet, image or any other file you made. Copies the file out of the sandbox and returns a link the user can open (web pages open in the browser, other files download). This is the only way to hand over a file or a link; never invent a URL. A web page must be one self-contained HTML file with its CSS and JavaScript inline; what it keeps in localStorage or cookies lasts only until the tab is closed.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file in the sandbox (relative to /workspace or absolute)"}},"required":["path"]})));
 }
 
 pub async fn core_tool_definitions(config: &Config) -> Vec<ToolDefinition> {

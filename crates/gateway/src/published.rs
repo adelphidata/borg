@@ -77,6 +77,56 @@ impl Published {
     }
 }
 
+/// What a published page gets in place of the browser storage its sandbox
+/// takes away. A sandboxed page has no origin, so reading `localStorage`,
+/// `sessionStorage` or `document.cookie` throws, and a page that keeps a high
+/// score or a theme there stops at that line. This gives it storage that
+/// lasts until the tab closes. It runs only where the real one throws.
+const STORAGE_STAND_IN: &str = concat!(
+    "<script>(function(){function m(){var d=Object.create(null);return{",
+    "getItem:function(k){k=String(k);return k in d?d[k]:null},",
+    "setItem:function(k,v){d[String(k)]=String(v)},",
+    "removeItem:function(k){delete d[String(k)]},",
+    "clear:function(){d=Object.create(null)},",
+    "key:function(i){var k=Object.keys(d);return i<k.length?k[i]:null},",
+    "get length(){return Object.keys(d).length}}}",
+    "['localStorage','sessionStorage'].forEach(function(n){try{window[n].length}",
+    "catch(e){try{Object.defineProperty(window,n,{value:m(),configurable:true})}catch(_){}}});",
+    "try{document.cookie}catch(e){try{var c='';Object.defineProperty(document,'cookie',",
+    "{get:function(){return c},set:function(v){c=String(v).split(';')[0]},configurable:true})}",
+    "catch(_){}}})();</script>"
+);
+
+/// How far into a page its `<head>` is looked for.
+const HEAD_SEARCH_BYTES: usize = 64 * 1024;
+
+/// `html` with [`STORAGE_STAND_IN`] placed before any script of its own:
+/// after `<head>`, else after `<html>`, else after the doctype, else first.
+/// It is never put before a doctype, which would change how the page renders.
+fn with_storage_stand_in(html: Vec<u8>) -> Vec<u8> {
+    let start = &html[..html.len().min(HEAD_SEARCH_BYTES)];
+    let lower = start.to_ascii_lowercase();
+    let after_tag = |open: &[u8]| {
+        let at = lower.windows(open.len()).position(|w| w == open)?;
+        // `<head>` and `<head lang>`, not `<header>`.
+        let next = *lower.get(at + open.len())?;
+        (next == b'>' || next.is_ascii_whitespace()).then_some(())?;
+        lower[at..]
+            .iter()
+            .position(|b| *b == b'>')
+            .map(|end| at + end + 1)
+    };
+    let at = after_tag(b"<head")
+        .or_else(|| after_tag(b"<html"))
+        .or_else(|| after_tag(b"<!doctype"))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(html.len() + STORAGE_STAND_IN.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(STORAGE_STAND_IN.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
+}
+
 async fn serve(
     State(state): State<Published>,
     Path((owner, id, name)): Path<(String, String, String)>,
@@ -106,6 +156,11 @@ async fn serve(
         "attachment"
     };
 
+    let bytes = if mime == mime_guess::mime::TEXT_HTML {
+        with_storage_stand_in(bytes)
+    } else {
+        bytes
+    };
     let mut response = bytes.into_response();
     let out = response.headers_mut();
     let mut set = |name, value: &str| {
@@ -239,5 +294,35 @@ mod tests {
         )
         .await;
         assert_eq!(wrong_owner.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn the_storage_stand_in_goes_before_a_pages_own_scripts_and_after_its_doctype() {
+        let placed = |html: &str| {
+            let out = String::from_utf8(with_storage_stand_in(html.as_bytes().to_vec())).unwrap();
+            let at = out
+                .find(STORAGE_STAND_IN)
+                .expect("the stand-in is in the page");
+            assert_eq!(
+                out.replace(STORAGE_STAND_IN, ""),
+                html,
+                "the page itself is unchanged"
+            );
+            out[..at].to_string()
+        };
+        assert_eq!(
+            placed("<!DOCTYPE html><html><HEAD lang=\"en\"><script>a()</script></head></html>"),
+            "<!DOCTYPE html><html><HEAD lang=\"en\">"
+        );
+        assert_eq!(
+            placed("<!doctype html><html><body><header>x</header>"),
+            "<!doctype html><html>"
+        );
+        assert_eq!(
+            placed("<!doctype html><script>a()</script>"),
+            "<!doctype html>"
+        );
+        assert_eq!(placed("<script>a()</script>"), "");
+        assert_eq!(placed(""), "");
     }
 }
