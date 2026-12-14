@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BorgApp, type Platform } from "@borg/app";
 import { createWebTransport } from "@borg/client/web";
 import { STORAGE_KEYS } from "@borg/ui";
-import { TokenGate } from "./TokenGate";
+import { TokenGate, createSignIn } from "./TokenGate";
 import "@borg/ui/styles/fonts.css";
 import "@borg/ui/styles/app.css";
 
@@ -15,10 +15,13 @@ import "@borg/ui/styles/app.css";
  * it goes through the gateway's gRPC-Web mount and authenticates with a client
  * token (issue one with `borg client-token issue <label>`).
  */
+const signIn = createSignIn();
+
 const platform: Platform = {
   kind: "web",
   transport: createWebTransport({
     getToken: () => localStorage.getItem(STORAGE_KEYS.token),
+    onSignedOut: signIn.end,
   }),
   // A browser tab already has window chrome; no drag strip to reserve.
   titleBarDrag: false,
@@ -29,7 +32,7 @@ createRoot(document.getElementById("root")!).render(
     {/* The gate sits outside BorgApp (which owns ThemeProvider). It needs no
         theme context — the pre-paint script has already set data-theme, and its
         colours come from the same CSS variables. */}
-    <TokenGate>
+    <TokenGate signIn={signIn}>
       <BorgApp platform={platform} />
     </TokenGate>
   </StrictMode>,
