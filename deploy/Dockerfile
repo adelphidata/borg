@@ -32,7 +32,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -D target/release/borgd /out/borgd
 
 FROM ${RUNTIME_IMAGE}
+# The base's own packages take the distribution's security updates at build
+# time: a platform's registry refuses an image with a fixable HIGH, and the
+# slim base lags the archive by days.
 RUN apt-get update -qq \
+ && apt-get upgrade -y -qq \
  && apt-get install -y -qq --no-install-recommends ca-certificates libdbus-1-3 libasound2 \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /data && chown 65532:65532 /data
