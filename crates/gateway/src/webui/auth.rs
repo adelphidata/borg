@@ -33,6 +33,17 @@ pub async fn require_gate(State(gate): State<Gate>, request: Request, next: Next
     match gate {
         Gate::ClientToken(db_open) => require_client_token(State(db_open), request, next).await,
         Gate::Owner(hosted) => {
+            // A page this Borg published runs with no origin (its
+            // `Content-Security-Policy: sandbox`), and the browser says so.
+            // The owner's own session must not be usable from one.
+            if request
+                .headers()
+                .get(header::ORIGIN)
+                .map(axum::http::HeaderValue::as_bytes)
+                == Some(b"null")
+            {
+                return permission_denied("this page cannot use this Borg");
+            }
             let owner = request
                 .headers()
                 .get(hosted.owner_header.as_str())
@@ -162,6 +173,38 @@ mod tests {
             !String::from_utf8_lossy(&body).contains("inner reached"),
             "the inner service must not run when auth cannot be checked"
         );
+    }
+
+    /// A hosted Borg answers its owner's browser, and not a page it
+    /// published: that page has no origin, and the browser sends `null`.
+    #[tokio::test]
+    async fn a_hosted_borg_refuses_a_page_with_no_origin_even_for_its_owner() {
+        let hosted = HostedSurface {
+            owner: "ana".into(),
+            owner_header: "x-agent-owner".into(),
+            platform: None,
+        };
+        let app = Router::new()
+            .route("/probe", get(|| async { "inner reached" }))
+            .layer(axum::middleware::from_fn_with_state(
+                Gate::Owner(hosted),
+                require_gate,
+            ));
+        let call = |origin: Option<&'static str>| {
+            let mut request = Request::builder()
+                .uri("/probe")
+                .header("x-agent-owner", "ana");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        assert_eq!(call(None).await.unwrap().status(), StatusCode::OK);
+        let own = call(Some("https://agent.example.com")).await.unwrap();
+        assert_eq!(own.status(), StatusCode::OK);
+        let published = call(Some("null")).await.unwrap();
+        assert_ne!(published.status(), StatusCode::OK);
+        assert_eq!(published.headers()["grpc-status"], "7");
     }
 }
 
