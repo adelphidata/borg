@@ -1278,7 +1278,7 @@ async fn list_channels_handler(State(state): State<Arc<AppState>>) -> impl IntoR
 /// Handles both IPv4 loopback (`127.x.x.x`) and IPv6 loopback (`::1`), as
 /// well as IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) which some stacks
 /// use when binding on `::` and receiving a connection from localhost.
-fn is_local_request(addr: &std::net::SocketAddr) -> bool {
+pub(crate) fn is_local_request(addr: &std::net::SocketAddr) -> bool {
     match addr.ip() {
         std::net::IpAddr::V4(v4) => v4.is_loopback(),
         std::net::IpAddr::V6(v6) => {

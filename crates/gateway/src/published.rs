@@ -11,10 +11,15 @@
 //! - Only web pages, pictures and plain text open in the browser; anything
 //!   else is sent as a download.
 //! - The type is the one the file's name gives, never sniffed.
+//!
+//! A hosted Borg serves them to whoever its front names. A Borg on its
+//! owner's machine serves them to that machine only, whatever address it
+//! listens on: nothing else here says who is asking.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -61,10 +66,11 @@ fn router_at(root: Option<PathBuf>, hosted: Option<HostedSurface>) -> Router {
 impl Published {
     /// A hosted Borg is reached only through what fronts it, which names
     /// the signed-in person one of two ways. A request that names nobody did
-    /// not come that way.
-    fn admits(&self, headers: &HeaderMap) -> bool {
+    /// not come that way. A Borg nobody hosts has no one to name, and
+    /// answers its own machine.
+    fn admits(&self, headers: &HeaderMap, peer: Option<&SocketAddr>) -> bool {
         let Some(hosted) = &self.hosted else {
-            return true;
+            return peer.is_some_and(crate::server::is_local_request);
         };
         let named = |name: &str| {
             headers
@@ -130,10 +136,19 @@ fn with_storage_stand_in(html: Vec<u8>) -> Vec<u8> {
 async fn serve(
     State(state): State<Published>,
     Path((owner, id, name)): Path<(String, String, String)>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Response {
-    if !state.admits(&headers) {
-        return (StatusCode::FORBIDDEN, "sign in to open this link").into_response();
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer);
+    if !state.admits(request.headers(), peer) {
+        let why = if state.hosted.is_some() {
+            "sign in to open this link"
+        } else {
+            "this link opens only on the machine its Borg runs on"
+        };
+        return (StatusCode::FORBIDDEN, why).into_response();
     }
     let file = (owner == state.owner)
         .then_some(state.root.as_deref())
@@ -195,10 +210,23 @@ mod tests {
         }
     }
 
+    /// A request from this machine, as the listener would mark it.
     async fn get_with(app: Router, uri: &str, header: Option<(&str, &str)>) -> Response {
+        get_from(app, uri, header, Some([127, 0, 0, 1])).await
+    }
+
+    async fn get_from(
+        app: Router,
+        uri: &str,
+        header: Option<(&str, &str)>,
+        peer: Option<[u8; 4]>,
+    ) -> Response {
         let mut request = Request::builder().uri(uri);
         if let Some((name, value)) = header {
             request = request.header(name, value);
+        }
+        if let Some(peer) = peer {
+            request = request.extension(ConnectInfo(SocketAddr::from((peer, 40000))));
         }
         app.oneshot(request.body(Body::empty()).unwrap())
             .await
@@ -269,6 +297,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_borg_nobody_hosts_serves_its_own_machine_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
+        let app = router_at(Some(root.path().to_path_buf()), None);
+        let uri = format!("/s/local/{id}/a.txt");
+
+        let here = get_from(app.clone(), &uri, None, Some([127, 0, 0, 1])).await;
+        assert_eq!(here.status(), StatusCode::OK);
+        let elsewhere = get_from(app.clone(), &uri, None, Some([192, 168, 1, 20])).await;
+        assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
+        // A visitor is somebody a front names; without one the header is only a claim.
+        let claimed = get_from(
+            app.clone(),
+            &uri,
+            Some((VISITOR_HEADER, "ben")),
+            Some([10, 0, 0, 7]),
+        )
+        .await;
+        assert_eq!(claimed.status(), StatusCode::FORBIDDEN);
+        let unknown = get_from(app, &uri, None, None).await;
+        assert_eq!(unknown.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn a_hosted_borg_serves_its_owner_and_named_visitors_and_nobody_unnamed() {
         let root = tempfile::tempdir().unwrap();
         let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
@@ -277,6 +329,15 @@ mod tests {
 
         let owner = get_with(app.clone(), &uri, Some(("x-agent-owner", "ana"))).await;
         assert_eq!(owner.status(), StatusCode::OK);
+        // Its front is another machine: who it names is what counts.
+        let through_front = get_from(
+            app.clone(),
+            &uri,
+            Some(("x-agent-owner", "ana")),
+            Some([10, 0, 0, 7]),
+        )
+        .await;
+        assert_eq!(through_front.status(), StatusCode::OK);
         let visitor = get_with(app.clone(), &uri, Some((VISITOR_HEADER, "ben"))).await;
         assert_eq!(visitor.status(), StatusCode::OK);
 
