@@ -159,6 +159,8 @@ pub mod providers;
 pub mod rate_guard;
 /// Shared token-bucket rate limiter (per-MCP-server, per-WASM-plugin throttles).
 pub mod rate_limit;
+/// A sandbox on another machine that runs the file and shell tools.
+pub mod remote_sandbox;
 /// Script management for user-created tools.
 pub mod scripts;
 /// Trust-boundary cluster: sanitize, secrets (detection + resolution),

@@ -834,6 +834,13 @@ impl Agent {
         {
             return Ok(ToolOutput::Text(refusal));
         }
+        // A Borg with a sandbox runs nothing of the model's on its own
+        // machine: the file and shell tools go there whole.
+        if crate::remote_sandbox::forwards(name, &raw_args) {
+            if let Some(sandbox) = crate::remote_sandbox::current() {
+                return sandbox.call_tool(name, &raw_args).await;
+            }
+        }
 
         // MCP tools live outside the typed `Tool` enum and use a reserved
         // `mcp_` prefix. Short-circuit before `Tool::parse` so the LLM
@@ -1258,6 +1265,11 @@ pub(super) async fn dispatch_parallel_safe_tool(
     // `reject_non_object_args`) before coercion/dispatch.
     if let Some(err) = reject_non_object_args(&mut raw_args) {
         return Ok(ToolOutput::Text(err));
+    }
+    if crate::remote_sandbox::forwards(name, &raw_args) {
+        if let Some(sandbox) = crate::remote_sandbox::current() {
+            return sandbox.call_tool(name, &raw_args).await;
+        }
     }
     let tool = match crate::tool::coerce::parse_with_coercion(name, raw_args) {
         Ok(t) => t,

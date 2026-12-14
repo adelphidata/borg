@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "borgd"
 path = "src/main.rs"
 
+[[bin]]
+name = "borg-sandboxd"
+path = "src/bin/borg-sandboxd.rs"
+
 [dependencies]
 protocols = { path = "../protocols" }
 cortex = { path = "../cortex" }
@@ -30,6 +34,7 @@ rustls-pemfile = { workspace = true }
 spake2 = { workspace = true }
 hkdf = { workspace = true }
 chacha20poly1305 = { workspace = true }
+hex = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
 qrcodegen = { workspace = true }
