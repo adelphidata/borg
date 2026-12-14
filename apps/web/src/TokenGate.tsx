@@ -62,7 +62,8 @@ function initialToken(): string | null {
  * call in the middle of their sign-in, and it would fail.
  */
 export interface SignIn {
-  end: () => void;
+  /** `since`: when the refused request was sent, epoch milliseconds. */
+  end: (since?: number) => void;
   ended: () => boolean;
   subscribe: (listener: () => void) => () => void;
 }
@@ -76,6 +77,9 @@ export function createSignIn(
     : new BroadcastChannel(SIGN_IN_CHANNEL),
 ): SignIn {
   let ended = false;
+  // A page loaded after a refused request was sent was signed in afresh: news
+  // of that refusal (from a tab Chrome froze and only now woke) is not about it.
+  const loaded = Date.now();
   const listeners = new Set<() => void>();
   const settle = () => {
     if (ended) return false;
@@ -84,11 +88,12 @@ export function createSignIn(
     return true;
   };
   channel?.addEventListener("message", (event: MessageEvent) => {
-    if (event.data === "ended") settle();
+    const since = (event.data as { ended?: unknown } | null)?.ended;
+    if (typeof since === "number" && since >= loaded) settle();
   });
   return {
-    end() {
-      if (settle()) channel?.postMessage("ended");
+    end(since = Date.now()) {
+      if (settle()) channel?.postMessage({ ended: since });
     },
     ended: () => ended,
     subscribe(listener) {

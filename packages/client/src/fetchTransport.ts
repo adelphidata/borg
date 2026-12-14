@@ -9,7 +9,8 @@ export type Transport = NonNullable<Parameters<typeof createChannel>[1]>;
  */
 export interface SignInLatch {
   ended: () => boolean;
-  end: () => void;
+  /** `since`: when the refused request was sent, epoch milliseconds. */
+  end: (since: number) => void;
 }
 
 /**
@@ -36,6 +37,7 @@ export function fetchTransport(signIn?: SignInLatch): Transport {
       break;
     }
 
+    const sent = Date.now();
     const response = await fetch(url, {
       method: "POST",
       body: payload,
@@ -48,7 +50,7 @@ export function fetchTransport(signIn?: SignInLatch): Transport {
       if (!signIn) {
         throw new ClientError(method.path, Status.UNKNOWN, `${url} answered with a redirect`);
       }
-      signIn.end();
+      signIn.end(sent);
       throw new ClientError(method.path, Status.UNAUTHENTICATED, SIGNED_OUT);
     }
 

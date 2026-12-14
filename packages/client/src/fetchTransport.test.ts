@@ -99,6 +99,9 @@ describe("fetchTransport", () => {
     expect([first.code, later.code]).toEqual([Status.UNAUTHENTICATED, Status.UNAUTHENTICATED]);
     expect(later.details).toBe(SIGNED_OUT);
     expect(signIn.end).toHaveBeenCalledTimes(1);
+    // When the refused request was sent, so another tab can tell whether
+    // the refusal is older than its own sign-in.
+    expect(signIn.end.mock.calls[0]![0]).toBeLessThanOrEqual(Date.now());
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -107,7 +110,7 @@ describe("fetchTransport", () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     const signIn = latch();
-    signIn.end();
+    signIn.end(Date.now());
 
     const error = await failure(call(fetchTransport(signIn)));
 

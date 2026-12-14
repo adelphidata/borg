@@ -75,7 +75,7 @@ describe("TokenGate when the sign-in ends", () => {
 
     expect(told).toBe(1);
     expect(signIn.ended()).toBe(true);
-    expect(tabs.posted).toEqual(["ended"]);
+    expect(tabs.posted).toHaveLength(1);
   });
 
   it("ends every other tab's sign-in at once, so none calls during the next one", () => {
@@ -93,7 +93,22 @@ describe("TokenGate when the sign-in ends", () => {
     expect(background.ended()).toBe(true);
     expect(screen.getByText("You've been signed out.")).toBeTruthy();
     // The news is not passed on again: one tab says it, once.
-    expect(tabs.posted).toEqual(["ended"]);
+    expect(tabs.posted).toHaveLength(1);
+  });
+
+  it("ignores news of a refusal sent before this page loaded", () => {
+    // A background tab Chrome froze wakes after the person signed in again
+    // elsewhere, and reports a request it sent before that sign-in.
+    setAuthMeta("proxy");
+    const tabs = browser();
+    const stale = createSignIn(tabs.channel());
+    const fresh = createSignIn(tabs.channel());
+    renderGate(fresh);
+
+    act(() => stale.end(Date.now() - 60_000));
+
+    expect(fresh.ended()).toBe(false);
+    expect(screen.getByText("the app")).toBeTruthy();
   });
 });
 
