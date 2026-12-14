@@ -72,8 +72,14 @@ jobs:
         run: |
           confined=(--rm --read-only --cap-drop ALL --security-opt no-new-privileges)
           docker run "${confined[@]}" --entrypoint /usr/local/bin/borg-sandboxd "$IMAGE:$GITHUB_SHA" --version
-          docker run "${confined[@]}" --tmpfs /tmp --entrypoint python3 "$IMAGE:$GITHUB_SHA" \
-            -c "import numpy, pandas, matplotlib, reportlab, openpyxl, docx, PIL, jinja2, markdown"
+          docker run "${confined[@]}" --tmpfs /tmp -w /tmp -e MPLCONFIGDIR=/tmp \
+            --entrypoint python3 "$IMAGE:$GITHUB_SHA" -c "
+          import numpy, pandas, matplotlib, reportlab, openpyxl, docx, PIL, jinja2, markdown
+          matplotlib.use('Agg')
+          import matplotlib.pyplot as plt
+          plt.plot([1, 2, 3], [2, 4, 8])
+          plt.savefig('chart.pdf')
+          "
           docker run "${confined[@]}" --entrypoint node "$IMAGE:$GITHUB_SHA" --version
           docker run "${confined[@]}" --entrypoint git "$IMAGE:$GITHUB_SHA" --version
           # A tool call, as a sandbox pod takes it: only /workspace and /tmp

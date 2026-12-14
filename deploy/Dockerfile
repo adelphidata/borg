@@ -47,11 +47,16 @@ RUN apt-get update -qq \
  && mkdir -p /data && chown 65532:65532 /data
 # What a sandbox can run. It has no network, so nothing can be installed
 # later: what the model may reach for has to be here already.
+# The font tools matplotlib needs name a symbolic-maths package they use for
+# one optional pen only. It brings an mpmath with a fixable HIGH that this
+# distribution has no fix for, which a platform's registry refuses, so both
+# are taken out again.
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       git jq zip unzip sqlite3 fonts-dejavu-core nodejs \
       python3 python3-numpy python3-pandas python3-matplotlib python3-reportlab \
       python3-openpyxl python3-docx python3-pil python3-jinja2 python3-markdown \
+ && dpkg --purge --force-depends python3-sympy python3-mpmath \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/python3 /usr/local/bin/python \
  && mkdir -p /workspace && chown 65532:65532 /workspace
