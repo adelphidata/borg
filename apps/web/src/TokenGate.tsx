@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
 import { Pill, STORAGE_KEYS, TEXT_FIELD, isSubmitEnter } from "@borg/ui";
 
 /**
@@ -51,10 +51,55 @@ function initialToken(): string | null {
   return localStorage.getItem(STORAGE_KEYS.token);
 }
 
-export function TokenGate({ children }: { children: ReactNode }) {
+/**
+ * Whether the sign-in in front of this page has ended. The transport ends it
+ * (`onSignedOut`); the gate reads it.
+ */
+export interface SignIn {
+  end: () => void;
+  ended: () => boolean;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export function createSignIn(): SignIn {
+  let ended = false;
+  const listeners = new Set<() => void>();
+  return {
+    end() {
+      if (ended) return;
+      ended = true;
+      for (const listener of listeners) listener();
+    },
+    ended: () => ended,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+export function TokenGate({ children, signIn }: { children: ReactNode; signIn: SignIn }) {
   const [byProxy] = useState(() => signedInByProxy());
   const [token, setToken] = useState(() => (byProxy ? null : initialToken()));
   const [draft, setDraft] = useState("");
+  const ended = useSyncExternalStore(signIn.subscribe, signIn.ended);
+
+  // The app is taken down rather than left polling: nothing it asks for can
+  // succeed until the page is loaded again, through the sign-in.
+  if (ended) {
+    return (
+      <main className="flex h-full flex-col items-center justify-center gap-6 bg-surface px-6">
+        <div className="flex w-full max-w-[420px] flex-col gap-5">
+          <h1 className="text-[26px] leading-tight font-semibold tracking-[-0.02em] text-ink">
+            You've been signed out.
+          </h1>
+          <Pill variant="primary" className="self-start" onClick={() => location.reload()}>
+            Sign in again
+          </Pill>
+        </div>
+      </main>
+    );
+  }
 
   if (byProxy || token) return <>{children}</>;
 

@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { STORAGE_KEYS } from "@borg/ui";
-import { TokenGate } from "./TokenGate";
+import { act } from "react";
+import { TokenGate, createSignIn, type SignIn } from "./TokenGate";
 
 const app = () => <div>the app</div>;
 
-const renderGate = () => render(<TokenGate>{app()}</TokenGate>);
+const renderGate = (signIn: SignIn = createSignIn()) =>
+  render(<TokenGate signIn={signIn}>{app()}</TokenGate>);
 const box = () => screen.getByPlaceholderText("Client token");
 
 beforeEach(() => {
@@ -43,6 +45,35 @@ describe("TokenGate behind a sign-in proxy", () => {
     setAuthMeta("token");
     renderGate();
     expect(screen.getByText("Sign in to Borg.")).toBeTruthy();
+  });
+});
+
+describe("TokenGate when the sign-in ends", () => {
+  it("takes the app down and offers one way back", () => {
+    // The edge's sign-in lapsed. The app is unmounted so nothing keeps calling
+    // (each call would restart a login the person may be finishing elsewhere).
+    setAuthMeta("proxy");
+    const signIn = createSignIn();
+    renderGate(signIn);
+    expect(screen.getByText("the app")).toBeTruthy();
+
+    act(() => signIn.end());
+
+    expect(screen.queryByText("the app")).toBeNull();
+    expect(screen.getByText("You've been signed out.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeTruthy();
+  });
+
+  it("tells the page once, however many calls are refused", () => {
+    const signIn = createSignIn();
+    let told = 0;
+    signIn.subscribe(() => told++);
+
+    signIn.end();
+    signIn.end();
+
+    expect(told).toBe(1);
+    expect(signIn.ended()).toBe(true);
   });
 });
 
