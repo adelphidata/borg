@@ -37,7 +37,6 @@ pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 
 /// A command may run for minutes; the connection must not give up first.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the model is told when the sandbox does not answer, so it can say so
 /// or try again instead of inventing a result.
@@ -137,10 +136,9 @@ impl RemoteSandbox {
         if token.trim().is_empty() {
             return Err(anyhow!("the sandbox needs a token"));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(CALL_TIMEOUT)
-            .build()?;
+        // The shared client, for its connect ceiling; each tool call sets
+        // its own longer budget.
+        let http = crate::http::shared().clone();
         Ok(Self {
             url,
             token: token.trim().to_owned(),
@@ -159,6 +157,7 @@ impl RemoteSandbox {
             .http
             .post(format!("{}/v1/tool", self.url))
             .bearer_auth(&self.token)
+            .timeout(CALL_TIMEOUT)
             .json(&request)
             .send()
             .await;
