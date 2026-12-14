@@ -53,7 +53,13 @@ function initialToken(): string | null {
 
 /**
  * Whether the sign-in in front of this page has ended. The transport ends it
- * (`onSignedOut`); the gate reads it.
+ * on the first redirect to the identity provider; the gate reads it.
+ *
+ * Every tab of the browser learns it at once (over `channel`). The edge starts
+ * a new login for any call it refuses, and that replaces the login the person
+ * is completing. A tab that has not called since the sign-in ended (Chrome
+ * slows a background tab's timers to one a minute) would otherwise make that
+ * call in the middle of their sign-in, and it would fail.
  */
 export interface SignIn {
   end: () => void;
@@ -61,14 +67,28 @@ export interface SignIn {
   subscribe: (listener: () => void) => () => void;
 }
 
-export function createSignIn(): SignIn {
+/** The name every tab's sign-in listens on. */
+export const SIGN_IN_CHANNEL = "borg-sign-in";
+
+export function createSignIn(
+  channel: BroadcastChannel | null = typeof BroadcastChannel === "undefined"
+    ? null
+    : new BroadcastChannel(SIGN_IN_CHANNEL),
+): SignIn {
   let ended = false;
   const listeners = new Set<() => void>();
+  const settle = () => {
+    if (ended) return false;
+    ended = true;
+    for (const listener of listeners) listener();
+    return true;
+  };
+  channel?.addEventListener("message", (event: MessageEvent) => {
+    if (event.data === "ended") settle();
+  });
   return {
     end() {
-      if (ended) return;
-      ended = true;
-      for (const listener of listeners) listener();
+      if (settle()) channel?.postMessage("ended");
     },
     ended: () => ended,
     subscribe(listener) {

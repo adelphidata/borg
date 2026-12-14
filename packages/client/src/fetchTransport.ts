@@ -4,24 +4,29 @@ import { ClientError, Metadata, Status, type createChannel } from "nice-grpc-web
 export type Transport = NonNullable<Parameters<typeof createChannel>[1]>;
 
 /**
+ * Whether the sign-in in front of the page has ended. Shared with the page,
+ * which may also learn it from another tab of the same browser.
+ */
+export interface SignInLatch {
+  ended: () => boolean;
+  end: () => void;
+}
+
+/**
  * The browser's gRPC-Web transport: `nice-grpc-web`'s fetch transport, except
  * that a redirect is not followed.
  *
  * A hosted Borg sits behind its organization's sign-in. When that sign-in
  * lapses, the edge answers every call with a redirect to the identity
- * provider, and starts a new login each time it does. Followed, the redirect
- * fails as a cross-origin fetch, which reads as "Borg is not running", so the
- * page retries, and every retry replaces the login the person is completing in
- * another tab, which then fails. So, behind a sign-in (`onSignedOut` given),
- * the first redirect ends the tab's sign-in: `onSignedOut` runs once, and from
- * then on every call fails at once as unauthenticated without reaching the
- * network. With no sign-in in front, a redirect is only a failed call.
+ * provider, and starts a new login each time it does, replacing any login the
+ * person is completing. So, behind a sign-in (`signIn` given), the first
+ * redirect ends the sign-in, and while it is ended every call fails at once
+ * as unauthenticated without reaching the network. With no sign-in in front,
+ * a redirect is only a failed call.
  */
-export function fetchTransport(onSignedOut?: () => void): Transport {
-  let signedOut = false;
-
+export function fetchTransport(signIn?: SignInLatch): Transport {
   return async function* ({ url, body, metadata, signal, method }) {
-    if (signedOut) throw new ClientError(method.path, Status.UNAUTHENTICATED, SIGNED_OUT);
+    if (signIn?.ended()) throw new ClientError(method.path, Status.UNAUTHENTICATED, SIGNED_OUT);
 
     // The web surface has no client-streaming method (see `WEB_SERVICES`), so
     // a request is one framed message.
@@ -40,13 +45,10 @@ export function fetchTransport(onSignedOut?: () => void): Transport {
     });
 
     if (response.type === "opaqueredirect") {
-      if (!onSignedOut) {
+      if (!signIn) {
         throw new ClientError(method.path, Status.UNKNOWN, `${url} answered with a redirect`);
       }
-      if (!signedOut) {
-        signedOut = true;
-        onSignedOut();
-      }
+      signIn.end();
       throw new ClientError(method.path, Status.UNAUTHENTICATED, SIGNED_OUT);
     }
 

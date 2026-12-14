@@ -6,7 +6,7 @@ import { TokenGate, createSignIn, type SignIn } from "./TokenGate";
 
 const app = () => <div>the app</div>;
 
-const renderGate = (signIn: SignIn = createSignIn()) =>
+const renderGate = (signIn: SignIn = createSignIn(null)) =>
   render(<TokenGate signIn={signIn}>{app()}</TokenGate>);
 const box = () => screen.getByPlaceholderText("Client token");
 
@@ -53,7 +53,7 @@ describe("TokenGate when the sign-in ends", () => {
     // The edge's sign-in lapsed. The app is unmounted so nothing keeps calling
     // (each call would restart a login the person may be finishing elsewhere).
     setAuthMeta("proxy");
-    const signIn = createSignIn();
+    const signIn = createSignIn(null);
     renderGate(signIn);
     expect(screen.getByText("the app")).toBeTruthy();
 
@@ -65,7 +65,8 @@ describe("TokenGate when the sign-in ends", () => {
   });
 
   it("tells the page once, however many calls are refused", () => {
-    const signIn = createSignIn();
+    const tabs = browser();
+    const signIn = createSignIn(tabs.channel());
     let told = 0;
     signIn.subscribe(() => told++);
 
@@ -74,8 +75,50 @@ describe("TokenGate when the sign-in ends", () => {
 
     expect(told).toBe(1);
     expect(signIn.ended()).toBe(true);
+    expect(tabs.posted).toEqual(["ended"]);
+  });
+
+  it("ends every other tab's sign-in at once, so none calls during the next one", () => {
+    // A background tab that has not called since the sign-in lapsed would
+    // otherwise make its first call while the person is signing in again,
+    // and the edge would replace that login with a new one.
+    setAuthMeta("proxy");
+    const tabs = browser();
+    const here = createSignIn(tabs.channel());
+    const background = createSignIn(tabs.channel());
+    renderGate(background);
+
+    act(() => here.end());
+
+    expect(background.ended()).toBe(true);
+    expect(screen.getByText("You've been signed out.")).toBeTruthy();
+    // The news is not passed on again: one tab says it, once.
+    expect(tabs.posted).toEqual(["ended"]);
   });
 });
+
+/**
+ * The tabs of one browser: each `channel()` is a tab's end of a
+ * BroadcastChannel, delivering what one posts to every other.
+ */
+function browser() {
+  const ends: EventTarget[] = [];
+  const posted: unknown[] = [];
+  return {
+    posted,
+    channel() {
+      const end = new EventTarget() as EventTarget & { postMessage: (data: unknown) => void };
+      end.postMessage = (data) => {
+        posted.push(data);
+        for (const other of ends) {
+          if (other !== end) other.dispatchEvent(new MessageEvent("message", { data }));
+        }
+      };
+      ends.push(end);
+      return end as unknown as BroadcastChannel;
+    },
+  };
+}
 
 describe("TokenGate", () => {
   it("holds the app back until a token exists", () => {
