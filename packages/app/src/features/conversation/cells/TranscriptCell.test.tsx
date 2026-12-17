@@ -60,6 +60,18 @@ describe("TranscriptCell — user turns", () => {
     );
   });
 
+  it("draws a scheduled task's run as Borg's turn, its prompt formatted", () => {
+    const { container } = renderCell({
+      kind: "user",
+      text: 'Scheduled task "Daily Summary" is running.\n\n## Format\n\n- **Done**: what shipped',
+    });
+    expect(screen.getByText("Scheduled task · Daily Summary")).toBeTruthy();
+    expect(container.querySelector("h2")!.textContent).toBe("Format");
+    expect(container.querySelector("li strong")!.textContent).toBe("Done");
+    expect(container.textContent).not.toContain("**");
+    expect(screen.queryByLabelText("Edit and resend")).toBeNull();
+  });
+
   it("keeps a typed message with an attached block in the user's bubble", () => {
     const { container } = renderCell({
       kind: "user",
