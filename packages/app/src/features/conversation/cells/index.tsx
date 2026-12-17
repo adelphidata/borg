@@ -291,8 +291,9 @@ function AttachedSection({ block }: { block: AttachedBlock }) {
 }
 
 /**
- * A turn Borg wrote into the user's role: a heartbeat check-in or a session
- * greeting. Drawn as a quiet event across the column, not a bubble on the
+ * A turn Borg wrote into the user's role: a heartbeat check-in, a session
+ * greeting or a scheduled task's run. Its text is Borg's own Markdown, so it
+ * is rendered as such. Drawn as a quiet event across the column, not a bubble on the
  * user's side, because the user did not say it.
  */
 function SystemTurnCell({
@@ -320,8 +321,8 @@ function SystemTurnCell({
         )}
       </div>
       {text !== "" && (
-        <div className="mt-2.5 text-[13.5px] leading-[1.45] whitespace-pre-wrap text-ink select-text">
-          {text}
+        <div className="mt-2.5 text-[13.5px] leading-[1.45] text-ink select-text">
+          <Markdown>{text}</Markdown>
         </div>
       )}
       {blocks.length > 0 && (

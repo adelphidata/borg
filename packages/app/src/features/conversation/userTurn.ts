@@ -1,9 +1,9 @@
 /**
  * Reads a user-role turn the way a person should see it.
  *
- * Not every user turn was typed by the user. The heartbeat and the session
- * greeting are written by Borg into the user's role, opened by a marker like
- * `*heartbeat tick*` and followed by tagged blocks such as
+ * Not every user turn was typed by the user. The heartbeat, the session
+ * greeting and a scheduled task's run are written by Borg into the user's
+ * role, opened by a marker like `*heartbeat tick*` and followed by tagged blocks such as
  * `<proactive_nudges>…</proactive_nudges>` that brief the model. Shown raw, that is
  * a wall of angle brackets and asterisks in a bubble that claims the user said
  * it. Split apart, it can be labelled for what it is, with each block laid out
@@ -36,6 +36,22 @@ const SYSTEM_MARKERS: readonly (readonly [string, string])[] = [
 ];
 
 /**
+ * The line `borgd` opens a scheduled task's run with:
+ * `Scheduled task "Daily Summary" is running.` The name is the task's own, so
+ * it is matched up to the last `" is running.` on that first line.
+ */
+const SCHEDULED_RUN = /^Scheduled task "([^\n]*)" is running\.[ \t]*(?=\n|$)/;
+
+/** The marker that opens a turn Borg wrote, and the name a person sees for it. */
+function openingMarker(text: string): { marker: string; label: string } | undefined {
+  const fixed = SYSTEM_MARKERS.find(([m]) => text.startsWith(m));
+  if (fixed) return { marker: fixed[0], label: fixed[1] };
+  const run = SCHEDULED_RUN.exec(text);
+  if (run) return { marker: run[0], label: `Scheduled task · ${run[1]}` };
+  return undefined;
+}
+
+/**
  * A snake_case tag on its own line, its body, and the matching close on its
  * own line. Anchored to whole lines so an inline `<b>` someone typed, or a tag
  * quoted mid-sentence, stays text. The open tag may carry attributes: the
@@ -63,7 +79,7 @@ function folds(tag: string, system: boolean): boolean {
 export function parseUserTurn(raw: string): UserTurn {
   // Briefs can lead the marker (the heartbeat's pre-run output does), so the
   // marker is looked for with every block set aside.
-  const marker = SYSTEM_MARKERS.find(([m]) => raw.replace(BLOCK, "").trim().startsWith(m));
+  const marker = openingMarker(raw.replace(BLOCK, "").trim());
   const blocks: AttachedBlock[] = [];
   const rest = raw
     .replace(BLOCK, (match: string, tag: string, body: string) => {
@@ -78,7 +94,7 @@ export function parseUserTurn(raw: string): UserTurn {
     })
     .trim();
   if (!marker) return { text: rest, blocks };
-  return { system: marker[1], text: rest.slice(marker[0].length).trim(), blocks };
+  return { system: marker.label, text: rest.slice(marker.marker.length).trim(), blocks };
 }
 
 /**

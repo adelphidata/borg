@@ -95,6 +95,37 @@ describe("parseUserTurn", () => {
   });
 });
 
+describe("parseUserTurn — scheduled task runs", () => {
+  /** The shape `borgd`'s task runner writes, trimmed. */
+  const RUN = [
+    'Scheduled task "Daily Summary" is running.',
+    "Run time in this task's schedule zone: Thu 2026-12-17 09:00 EST",
+    "",
+    "## Format",
+    "",
+    "- **Done**: what was accomplished",
+  ].join("\n");
+
+  it("names the run after its task and keeps the prompt as its text", () => {
+    const turn = parseUserTurn(RUN);
+    expect(turn.system).toBe("Scheduled task · Daily Summary");
+    expect(turn.text.startsWith("Run time in this task's schedule zone:")).toBe(true);
+    expect(turn.text).toContain("## Format");
+    expect(turn.text).not.toContain("is running.");
+  });
+
+  it("keeps a quote in the task's name", () => {
+    const turn = parseUserTurn('Scheduled task "The "big" one" is running.\n\nGo.');
+    expect(turn.system).toBe('Scheduled task · The "big" one');
+    expect(turn.text).toBe("Go.");
+  });
+
+  it("does not take a user's sentence about a task for a run", () => {
+    const raw = 'Scheduled task "Daily Summary" is running. Why so slow?';
+    expect(parseUserTurn(raw)).toEqual({ text: raw, blocks: [] });
+  });
+});
+
 describe("displayTitle", () => {
   it.each([
     ["*heartbeat tick*", "Heartbeat check-in"],
