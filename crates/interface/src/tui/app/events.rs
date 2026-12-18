@@ -959,8 +959,15 @@ impl<'a> App<'a> {
                 let cap = super::super::constants::TOOL_STREAM_MAX_LINES;
                 if lines.len() > cap {
                     let excess = lines.len() - cap;
-                    lines.drain(..excess);
+                    let evicted: Vec<(String, bool)> = lines.drain(..excess).collect();
                     *dropped += excess as u64;
+                    // A private key's body lines are recognizable only after
+                    // its header. If the header is leaving while the key is
+                    // still open, keep it at the front so the redactor that
+                    // draws the tail still masks the body.
+                    if let Some(header) = open_private_key_header(&evicted) {
+                        lines.insert(0, header);
+                    }
                 }
             }
         }
@@ -1314,4 +1321,19 @@ pub(super) fn summarize_tool_args(name: &str, args: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// The header line of a private-key block that `lines` opens and does not
+/// close, if any.
+fn open_private_key_header(lines: &[(String, bool)]) -> Option<(String, bool)> {
+    let is_key = |l: &str, edge: &str| l.contains(edge) && l.contains("PRIVATE KEY");
+    let mut open = None;
+    for line in lines {
+        if is_key(&line.0, "-----BEGIN ") {
+            open = Some(line.clone());
+        } else if is_key(&line.0, "-----END ") {
+            open = None;
+        }
+    }
+    open
 }

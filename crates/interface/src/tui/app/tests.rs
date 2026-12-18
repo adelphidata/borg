@@ -2772,6 +2772,22 @@ fn live_tool_output_never_shows_a_secret_or_part_of_one() {
     for shown in [&tail, &details] {
         assert!(!shown.contains(body), "a key body is on screen: {shown}");
     }
+
+    // A key longer than the retained tail: its header is evicted long before
+    // the body ends, and the body must stay hidden all the same.
+    let mut app = make_app();
+    let long_body = format!("{body}\n").repeat(super::super::constants::TOOL_STREAM_MAX_LINES * 2);
+    stream(
+        &mut app,
+        &["-----BEGIN OPENSSH PRIVATE KEY-----\n", &long_body],
+    );
+    let (tail, details) = live_view(&app);
+    for shown in [&tail, &details] {
+        assert!(
+            !shown.contains(body),
+            "a long key's body is on screen: {shown}"
+        );
+    }
 }
 
 #[test]

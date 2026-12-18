@@ -1582,7 +1582,8 @@ pub(crate) fn redacted_live_tail(lines: &[(String, bool)]) -> Vec<(String, bool)
                 text.push('\n');
             }
             let line = lines[j].0.as_str();
-            let open = j == last || line.len() >= TOOL_STREAM_MAX_LINE_BYTES;
+            // The clamp stops at a char boundary, up to 3 bytes short of the cap.
+            let open = j == last || line.len() + 4 > TOOL_STREAM_MAX_LINE_BYTES;
             text.push_str(if open { complete_words(line) } else { line });
             j += 1;
         }
