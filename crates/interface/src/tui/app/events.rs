@@ -875,20 +875,21 @@ impl<'a> App<'a> {
         // Surface the most recent output line as live status details so the
         // user can see streaming tools (e.g. `cargo build`) are actually
         // making progress — not just sitting on an open pipe. Taken from the
-        // accumulated cell, not the delta alone: a delta can end halfway
-        // through a line, and the redactor has to see the whole line.
-        let accumulated = match self.cells.last() {
-            Some(HistoryCell::ToolStreaming { lines, .. }) => lines
-                .iter()
-                .rev()
-                .map(|(line, _)| line.as_str())
-                .find(|l| !l.trim().is_empty()),
-            _ => None,
+        // redacted tail of the accumulated cell, not the delta alone: a delta
+        // can end halfway through a line, or through a secret.
+        let lines = match self.cells.last() {
+            Some(HistoryCell::ToolStreaming { lines, .. }) => {
+                crate::tui::history::redacted_live_tail(lines)
+            }
+            _ => crate::tui::history::redacted_live_tail(
+                &delta
+                    .split('\n')
+                    .map(|l| (l.to_string(), is_stderr))
+                    .collect::<Vec<_>>(),
+            ),
         };
-        let last_line = accumulated.or_else(|| delta.lines().rev().find(|l| !l.trim().is_empty()));
-        if let Some(last_line) = last_line {
-            let shown = crate::tui::history::redact_live_line(last_line).into_owned();
-            self.stream_status.set_details(Some(shown));
+        if let Some((last_line, _)) = lines.into_iter().rev().find(|(l, _)| !l.trim().is_empty()) {
+            self.stream_status.set_details(Some(last_line));
         }
     }
 

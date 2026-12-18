@@ -2697,31 +2697,9 @@ fn tool_output_delta_surfaces_latest_nonempty_line_as_details() {
     );
 }
 
-/// A secret a command prints must not reach the screen while the command
-/// runs, even when it arrives split across two deltas: neither the live tail
-/// nor the status line may show it, nor the half the second delta carries.
-#[test]
-fn live_tool_output_is_redacted_across_split_deltas() {
-    let mut app = make_app();
-    app.enter_streaming();
-    app.process_agent_event(AgentEvent::ToolExecuting {
-        tool_call_id: "call-1".into(),
-        name: "run_shell".into(),
-        args: "{}".into(),
-    });
-    for delta in ["export AWS_KEY=AKIAIOSF", "ODNN7EXAMPLE\n"] {
-        app.process_agent_event(AgentEvent::ToolOutputDelta {
-            tool_call_id: "call-1".into(),
-            name: "run_shell".into(),
-            delta: delta.into(),
-            is_stderr: false,
-        });
-    }
-    let details = app.stream_status.details.clone().unwrap_or_default();
-    assert!(details.contains("[REDACTED"), "{details}");
-    assert!(!details.contains("ODNN7EXAMPLE"), "{details}");
-
-    let shown: String = app
+/// The live tail and the status line as drawn now, joined.
+fn live_view(app: &App) -> (String, String) {
+    let tail: String = app
         .cells
         .last()
         .expect("a streaming cell")
@@ -2729,9 +2707,71 @@ fn live_tool_output_is_redacted_across_split_deltas() {
         .iter()
         .flat_map(|l| l.spans.iter())
         .map(|s| s.content.as_ref())
-        .collect();
-    assert!(shown.contains("export AWS_KEY="), "{shown}");
-    assert!(!shown.contains("ODNN7EXAMPLE"), "{shown}");
+        .collect::<Vec<_>>()
+        .join("");
+    (tail, app.stream_status.details.clone().unwrap_or_default())
+}
+
+fn stream(app: &mut App, deltas: &[&str]) {
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::ToolExecuting {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        args: "{}".into(),
+    });
+    for delta in deltas {
+        app.process_agent_event(AgentEvent::ToolOutputDelta {
+            tool_call_id: "call-1".into(),
+            name: "run_shell".into(),
+            delta: (*delta).into(),
+            is_stderr: false,
+        });
+    }
+}
+
+/// A secret a command prints must not reach the screen while the command
+/// runs: not when it arrives split across two deltas, not its front half
+/// while the rest is still on the way, and not a private key's body, which
+/// no single line of gives away as a key.
+#[test]
+fn live_tool_output_never_shows_a_secret_or_part_of_one() {
+    let mut app = make_app();
+    stream(&mut app, &["export AWS_KEY=AKIAIOSF"]);
+    let (tail, details) = live_view(&app);
+    assert!(tail.contains("export"), "{tail}");
+    assert!(
+        !tail.contains("AKIAIOSF"),
+        "half a key is on screen: {tail}"
+    );
+    assert!(!details.contains("AKIAIOSF"), "{details}");
+
+    app.process_agent_event(AgentEvent::ToolOutputDelta {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        delta: "ODNN7EXAMPLE\n".into(),
+        is_stderr: false,
+    });
+    let (tail, details) = live_view(&app);
+    assert!(tail.contains("export AWS_KEY="), "{tail}");
+    assert!(details.contains("[REDACTED"), "{details}");
+    for shown in [&tail, &details] {
+        assert!(!shown.contains("ODNN7EXAMPLE"), "{shown}");
+    }
+
+    // A key still streaming: header and body lines, no END yet.
+    let body = "MIIEpAIBAAKCAQEA3Tz2mr7SZiAMfQyuvBjM9OizbxAaZvkPqLmBVuSnvS7gmBDz";
+    let mut app = make_app();
+    stream(
+        &mut app,
+        &[
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            &format!("{body}\n{body}\n"),
+        ],
+    );
+    let (tail, details) = live_view(&app);
+    for shown in [&tail, &details] {
+        assert!(!shown.contains(body), "a key body is on screen: {shown}");
+    }
 }
 
 #[test]
