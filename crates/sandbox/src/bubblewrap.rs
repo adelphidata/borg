@@ -140,6 +140,7 @@ pub fn non_utf8_socket_in(
         .map(|entry| entry.path())
 }
 
+/// No unix sockets to find off unix; see the unix version.
 #[cfg(not(unix))]
 pub fn non_utf8_socket_in(
     _deny_write: &[String],
