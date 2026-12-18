@@ -1076,17 +1076,26 @@ fn send_term_then_kill(
         tracing::debug!(pid, error = %e, "process_registry: SIGTERM not delivered");
         return KillOutcome::SignalFailed;
     }
-    // Poll up to `grace_secs` for the process to exit. 100ms granularity
-    // keeps the sweep responsive without burning CPU on a busy daemon.
+    // Poll up to `grace_secs` for the process — and, for a group leader, every
+    // process in its group — to exit. 100ms granularity keeps the sweep
+    // responsive without burning CPU on a busy daemon.
+    let group_alive = || own_group && crate::util::process_tree::group_exists(pid as i32);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(grace_secs);
     while std::time::Instant::now() < deadline {
-        if !pid_alive(pid) {
+        if !pid_alive(pid) && !group_alive() {
             return KillOutcome::TermSufficed;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !pid_alive(pid) {
-        return KillOutcome::TermSufficed;
+        if !group_alive() {
+            return KillOutcome::TermSufficed;
+        }
+        // The shell exited on SIGTERM but something it started did not. A
+        // process group id is never handed out while the group has a member,
+        // so the group still standing under this id is the one we started.
+        crate::util::process_tree::signal_group(pid as i32, libc::SIGKILL);
+        return KillOutcome::NeededKill;
     }
     // Re-validate once more before the hard SIGKILL. The grace window is exactly
     // when our process could have exited and the PID been reused, so escalating
@@ -1094,9 +1103,6 @@ fn send_term_then_kill(
     if !pid_identity_matches(pid, fingerprint) {
         return KillOutcome::Recycled;
     }
-    // SIGKILL reaches the group only from here, with the leader alive and
-    // verified: a leader that exited on SIGTERM returned above, because its id
-    // could already belong to an unrelated process and its group.
     if let Err(e) = deliver(pid, own_group, libc::SIGKILL, signal) {
         if pid_alive(pid) {
             tracing::debug!(pid, error = %e, "process_registry: SIGKILL not delivered");
@@ -1558,7 +1564,8 @@ mod tests {
     }
 
     /// A shell session leads its own group; reaping it must take what the
-    /// shell started too, not leave a `sleep` running with init as parent.
+    /// shell started too, not leave a `sleep` running with init as parent —
+    /// even one that ignores SIGTERM, after the shell itself exited on it.
     #[cfg(unix)]
     #[test]
     fn auto_reap_takes_a_group_leaders_descendants() {
@@ -1569,7 +1576,7 @@ mod tests {
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "sleep 300 & echo $! > '{}'; wait",
+                "(trap '' TERM; exec sleep 300) & echo $! > '{}'; wait",
                 pid_file.display()
             ))
             .stdin(Stdio::null())
