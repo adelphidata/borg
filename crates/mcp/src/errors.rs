@@ -50,6 +50,19 @@ pub enum McpError {
     #[error("session expired: {0}")]
     SessionExpired(String),
 
+    /// A stdio line exceeded the transport's per-line cap. The rest of the
+    /// line is discarded and the session stays up. The session fails the call
+    /// waiting on it unless `head` shows the line was something else.
+    #[error("{server}: response exceeds max_line_bytes ({limit} bytes)")]
+    ResponseTooLarge {
+        /// Server that sent the line.
+        server: String,
+        /// The per-line cap it exceeded, in bytes.
+        limit: usize,
+        /// What the line's first bytes say it was.
+        head: FrameHead,
+    },
+
     /// Tool call exceeded its per-call timeout.
     #[error("timeout after {ms}ms")]
     Timeout {
@@ -134,6 +147,7 @@ impl McpError {
             McpError::TransportClosed(_) => "transport_closed",
             McpError::TransientHttp { .. } => "transient_http",
             McpError::SessionExpired(_) => "session_expired",
+            McpError::ResponseTooLarge { .. } => "response_too_large",
             McpError::Timeout { .. } => "timeout",
             McpError::Cancelled(_) => "cancelled",
             McpError::RateLimited { .. } => "rate_limited",
@@ -164,6 +178,31 @@ impl McpError {
                 | McpError::Timeout { .. }
                 | McpError::Io(_)
         )
+    }
+}
+
+/// What the first bytes of a discarded over-cap line say it was. Read only
+/// from a leading `"jsonrpc"`, `"id"` and `"method"`; anything else, such as a
+/// reply that puts its `"result"` before its `"id"`, is [`FrameHead::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameHead {
+    /// A reply to request `id`.
+    ReplyTo(u64),
+    /// A notification or a server-initiated request: no reply to us.
+    Message,
+    /// Cannot tell.
+    Unknown,
+}
+
+impl FrameHead {
+    /// Whether the line was certainly not the reply to request `id`, so the
+    /// call waiting on `id` should keep waiting rather than fail.
+    pub fn is_not_reply_to(self, id: u64) -> bool {
+        match self {
+            FrameHead::ReplyTo(other) => other != id,
+            FrameHead::Message => true,
+            FrameHead::Unknown => false,
+        }
     }
 }
 

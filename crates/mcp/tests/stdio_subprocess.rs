@@ -475,3 +475,35 @@ async fn spawned_server_does_not_inherit_non_stdio_fds() {
         "fd {fd} leaked into the MCP server"
     );
 }
+
+/// One reply over the line cap fails the call waiting on it, and only that
+/// call: the rest of the line is skipped (it spans many pipe reads here) and
+/// the next frame decodes, so the server keeps its tools without a reload.
+#[tokio::test]
+async fn an_oversized_reply_fails_one_read_and_the_next_frame_decodes() {
+    let script = r#"printf '{"jsonrpc":"2.0","method":"big","params":"'; head -c 200000 /dev/zero | tr '\0' x; printf '"}\n{"jsonrpc":"2.0","method":"after","params":{}}\n'; sleep 5"#;
+    let mut config = cfg("/bin/sh", &["-c", script], HashMap::new());
+    config.max_line_bytes = 1024;
+    let (sink, _) = collecting_sink();
+    let mut transport = spawn(config, sink).await.expect("spawn sh");
+
+    let first = tokio::time::timeout(Duration::from_secs(5), transport.recv())
+        .await
+        .expect("recv timed out");
+    match first {
+        // The head names it a notification, so a call waiting on its own
+        // reply would keep waiting rather than fail.
+        Err(mcp::errors::McpError::ResponseTooLarge { head, .. }) => {
+            assert_eq!(head, mcp::errors::FrameHead::Message);
+        }
+        Err(e) => panic!("expected response_too_large, got {e}"),
+        Ok(m) => panic!("an over-cap line must not decode: {m:?}"),
+    }
+    let next = tokio::time::timeout(Duration::from_secs(5), transport.recv())
+        .await
+        .expect("recv timed out")
+        .expect("the transport survives the oversized line")
+        .expect("eof before the next frame");
+    assert_eq!(next.method.as_deref(), Some("after"));
+    transport.close().await.expect("close");
+}

@@ -2697,6 +2697,99 @@ fn tool_output_delta_surfaces_latest_nonempty_line_as_details() {
     );
 }
 
+/// The live tail and the status line as drawn now, joined.
+fn live_view(app: &App) -> (String, String) {
+    let tail: String = app
+        .cells
+        .last()
+        .expect("a streaming cell")
+        .render(80, None)
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .map(|s| s.content.as_ref())
+        .collect::<Vec<_>>()
+        .join("");
+    (tail, app.stream_status.details.clone().unwrap_or_default())
+}
+
+fn stream(app: &mut App, deltas: &[&str]) {
+    app.enter_streaming();
+    app.process_agent_event(AgentEvent::ToolExecuting {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        args: "{}".into(),
+    });
+    for delta in deltas {
+        app.process_agent_event(AgentEvent::ToolOutputDelta {
+            tool_call_id: "call-1".into(),
+            name: "run_shell".into(),
+            delta: (*delta).into(),
+            is_stderr: false,
+        });
+    }
+}
+
+/// A secret a command prints must not reach the screen while the command
+/// runs: not when it arrives split across two deltas, not its front half
+/// while the rest is still on the way, and not a private key's body, which
+/// no single line of gives away as a key.
+#[test]
+fn live_tool_output_never_shows_a_secret_or_part_of_one() {
+    let mut app = make_app();
+    stream(&mut app, &["export AWS_KEY=AKIAIOSF"]);
+    let (tail, details) = live_view(&app);
+    assert!(tail.contains("export"), "{tail}");
+    assert!(
+        !tail.contains("AKIAIOSF"),
+        "half a key is on screen: {tail}"
+    );
+    assert!(!details.contains("AKIAIOSF"), "{details}");
+
+    app.process_agent_event(AgentEvent::ToolOutputDelta {
+        tool_call_id: "call-1".into(),
+        name: "run_shell".into(),
+        delta: "ODNN7EXAMPLE\n".into(),
+        is_stderr: false,
+    });
+    let (tail, details) = live_view(&app);
+    assert!(tail.contains("export AWS_KEY="), "{tail}");
+    assert!(details.contains("[REDACTED"), "{details}");
+    for shown in [&tail, &details] {
+        assert!(!shown.contains("ODNN7EXAMPLE"), "{shown}");
+    }
+
+    // A key still streaming: header and body lines, no END yet.
+    let body = "MIIEpAIBAAKCAQEA3Tz2mr7SZiAMfQyuvBjM9OizbxAaZvkPqLmBVuSnvS7gmBDz";
+    let mut app = make_app();
+    stream(
+        &mut app,
+        &[
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            &format!("{body}\n{body}\n"),
+        ],
+    );
+    let (tail, details) = live_view(&app);
+    for shown in [&tail, &details] {
+        assert!(!shown.contains(body), "a key body is on screen: {shown}");
+    }
+
+    // A key longer than the retained tail: its header is evicted long before
+    // the body ends, and the body must stay hidden all the same.
+    let mut app = make_app();
+    let long_body = format!("{body}\n").repeat(super::super::constants::TOOL_STREAM_MAX_LINES * 2);
+    stream(
+        &mut app,
+        &["-----BEGIN OPENSSH PRIVATE KEY-----\n", &long_body],
+    );
+    let (tail, details) = live_view(&app);
+    for shown in [&tail, &details] {
+        assert!(
+            !shown.contains(body),
+            "a long key's body is on screen: {shown}"
+        );
+    }
+}
+
 #[test]
 fn tool_streaming_retention_stays_bounded() {
     use super::super::constants::{TOOL_STREAM_MAX_LINES, TOOL_STREAM_MAX_LINE_BYTES};

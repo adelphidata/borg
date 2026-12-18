@@ -871,12 +871,29 @@ impl<'a> App<'a> {
     }
 
     fn handle_event_tool_output_delta(&mut self, delta: String, is_stderr: bool) {
+        self.append_tool_output_delta(&delta, is_stderr);
         // Surface the most recent output line as live status details so the
         // user can see streaming tools (e.g. `cargo build`) are actually
-        // making progress — not just sitting on an open pipe.
-        if let Some(last_line) = delta.lines().rev().find(|l| !l.trim().is_empty()) {
-            self.stream_status.set_details(Some(last_line.to_string()));
+        // making progress — not just sitting on an open pipe. Taken from the
+        // redacted tail of the accumulated cell, not the delta alone: a delta
+        // can end halfway through a line, or through a secret.
+        let lines = match self.cells.last() {
+            Some(HistoryCell::ToolStreaming { lines, .. }) => {
+                crate::tui::history::redacted_live_tail(lines)
+            }
+            _ => crate::tui::history::redacted_live_tail(
+                &delta
+                    .split('\n')
+                    .map(|l| (l.to_string(), is_stderr))
+                    .collect::<Vec<_>>(),
+            ),
+        };
+        if let Some((last_line, _)) = lines.into_iter().rev().find(|(l, _)| !l.trim().is_empty()) {
+            self.stream_status.set_details(Some(last_line));
         }
+    }
+
+    fn append_tool_output_delta(&mut self, delta: &str, is_stderr: bool) {
         // Attach to a ToolStreaming cell at the tail of the history. We only
         // consider it "active" if the most recent cell is ToolStreaming or
         // ToolStart — appending anywhere else would reorder transcript cells
@@ -942,8 +959,15 @@ impl<'a> App<'a> {
                 let cap = super::super::constants::TOOL_STREAM_MAX_LINES;
                 if lines.len() > cap {
                     let excess = lines.len() - cap;
-                    lines.drain(..excess);
+                    let evicted: Vec<(String, bool)> = lines.drain(..excess).collect();
                     *dropped += excess as u64;
+                    // A private key's body lines are recognizable only after
+                    // its header. If the header is leaving while the key is
+                    // still open, keep it at the front so the redactor that
+                    // draws the tail still masks the body.
+                    if let Some(header) = open_private_key_header(&evicted) {
+                        lines.insert(0, header);
+                    }
                 }
             }
         }
@@ -1297,4 +1321,19 @@ pub(super) fn summarize_tool_args(name: &str, args: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// The header line of a private-key block that `lines` opens and does not
+/// close, if any.
+fn open_private_key_header(lines: &[(String, bool)]) -> Option<(String, bool)> {
+    let is_key = |l: &str, edge: &str| l.contains(edge) && l.contains("PRIVATE KEY");
+    let mut open = None;
+    for line in lines {
+        if is_key(&line.0, "-----BEGIN ") {
+            open = Some(line.clone());
+        } else if is_key(&line.0, "-----END ") {
+            open = None;
+        }
+    }
+    open
 }

@@ -8,7 +8,7 @@ use throbber_widgets_tui::ThrobberState;
 
 use super::constants::{
     ASSISTANT_COLLAPSE_THRESHOLD, ASSISTANT_PREVIEW_LINES, COLLAPSE_PREVIEW_LINES,
-    COLLAPSE_THRESHOLD, SHELL_PREVIEW_LINES,
+    COLLAPSE_THRESHOLD, SHELL_PREVIEW_LINES, TOOL_STREAM_MAX_LINE_BYTES,
 };
 use super::diff_render;
 use super::line_utils;
@@ -1559,6 +1559,49 @@ fn render_thinking(text: &str, width: u16) -> Vec<Line<'static>> {
     out
 }
 
+/// A running tool's retained output lines as they may be shown on screen.
+///
+/// Consecutive lines from one stream are redacted together, so a secret that
+/// spans lines (a private key) is caught as it arrives, not only once the
+/// tool finishes. The line still arriving, and a line cut at the byte cap,
+/// show only their complete words: the word in progress could be the front
+/// of a secret no pattern matches yet. No audit row: the tail is redrawn
+/// every frame, and the finished result is audited once by
+/// [`redact_tool_output`].
+pub(crate) fn redacted_live_tail(lines: &[(String, bool)]) -> Vec<(String, bool)> {
+    let policy = current_policy().without_audit();
+    let last = lines.len().saturating_sub(1);
+    let mut shown = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let stream = lines[i].1;
+        let mut text = String::new();
+        let mut j = i;
+        while j < lines.len() && lines[j].1 == stream {
+            if j > i {
+                text.push('\n');
+            }
+            let line = lines[j].0.as_str();
+            // The clamp stops at a char boundary, up to 3 bytes short of the cap.
+            let open = j == last || line.len() + 4 > TOOL_STREAM_MAX_LINE_BYTES;
+            text.push_str(if open { complete_words(line) } else { line });
+            j += 1;
+        }
+        let redacted = policy.apply(OutputSink::Tui, None, &text);
+        shown.extend(redacted.split('\n').map(|l| (l.to_string(), stream)));
+        i = j;
+    }
+    shown
+}
+
+/// `line` through its last whitespace.
+fn complete_words(line: &str) -> &str {
+    line.char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or("", |(i, c)| &line[..i + c.len_utf8()])
+}
+
 /// Render the live tail of a streaming tool's output: at most the last 8
 /// lines, with an elision notice folding in both the skipped and the
 /// already-dropped lines.
@@ -1568,6 +1611,7 @@ fn render_tool_streaming(
     width: u16,
 ) -> Vec<Line<'static>> {
     let mut rendered: Vec<Line<'static>> = Vec::new();
+    let tool_lines = redacted_live_tail(tool_lines);
     let total = tool_lines.len();
     let max_visible = 8;
     let skip = total.saturating_sub(max_visible);
