@@ -521,7 +521,8 @@ impl Database {
         Self::open_readonly_at(&Self::db_path()?).await
     }
 
-    async fn open_readonly_at(path: &Path) -> Result<Self> {
+    /// [`Self::open_readonly`] for the database at `path`.
+    pub async fn open_readonly_at(path: &Path) -> Result<Self> {
         // libsql's `Builder::new_local` creates the file if missing, which
         // breaks `load_from_db`'s expectation that a missing DB fails here
         // and falls through to the writer path (which runs migrations).

@@ -1045,6 +1045,17 @@ impl SessionRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.keys().cloned().collect()
     }
+
+    /// True while any live session has a turn in flight. A goal's
+    /// continuations run inside the turn that reserved them, so a goal loop
+    /// mid-run counts here too. Reads without touching last-activity.
+    pub fn any_turn_running(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().any(|e| e.host.is_busy())
+    }
 }
 
 #[cfg(test)]
@@ -1305,6 +1316,26 @@ mod tests {
 
         drain_until_terminal(&mut rx).await;
         wait_until_idle(&host).await;
+    }
+
+    #[tokio::test]
+    async fn the_registry_knows_while_any_session_is_mid_turn() {
+        let registry = SessionRegistry::new();
+        let idle = SessionHost::new(stub("s-idle", &["a"], 1));
+        let working = SessionHost::new(stub("s-working", &["a", "b"], 50));
+        registry.insert(idle);
+        registry.insert(working.clone());
+        assert!(!registry.any_turn_running(), "no turn has started");
+
+        let mut rx = working.subscribe();
+        working
+            .start_turn("go".into(), Vec::new(), None, None)
+            .await;
+        assert!(registry.any_turn_running(), "one session is mid-turn");
+
+        drain_until_terminal(&mut rx).await;
+        wait_until_idle(&working).await;
+        assert!(!registry.any_turn_running(), "every turn has settled");
     }
 
     /// The forwarder clears `busy` after the terminal event drains, so a test

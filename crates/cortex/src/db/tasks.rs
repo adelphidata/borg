@@ -573,6 +573,28 @@ impl Database {
         Ok(())
     }
 
+    /// Every active task with the time it is set to fire next, as the
+    /// dispatcher reads its row: a pending retry instead of the next run
+    /// while one is set, and `now` for an armed run-now. A task with neither
+    /// is left out. The heartbeat is a task row too, so it is here while it
+    /// is on and gone while it is paused.
+    pub async fn active_task_fire_times(&self, now: i64) -> Result<Vec<(String, i64)>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id, fires FROM (SELECT id, CASE WHEN run_now_requested = 1 THEN ?1 \
+                 ELSE COALESCE(retry_after, next_run) END AS fires \
+                 FROM scheduled_tasks WHERE status = 'active') WHERE fires IS NOT NULL",
+                params!(now),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push((row.get::<String>(0)?, row.get::<i64>(1)?));
+        }
+        Ok(out)
+    }
+
     /// Fetch tasks whose retry_after time has elapsed.
     pub async fn get_tasks_pending_retry(&self, now: i64) -> Result<Vec<ScheduledTaskRow>> {
         let sql = format!(

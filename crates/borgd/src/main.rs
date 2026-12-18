@@ -136,13 +136,15 @@ async fn async_main(nofile_result: Option<std::io::Result<impl std::fmt::Display
 
     tracing::info!(borg_home = %home.display(), "starting borgd");
 
+    let registry = borgd::session::SessionRegistry::new();
     let daemon = daemon::run(daemon::Config {
         borg_home: home,
         listen_tcp: args.listen,
         core_config,
+        registry: registry.clone(),
     });
     match platform_home {
-        Some(platform_home) => platform_home.around(daemon).await,
+        Some(platform_home) => platform_home.watching(registry).around(daemon).await,
         None => daemon.await,
     }
 }

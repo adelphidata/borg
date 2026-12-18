@@ -11,6 +11,10 @@
 //! The platform authenticates every call by the pod's projected workload
 //! token and answers with presigned object-store URLs, so snapshot bytes go
 //! straight to the store and the Borg holds no store credential.
+//!
+//! Each snapshot call also tells the platform whether the Borg is working
+//! and when it next has scheduled work ([`SleepSignals`]), so the platform
+//! can put an idle Borg to sleep and wake it in time.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,10 +22,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use cortex::db::Database;
 use cortex::managed::HostedPlatform;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+use crate::session::SessionRegistry;
 
 /// How long the final snapshot after a stop may take before it is abandoned.
 const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
@@ -47,6 +54,65 @@ struct SnapshotTarget {
     upload_url: String,
 }
 
+/// What a snapshot call tells the platform about putting this Borg to
+/// sleep. A platform that reads none of it loses nothing.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct SleepSignals {
+    /// A turn is running in some session (a goal's continuations included),
+    /// a sub-agent is queued or running, or a scheduled run is in flight.
+    busy: bool,
+    /// The earliest time scheduled work is due, as RFC 3339 UTC: a time
+    /// already past is sent as now. `None` when nothing is scheduled.
+    next_wake_at: Option<String>,
+}
+
+/// The body of a platform call: the pod's token, and with a snapshot the
+/// sleep signals beside it.
+#[derive(Serialize)]
+struct CallBody<'a> {
+    token: &'a str,
+    #[serde(flatten)]
+    signals: Option<&'a SleepSignals>,
+}
+
+/// Whether a due task of this id is work a sleeping Borg must be woken for:
+/// one the person or the model scheduled, or the heartbeat while it is on.
+/// The other seeded rows (maintenance, memory consolidation, audits) wait
+/// for the next time the Borg is awake.
+fn wakes_a_sleeping_borg(task_id: &str) -> bool {
+    !cortex::task_ids::is_system_task_id(task_id)
+        || cortex::heartbeat_task::is_heartbeat_task_id(task_id)
+}
+
+/// The earliest time any scheduled work is due, never before `now`: active
+/// scheduled tasks that wake a sleeping Borg (the heartbeat among them while
+/// it is on) and unpaused session heartbeats. The times are the ones the
+/// scheduler itself stored; none is recomputed here.
+async fn next_wake_at(db: &Database, now: i64) -> Result<Option<i64>> {
+    let tasks = db
+        .active_task_fire_times(now)
+        .await
+        .context("scheduled tasks")?;
+    let heartbeat = db
+        .earliest_session_heartbeat()
+        .await
+        .context("session heartbeats")?;
+    Ok(tasks
+        .into_iter()
+        .filter(|(id, _)| wakes_a_sleeping_borg(id))
+        .map(|(_, at)| at)
+        .chain(heartbeat)
+        .min()
+        .map(|at| at.max(now)))
+}
+
+/// `unix` seconds as RFC 3339 UTC, to the second.
+fn rfc3339(unix: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 /// Talks to the platform for one hosted Borg.
 #[derive(Clone)]
 pub struct PlatformHome {
@@ -55,6 +121,8 @@ pub struct PlatformHome {
     /// The content fingerprint of the last snapshot the store accepted
     /// (`cortex::backup::content_fingerprint`), shared by every clone.
     uploaded: Arc<Mutex<Option<String>>>,
+    /// The daemon's live sessions, read for whether a turn is running.
+    registry: Option<SessionRegistry>,
 }
 
 impl PlatformHome {
@@ -65,7 +133,44 @@ impl PlatformHome {
             platform,
             home: home.to_path_buf(),
             uploaded: Arc::default(),
+            registry: None,
         }))
+    }
+
+    /// Read `registry` for whether a turn is running when telling the
+    /// platform whether this Borg may sleep.
+    pub fn watching(mut self, registry: SessionRegistry) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    /// What to tell the platform with a snapshot. A schedule that cannot be
+    /// read is reported as work due now, so a Borg is never put to sleep on
+    /// a guess that nothing is coming.
+    async fn sleep_signals(&self) -> SleepSignals {
+        let busy = self
+            .registry
+            .as_ref()
+            .is_some_and(SessionRegistry::any_turn_running)
+            || cortex::multi_agent::running_sub_agents() > 0
+            || !cortex::tasks::live_run_ids().is_empty();
+        let now = chrono::Utc::now().timestamp();
+        let db_path = cortex::paths::db_path(&self.home);
+        let read = async {
+            let db = Database::open_readonly_at(&db_path).await?;
+            next_wake_at(&db, now).await
+        };
+        let next = read.await.unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "hosted: could not read the schedule; telling the platform work is due now"
+            );
+            Some(now)
+        });
+        SleepSignals {
+            busy,
+            next_wake_at: next.and_then(rfc3339),
+        }
     }
 
     /// Ask the platform for this Borg's start-up state: export its KEK
@@ -95,7 +200,7 @@ impl PlatformHome {
 
     async fn boot(&self) -> Result<Bootstrap> {
         let boot: Bootstrap = self
-            .call("v1/agents/self/bootstrap")
+            .call("v1/agents/self/bootstrap", None)
             .await
             .context("hosted bootstrap")?;
         if boot.kek_passphrase.trim().is_empty() {
@@ -231,8 +336,9 @@ impl PlatformHome {
             tracing::debug!("hosted: snapshot holds nothing new, not uploaded");
             return Ok(());
         }
+        let signals = self.sleep_signals().await;
         let target: SnapshotTarget = self
-            .call("v1/agents/self/snapshot")
+            .call("v1/agents/self/snapshot", Some(&signals))
             .await
             .context("hosted snapshot: upload address")?;
         let archive = tokio::fs::File::open(file)
@@ -266,7 +372,11 @@ impl PlatformHome {
             .clone()
     }
 
-    async fn call<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        signals: Option<&SleepSignals>,
+    ) -> Result<T> {
         let token = tokio::fs::read_to_string(&self.platform.token_file)
             .await
             .with_context(|| format!("read {}", self.platform.token_file.display()))?;
@@ -276,7 +386,10 @@ impl PlatformHome {
         // log could take for a session token.
         let response = cortex::http::shared()
             .post(&url)
-            .json(&serde_json::json!({ "token": token.trim() }))
+            .json(&CallBody {
+                token: token.trim(),
+                signals,
+            })
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -342,6 +455,7 @@ mod tests {
             },
             home: home.to_path_buf(),
             uploaded: Arc::default(),
+            registry: None,
         }
     }
 
@@ -513,6 +627,159 @@ mod tests {
             .unwrap();
         assert!(cortex::paths::db_path(&home_dir).exists());
         assert!(!home_dir.join("skills/left").exists());
+    }
+
+    #[test]
+    fn the_sleep_signals_are_a_flag_and_an_rfc3339_utc_time_or_null() {
+        let due = SleepSignals {
+            busy: true,
+            next_wake_at: rfc3339(1_800_000_000),
+        };
+        assert_eq!(
+            serde_json::to_value(&due).unwrap(),
+            serde_json::json!({ "busy": true, "nextWakeAt": "2027-01-15T08:00:00Z" })
+        );
+        let idle = SleepSignals {
+            busy: false,
+            next_wake_at: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&idle).unwrap(),
+            serde_json::json!({ "busy": false, "nextWakeAt": null })
+        );
+    }
+
+    fn task<'a>(id: &'a str, next_run: Option<i64>) -> cortex::db::NewTask<'a> {
+        cortex::db::NewTask {
+            id,
+            name: id,
+            prompt: "check the news",
+            schedule_type: "interval",
+            schedule_expr: "1d",
+            timezone: "UTC",
+            next_run,
+            max_retries: Some(3),
+            timeout_ms: None,
+            delivery_channel: None,
+            delivery_target: None,
+            allowed_tools: None,
+            task_type: "prompt",
+            pre_run_command: None,
+            pre_run_cwd: None,
+            pre_run_timeout_ms: None,
+            min_interval_secs: None,
+            continuity: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_wake_is_the_earliest_scheduled_work_and_none_when_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_at(&cortex::paths::db_path(dir.path()))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let heartbeat = cortex::heartbeat_task::HEARTBEAT_TASK_ID;
+        db.update_task_status(heartbeat, "paused").await.unwrap();
+        // The seeded housekeeping rows (maintenance, consolidation) are
+        // active, and still nothing wakes a sleeping Borg.
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), None);
+
+        db.create_task_with_options(
+            &task("paused", Some(now + 60)),
+            &cortex::db::TaskCreateOptions {
+                paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), None, "paused");
+
+        db.create_task(&task("daily", Some(now + 3_600)))
+            .await
+            .unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), Some(now + 3_600));
+
+        // A task waiting on a retry fires at the retry, not its next run.
+        db.create_task(&task("retrying", Some(now + 7_200)))
+            .await
+            .unwrap();
+        db.set_task_retry("retrying", 1, "provider down", now + 1_800)
+            .await
+            .unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), Some(now + 1_800));
+
+        db.upsert_session("s", 0, 0, 0, "m", "chat").await.unwrap();
+        db.set_session_heartbeat("s", "check ci", 900)
+            .await
+            .unwrap();
+        db.reanchor_session_heartbeat("s", now).await.unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), Some(now + 900));
+
+        db.update_task_status(heartbeat, "active").await.unwrap();
+        db.update_task_next_run(heartbeat, Some(now + 300))
+            .await
+            .unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), Some(now + 300));
+
+        // Work already overdue is due now, not in the past.
+        db.update_task_next_run("daily", Some(now - 100))
+            .await
+            .unwrap();
+        assert_eq!(next_wake_at(&db, now).await.unwrap(), Some(now));
+    }
+
+    /// The snapshot call carries the sleep signals beside the pod token.
+    /// A scheduled run in flight is held for the call, so `busy` is true
+    /// whatever else the process is doing.
+    #[tokio::test]
+    async fn a_snapshot_call_tells_the_platform_whether_the_borg_may_sleep() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "pod-token").unwrap();
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let db = Database::open_at(&cortex::paths::db_path(&home_dir))
+            .await
+            .unwrap();
+        db.update_task_status(cortex::heartbeat_task::HEARTBEAT_TASK_ID, "paused")
+            .await
+            .unwrap();
+        let wake = chrono::Utc::now().timestamp() + 86_400;
+        db.create_task(&task("tomorrow", Some(wake))).await.unwrap();
+
+        Mock::given(method("POST"))
+            .and(path("/v1/agents/self/snapshot"))
+            .and(body_json(serde_json::json!({
+                "token": "pod-token",
+                "busy": true,
+                "nextWakeAt": rfc3339(wake),
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "uploadUrl": format!("{}/put", server.uri()) }),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/put"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let archive = cortex::backup::create_backup(&home_dir, &dir.path().join("out"), 1)
+            .await
+            .unwrap();
+        let _running = cortex::tasks::LiveRunGuard::register(-7_301);
+        home_on(&server, &home_dir, &token)
+            .upload_if_new(&archive)
+            .await
+            .unwrap();
     }
 
     /// A daemon that never opened its database (one that failed to start
