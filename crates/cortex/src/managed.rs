@@ -17,9 +17,10 @@
 //!
 //! `defaults` holds values the organization starts a Borg on but does not
 //! lock. A default fills a setting while it is empty, stored or not, and the
-//! person's own value replaces it. Only a setting that is empty by default
-//! takes one (`model` on a custom endpoint, which has no catalog default),
-//! so an empty value is never a choice the person made:
+//! person's own value replaces it. Only `model` takes one, and only with
+//! `provider` locked: a model belongs to its provider, and on a custom
+//! endpoint (no catalog default) an empty model is never a choice the person
+//! made:
 //!
 //! ```json
 //! { "version": 1, "settings": { "provider": "custom" }, "defaults": { "model": "claude-sonnet-5-5" } }
@@ -111,6 +112,10 @@ pub struct HostedPlatform {
     pub snapshot_interval: std::time::Duration,
 }
 
+/// The settings a managed config may give a default: those whose empty
+/// value means "not chosen yet", never a choice the person made.
+const DEFAULTABLE: &[&str] = &["model"];
+
 /// The settings the owner of a hosted Borg may change: how the conversation
 /// behaves and who they are, nothing that reaches the host, the network or
 /// the organization's controls. Entries are setting keys as a write sends
@@ -121,6 +126,10 @@ const OWNER_SETTINGS: &[&str] = &[
     "ui.notify_on_complete",
     "model",
     "llm.thinking",
+    "heartbeat.interval",
+    "heartbeat.cron",
+    "heartbeat.quiet_hours_start",
+    "heartbeat.quiet_hours_end",
     "memory.active_injection.",
 ];
 
@@ -197,12 +206,15 @@ impl ManagedSettings {
         }
         let mut defaults = BTreeMap::new();
         for (key, raw) in file.defaults {
+            if !DEFAULTABLE.contains(&key.as_str()) {
+                bail!("managed config cannot give {key} a default; only {DEFAULTABLE:?} take one");
+            }
             let value = validated(&key, &raw)?;
             if values.contains_key(&key) {
                 bail!("managed config both locks {key} and gives it a default");
             }
-            if config_value_for_key(&Config::default(), &key).is_some_and(|d| !d.is_empty()) {
-                bail!("managed config default for {key}: only a setting that is empty by default takes one");
+            if key == "model" && !values.contains_key("provider") {
+                bail!("managed config default for model needs provider locked: a model belongs to its provider");
             }
             if value.is_empty() {
                 bail!("managed config default for {key} is empty");
@@ -429,6 +441,8 @@ mod tests {
             "user.timezone",
             "model",
             "llm.thinking",
+            "heartbeat.interval",
+            "heartbeat.quiet_hours_end",
             "memory.active_injection.top_k",
         ] {
             assert!(hosted.owner_may_change(key), "{key}");
@@ -445,6 +459,8 @@ mod tests {
             "modelx",
             "provider",
             "memory.honcho.base_url",
+            "heartbeat.pre_run_command",
+            "heartbeat.channels",
             "conversationx.y",
             "user",
             "",
@@ -542,27 +558,23 @@ mod tests {
 
     #[test]
     fn a_default_fills_only_an_empty_row() {
-        let m =
-            parse(r#"{"version":1,"defaults":{"model":"org-model","user.name":"Ann"}}"#).unwrap();
+        let m = parse(
+            r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"model":"org-model"}}"#,
+        )
+        .unwrap();
         assert!(!m.is_managed("model"));
         assert!(m.check_write("model", Some("own-model")).is_ok());
-        let rows = vec![
-            ("model".to_string(), String::new(), 5),
-            ("user.name".to_string(), "Bo".to_string(), 7),
-        ];
-        assert_eq!(
-            m.overlay(rows),
-            vec![
-                ("model".to_string(), "org-model".to_string(), 5),
-                ("user.name".to_string(), "Bo".to_string(), 7),
-            ]
-        );
+        let provider = ("provider".to_string(), "custom".to_string(), 0);
+        for (stored, read) in [("", "org-model"), ("own-model", "own-model")] {
+            let rows = vec![("model".to_string(), stored.to_string(), 5)];
+            assert_eq!(
+                m.overlay(rows),
+                vec![("model".to_string(), read.to_string(), 5), provider.clone()]
+            );
+        }
         assert_eq!(
             m.overlay(Vec::new()),
-            vec![
-                ("model".to_string(), "org-model".to_string(), 0),
-                ("user.name".to_string(), "Ann".to_string(), 0),
-            ]
+            vec![("model".to_string(), "org-model".to_string(), 0), provider]
         );
     }
 
@@ -571,16 +583,27 @@ mod tests {
         for (doc, says) in [
             (
                 r#"{"version":1,"defaults":{"browser.enabled":false}}"#,
-                "empty by default",
+                "cannot give browser.enabled",
             ),
-            (r#"{"version":1,"defaults":{"model":""}}"#, "is empty"),
+            (
+                r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"llm.aux":"auto"}}"#,
+                "cannot give llm.aux",
+            ),
+            (
+                r#"{"version":1,"defaults":{"model":"a"}}"#,
+                "needs provider locked",
+            ),
+            (
+                r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"model":""}}"#,
+                "is empty",
+            ),
             (
                 r#"{"version":1,"settings":{"model":"a"},"defaults":{"model":"b"}}"#,
                 "both locks",
             ),
             (
                 r#"{"version":1,"defaults":{"llm.model":"a"}}"#,
-                "unknown setting",
+                "cannot give llm.model",
             ),
         ] {
             let err = format!("{:#}", parse(doc).unwrap_err());

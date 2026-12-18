@@ -111,10 +111,10 @@ people reach the Borg at, and is what published links start with.
 
 The model is a default, not a lock: the owner picks another from the
 Model field, and an unset (or a reset) returns to the default. A key in
-`defaults` fills its setting while that is empty, and only a setting that is
-empty by default (`model` on a custom endpoint) takes one. A key cannot be
-both locked and defaulted. The provider and endpoint stay locked, so every
-model goes through the gateway, which decides what the owner may pick.
+`defaults` fills its setting while that is empty. Only `model` takes a
+default, and only with `provider` locked, since a model belongs to its
+provider. The provider and endpoint stay locked, so every model goes
+through the gateway, which decides what the owner may pick.
 
 Every key in `settings` and `defaults` is a registry setting, and every
 value passes the same validation a write does: an unknown key or a bad value
