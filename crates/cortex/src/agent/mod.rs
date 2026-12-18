@@ -1275,6 +1275,10 @@ impl Agent {
         // persist re-raises it immediately.
         self.storage_fault = None;
 
+        // An MCP server whose start failed on a transient HTTP error gets
+        // another try once its back-off has passed. Spawned, never awaited.
+        crate::mcp_clients::retry_deferred_starts(&self.config, std::time::Instant::now());
+
         // Cache project docs on first run (the system-prompt builder also
         // calls this lazily; running it here once outside that hot path
         // means the first build_system_prompt call doesn't pay for IO).

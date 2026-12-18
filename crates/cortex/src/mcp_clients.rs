@@ -2205,6 +2205,12 @@ fn spawn_claimed_start(
                 if on_failure == OnStartFailure::DropTools {
                     reg.drop_server(&name);
                 }
+                note_start_outcome(
+                    &name,
+                    epoch,
+                    is_transient_start_failure(&cfg, &failure.error),
+                    Instant::now(),
+                );
                 let (_, reauth) = classify_startup_failure(&failure.error);
                 let detail = failure.detail();
                 report_start_failure(&name, &failure, &reg).await;
@@ -2215,6 +2221,7 @@ fn spawn_claimed_start(
                 });
             }
             Ok(()) => {
+                note_start_outcome(&name, epoch, false, Instant::now());
                 if server_epoch(&name) != epoch {
                     // A reload removed this server while we were starting it,
                     // and `start_server` has just registered it again. Undo
@@ -2236,6 +2243,138 @@ fn spawn_claimed_start(
             }
         }
     })
+}
+
+/// A server whose start failed on a transient HTTP error (a `5xx`, a
+/// refused connection, a timeout), waiting for a later turn to try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredStart {
+    /// Epoch of the start that failed. A reload that removes the server bumps
+    /// it, which retires this entry.
+    epoch: u64,
+    /// Failed starts so far.
+    failures: u32,
+    /// Earliest moment a turn may try again.
+    next_at: Instant,
+}
+
+/// Deferred retries a start gets before the server stays down until a reload.
+const DEFERRED_START_MAX_RETRIES: u32 = 5;
+/// Wait before the first deferred retry; doubles after each failure.
+const DEFERRED_START_BASE_DELAY: Duration = Duration::from_secs(30);
+/// Longest wait between deferred retries.
+const DEFERRED_START_MAX_DELAY: Duration = Duration::from_secs(600);
+
+/// Servers waiting for a deferred retry, keyed by server name like `STARTING`.
+static DEFERRED_STARTS: OnceLock<Mutex<HashMap<String, DeferredStart>>> = OnceLock::new();
+
+fn deferred_starts() -> &'static Mutex<HashMap<String, DeferredStart>> {
+    DEFERRED_STARTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a failed start is worth trying again on a later turn: an HTTP
+/// server, an error the startup loop itself would retry, and nothing that
+/// asks the operator to re-credential. A stdio server that fails to start
+/// fails the same way next time, so it is never deferred.
+fn is_transient_start_failure(cfg: &McpServerConfig, err: &anyhow::Error) -> bool {
+    matches!(cfg.transport, crate::config::TransportSpec::Http { .. })
+        && !classify_startup_failure(err).1
+        && err
+            .downcast_ref::<mcp::errors::McpError>()
+            .is_some_and(mcp::errors::McpError::is_retryable_startup)
+}
+
+/// Record how a start ended. A success or a lasting failure clears any
+/// deferred retry; a transient failure schedules the next one, with the wait
+/// doubling each time, until [`DEFERRED_START_MAX_RETRIES`] run out.
+fn note_start_outcome(server: &str, epoch: u64, transient: bool, now: Instant) {
+    let mut map = lock_recover(deferred_starts());
+    if !transient {
+        map.remove(server);
+        return;
+    }
+    let failures = map
+        .get(server)
+        .filter(|d| d.epoch == epoch)
+        .map_or(0, |d| d.failures)
+        + 1;
+    if failures > DEFERRED_START_MAX_RETRIES {
+        map.remove(server);
+        tracing::warn!(
+            target: MCP_LOG_TARGET,
+            event = "deferred_start_exhausted",
+            server = %server,
+            failures,
+            "MCP server still unreachable; it stays down until the next reload",
+        );
+        return;
+    }
+    let delay = DEFERRED_START_BASE_DELAY
+        .saturating_mul(1 << (failures - 1))
+        .min(DEFERRED_START_MAX_DELAY);
+    map.insert(
+        server.to_string(),
+        DeferredStart {
+            epoch,
+            failures,
+            next_at: now + delay,
+        },
+    );
+}
+
+/// Names whose deferred retry is due at `now`. An entry whose server a reload
+/// removed (its epoch moved on) is dropped instead.
+fn take_due_deferred_starts(now: Instant) -> Vec<String> {
+    let mut map = lock_recover(deferred_starts());
+    map.retain(|name, d| d.epoch == server_epoch(name));
+    map.iter()
+        .filter(|(_, d)| d.next_at <= now)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Start again each HTTP server whose earlier start failed transiently and
+/// whose wait has passed by `now`. Called as a turn begins. It returns at
+/// once: the start runs in the background, so a turn never waits on a flaky
+/// endpoint, and the server's tools join the requests that follow once it is
+/// up.
+pub fn retry_deferred_starts(config: &Config, now: Instant) {
+    let Some(reg) = REGISTRY.get() else {
+        return;
+    };
+    let due = take_due_deferred_starts(now);
+    if due.is_empty() {
+        return;
+    }
+    let builtin = builtin_tool_names();
+    for name in due {
+        let wanted = config.mcp.enabled && !config.mcp.disabled_servers.contains(&name);
+        let Some(cfg) = config
+            .mcp
+            .servers
+            .get(&name)
+            .filter(|c| wanted && c.enabled)
+        else {
+            lock_recover(deferred_starts()).remove(&name);
+            continue;
+        };
+        tracing::info!(
+            target: MCP_LOG_TARGET,
+            event = "deferred_start_retry",
+            server = %name,
+            "retrying an MCP server whose start failed transiently",
+        );
+        // Claimed like any start, so a turn racing this one, or a reload,
+        // cannot spawn a second session; the outcome reschedules or clears.
+        drop(spawn_start(
+            &name,
+            cfg,
+            config,
+            reg,
+            builtin,
+            OnStartFailure::KeepTools,
+        ));
+    }
 }
 
 /// Try to register `server_name`'s cached catalog and start it in the
@@ -2530,6 +2669,7 @@ pub async fn reload_from_config(config: &Config) -> Result<ReloadReport> {
         let result = start_server(&name, cfg, config, reg, &builtin_refs).await;
         match result {
             Ok(()) => {
+                note_start_outcome(&name, epoch, false, Instant::now());
                 if server_epoch(&name) != epoch {
                     lock_recover(session_map()).remove(&name);
                     reg.drop_server(&name);
@@ -2542,6 +2682,12 @@ pub async fn reload_from_config(config: &Config) -> Result<ReloadReport> {
                 added.push(name);
             }
             Err(failure) => {
+                note_start_outcome(
+                    &name,
+                    epoch,
+                    is_transient_start_failure(cfg, &failure.error),
+                    Instant::now(),
+                );
                 let (error_kind, reauth_required) = classify_startup_failure(&failure.error);
                 // `{:#}` preserves the McpError cause through the context wrap;
                 // `err_msg` feeds the AuthFailed message and the audit reason.
@@ -4473,6 +4619,138 @@ mod tests {
         }
         // Two servers sharing a command are still distinct entries.
         assert_ne!(base_key, key_for(&base, "other-server").unwrap());
+    }
+
+    fn http_cfg() -> McpServerConfig {
+        use crate::config::TransportSpec;
+        McpServerConfig {
+            transport: TransportSpec::Http {
+                url: "https://example.com/mcp".to_string(),
+                headers: Default::default(),
+                auth: Default::default(),
+                client_cert: None,
+                client_key: None,
+                ca_cert: None,
+            },
+            ..stdio_cfg("srv", &[], &[])
+        }
+    }
+
+    /// Only an HTTP server failing on an error the startup loop itself would
+    /// retry is deferred to a later turn. Auth and policy refusals, and any
+    /// stdio failure, would fail the same way again.
+    #[test]
+    fn transient_start_failures_are_http_retryable_and_not_auth() {
+        use mcp::errors::McpError;
+        let wrap = |e: McpError| anyhow::Error::new(e).context("starting MCP server");
+        let http = http_cfg();
+        let stdio = stdio_cfg("srv", &[], &[]);
+        let cases = [
+            (
+                &http,
+                wrap(McpError::TransientHttp {
+                    status: 503,
+                    msg: "busy".into(),
+                }),
+                true,
+            ),
+            (
+                &http,
+                wrap(McpError::Connect("connection refused".into())),
+                true,
+            ),
+            (&http, wrap(McpError::Timeout { ms: 1000 }), true),
+            (&http, wrap(McpError::Auth("401".into())), false),
+            (
+                &http,
+                wrap(McpError::Connect("401 Unauthorized".into())),
+                false,
+            ),
+            (
+                &http,
+                wrap(McpError::TransportClosed("HTTP 400".into())),
+                false,
+            ),
+            (&http, anyhow!("no typed cause"), false),
+            (
+                &stdio,
+                wrap(McpError::Connect("spawn failed".into())),
+                false,
+            ),
+        ];
+        for (cfg, err, want) in cases {
+            assert_eq!(is_transient_start_failure(cfg, &err), want, "{err:#}");
+        }
+    }
+
+    /// Each transient failure doubles the wait, a success or a lasting failure
+    /// clears the entry, and the retries run out rather than going on forever.
+    #[test]
+    fn deferred_start_backs_off_and_gives_up() {
+        let name = "deferred-backoff-srv";
+        let t0 = Instant::now();
+        let get = || lock_recover(deferred_starts()).get(name).copied();
+
+        note_start_outcome(name, 0, true, t0);
+        assert_eq!(
+            get().map(|d| d.next_at),
+            Some(t0 + DEFERRED_START_BASE_DELAY)
+        );
+        note_start_outcome(name, 0, true, t0);
+        assert_eq!(
+            get().map(|d| d.next_at),
+            Some(t0 + 2 * DEFERRED_START_BASE_DELAY)
+        );
+
+        note_start_outcome(name, 0, false, t0);
+        assert_eq!(get(), None, "a success clears the retry");
+
+        for _ in 0..DEFERRED_START_MAX_RETRIES {
+            note_start_outcome(name, 0, true, t0);
+        }
+        let last = get().expect("still scheduled at the last retry");
+        assert_eq!(last.failures, DEFERRED_START_MAX_RETRIES);
+        assert!(last.next_at <= t0 + DEFERRED_START_MAX_DELAY);
+        note_start_outcome(name, 0, true, t0);
+        assert_eq!(get(), None, "out of retries, the server waits for a reload");
+
+        // A failure under a new epoch (the server was removed and re-added)
+        // starts its count afresh.
+        note_start_outcome(name, 0, true, t0);
+        note_start_outcome(name, 0, true, t0);
+        note_start_outcome(name, 1, true, t0);
+        assert_eq!(get().map(|d| d.failures), Some(1));
+        lock_recover(deferred_starts()).remove(name);
+    }
+
+    /// Only due entries come back, and a server a reload removed (its epoch
+    /// moved on) is dropped rather than started again.
+    #[test]
+    fn due_deferred_starts_skip_waiting_and_removed_servers() {
+        let (due, waiting, removed) = (
+            "deferred-due-srv",
+            "deferred-waiting-srv",
+            "deferred-removed-srv",
+        );
+        let t0 = Instant::now();
+        note_start_outcome(due, server_epoch(due), true, t0);
+        note_start_outcome(
+            waiting,
+            server_epoch(waiting),
+            true,
+            t0 + DEFERRED_START_BASE_DELAY,
+        );
+        note_start_outcome(removed, server_epoch(removed), true, t0);
+        bump_server_epoch(removed);
+
+        let names = take_due_deferred_starts(t0 + DEFERRED_START_BASE_DELAY);
+        assert!(names.iter().any(|n| n == due), "{names:?}");
+        assert!(!names.iter().any(|n| n == waiting), "{names:?}");
+        assert!(!names.iter().any(|n| n == removed), "{names:?}");
+        assert!(!lock_recover(deferred_starts()).contains_key(removed));
+        for name in [due, waiting] {
+            lock_recover(deferred_starts()).remove(name);
+        }
     }
 
     /// HTTP/SSE have no spawn to amortize, so they are never cached.
