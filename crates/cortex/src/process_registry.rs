@@ -154,6 +154,11 @@ pub struct ProcessEntry {
     /// `#[serde(default)]` so snapshots from older daemons still deserialize.
     #[serde(default)]
     pub start_fingerprint: Option<u64>,
+    /// The process led its own process group at register time (a shell
+    /// session or command spawned that way), so a kill signals the group:
+    /// the shell's descendants go with it instead of outliving the sweep.
+    #[serde(default)]
+    pub own_group: bool,
     /// Unix seconds when the entry transitioned out of `Running`.
     pub finished_at: Option<i64>,
     /// Exit code captured on `complete()`; `None` for non-`Exited`
@@ -451,6 +456,7 @@ impl ProcessRegistry {
             session_id,
             started_at: now,
             start_fingerprint: pid_start_fingerprint(pid),
+            own_group: leads_own_group(pid),
             finished_at: None,
             exit_code: None,
             status: ProcessStatus::Running,
@@ -575,6 +581,7 @@ impl ProcessRegistry {
                 entry.pid,
                 policy.sigterm_grace_secs,
                 entry.start_fingerprint,
+                entry.own_group,
                 self.signal,
             );
             if outcome == KillOutcome::SignalFailed {
@@ -726,6 +733,7 @@ impl ProcessRegistry {
                 entry.pid,
                 sigterm_grace_secs,
                 entry.start_fingerprint,
+                entry.own_group,
                 self.signal,
             );
             if outcome == KillOutcome::SignalFailed {
@@ -1019,11 +1027,40 @@ fn pid_alive(_pid: u32) -> bool {
     true
 }
 
+/// Whether `pid` leads a process group of its own — not the daemon's, which
+/// a kill must never reach.
+#[cfg(unix)]
+fn leads_own_group(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: pure FFI queries; no memory preconditions.
+    let (pgid, ours) = unsafe { (libc::getpgid(pid as libc::pid_t), libc::getpgrp()) };
+    pgid == pid as libc::pid_t && pgid != ours
+}
+
+#[cfg(not(unix))]
+fn leads_own_group(_pid: u32) -> bool {
+    false
+}
+
+/// Send `sig` to `pid` and, for a group leader, to its whole group. The leader
+/// is signalled through the `signal` seam either way, so a refused signal is
+/// still reported; the group call reaches the descendants.
+#[cfg(unix)]
+fn deliver(pid: u32, own_group: bool, sig: i32, signal: SignalFn) -> std::io::Result<()> {
+    if own_group {
+        crate::util::process_tree::signal_group(pid as i32, sig);
+    }
+    signal(pid, sig)
+}
+
 #[cfg(unix)]
 fn send_term_then_kill(
     pid: u32,
     grace_secs: u64,
     fingerprint: Option<u64>,
+    own_group: bool,
     signal: SignalFn,
 ) -> KillOutcome {
     if pid == 0 {
@@ -1035,7 +1072,7 @@ fn send_term_then_kill(
     if !pid_identity_matches(pid, fingerprint) {
         return KillOutcome::Recycled;
     }
-    if let Err(e) = signal(pid, libc::SIGTERM) {
+    if let Err(e) = deliver(pid, own_group, libc::SIGTERM, signal) {
         tracing::debug!(pid, error = %e, "process_registry: SIGTERM not delivered");
         return KillOutcome::SignalFailed;
     }
@@ -1057,7 +1094,10 @@ fn send_term_then_kill(
     if !pid_identity_matches(pid, fingerprint) {
         return KillOutcome::Recycled;
     }
-    if let Err(e) = signal(pid, libc::SIGKILL) {
+    // SIGKILL reaches the group only from here, with the leader alive and
+    // verified: a leader that exited on SIGTERM returned above, because its id
+    // could already belong to an unrelated process and its group.
+    if let Err(e) = deliver(pid, own_group, libc::SIGKILL, signal) {
         if pid_alive(pid) {
             tracing::debug!(pid, error = %e, "process_registry: SIGKILL not delivered");
             return KillOutcome::SignalFailed;
@@ -1071,6 +1111,7 @@ fn send_term_then_kill(
     _pid: u32,
     _grace_secs: u64,
     _fingerprint: Option<u64>,
+    _own_group: bool,
     _signal: SignalFn,
 ) -> KillOutcome {
     KillOutcome::SignalFailed
@@ -1514,6 +1555,63 @@ mod tests {
             // is a no-op.
             drop(g);
         }
+    }
+
+    /// A shell session leads its own group; reaping it must take what the
+    /// shell started too, not leave a `sleep` running with init as parent.
+    #[cfg(unix)]
+    #[test]
+    fn auto_reap_takes_a_group_leaders_descendants() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "sleep 300 & echo $! > '{}'; wait",
+                pid_file.display()
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let grandchild: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "no grandchild pid");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        let reg = ProcessRegistry::new();
+        let g = reg.register(child.id(), ProcessKind::RunShell, "sleep 300 &", None);
+        force_started_at(&reg, g.id(), now_unix() - 999_999);
+        let policy = AutoReapPolicy {
+            max_age_secs: 60,
+            never_kill_patterns: vec![],
+            sigterm_grace_secs: 2,
+        };
+        assert_eq!(reg.auto_reap(now_unix(), &policy).killed_count(), 1);
+        let _ = child.wait();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pid_alive(grandchild) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let survived = pid_alive(grandchild);
+        if survived {
+            // SAFETY: plain FFI; the pid is the sleep this test started.
+            unsafe { libc::kill(grandchild as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(!survived, "the shell's child outlived the reap");
+        drop(g);
     }
 
     #[test]
