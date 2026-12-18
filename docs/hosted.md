@@ -29,8 +29,8 @@ desktop app, and nothing is installed. This page is the contract between
   an MCP tool, or runs in the Borg's sandbox.
 - **Code runs in a sandbox, not beside the key.** When the platform gives the
   Borg a sandbox, `run_shell`, `read_file`, `list_dir` and `apply_patch` run
-  there, and `publish_file` hands a file from it to the person as a link. See
-  [The sandbox](#the-sandbox).
+  there, and `publish_file` hands a file from it to the person as a link, or
+  links to an app running in it. See [The sandbox](#the-sandbox).
 - **Its home lives on the platform.** The pod's disk is a cache. At start the
   Borg restores its latest snapshot; while it runs it uploads a new snapshot
   when its home's content has changed, and once more when it stops.
@@ -134,7 +134,23 @@ Borg's file KEK. The platform derives it, so it survives the pod and is never
 stored beside the snapshot. If the call fails, `borgd` does not start: a Borg
 that started with an empty home would overwrite its own snapshot.
 
-`POST /v1/agents/self/snapshot`, before each upload:
+`POST /v1/agents/self/snapshot`, before each upload. Its body carries two
+more fields beside the token, so the platform can put an idle Borg to sleep
+and wake it in time:
+
+```json
+{ "token": "…", "busy": false, "nextWakeAt": "2027-01-15T08:00:00Z" }
+```
+
+| Field | |
+| --- | --- |
+| `busy` | `true` while a turn runs in any session (a goal's continuations run inside the turn), a sub-agent is queued or running, or a scheduled run is in flight |
+| `nextWakeAt` | The earliest time scheduled work is due, RFC 3339 UTC to the second, or `null` when nothing is scheduled. It covers active scheduled tasks (a pending retry counts instead of the next run, an armed "run now" counts as now), the heartbeat while it is on, and unpaused session heartbeats. The built-in housekeeping tasks (maintenance, memory consolidation, audits) are left out: they run when the Borg is next awake. A time already past is sent as now, and so is a schedule the Borg could not read |
+
+The signals go with a snapshot, and a snapshot is only asked for when the
+home's content changed, so the last call is the latest word: a turn that
+ends writes to the home, and the next tick reports it. A platform that
+ignores the two fields loses nothing. It answers:
 
 ```json
 { "uploadUrl": "https://…presigned PUT…" }
@@ -163,16 +179,47 @@ key, no platform token, no model access.
 | --- | --- |
 | Process | `/usr/local/bin/borg-sandboxd`, as uid 65532, read-only root |
 | Volumes | `/workspace` (where files and commands live), `/tmp` |
-| Port | `7843` (`BORG_SANDBOX_ADDR` to change it) |
+| Ports | `7843` for its Borg (`BORG_SANDBOX_ADDR` to change it), `7844` for previews (`BORG_SANDBOX_PREVIEW_ADDR`) |
 | Probe | `GET /healthz` |
 | Environment | `BORG_SANDBOX_TOKEN_SHA384`: the hex SHA-384 of the token its Borg holds. It does not start without it. `BORG_SANDBOX_WORKSPACE` defaults to `/workspace` |
 | Installed | `python3` (numpy, pandas, matplotlib, reportlab, openpyxl, python-docx, pillow, jinja2, markdown), `node`, `git`, `jq`, `zip`, `sqlite3` |
 
 It serves `POST /v1/tool` (one tool call, name and arguments as the model
-gave them) and `GET /v1/file?path=` (one file, for publishing), both only to
+gave them), `GET /v1/file?path=` (one file, for publishing) and
+`GET /v1/port/<port>` (`{"listening": true|false}`: whether something in the
+sandbox accepts connections on that port), all only to
 `Authorization: Bearer <token>`. The platform should give it no network
 egress; the tool description tells the model that installs and downloads
 fail, and what is already installed.
+
+### Previews
+
+On `7844` the sandbox forwards every request to `http://127.0.0.1:<port>`
+inside itself, where `<port>` is the value of the `x-preview-port` request
+header. That is how the person opens an app the model started there.
+
+- HTTP/1.1, bodies streamed both ways, and `Upgrade` requests (WebSockets)
+  passed through as a two-way pipe once the app answers `101`.
+- Hop-by-hop headers and `x-preview-port` itself are not forwarded. The app
+  sees `Host: 127.0.0.1:<port>`, since development servers refuse a host
+  they do not know; the original host goes in `x-forwarded-host`.
+- A port outside 1024–65535, or one of the sandbox's own two ports, is
+  refused with `400`. A port nothing listens on is `502` with the body
+  `Nothing is running on port N in your sandbox.`
+- **No token.** The person's browser cannot hold the sandbox's token, so
+  this listener asks for none. The mesh must admit only the platform's
+  router to `7844`, and the router must forward a request only for a
+  signed-in visitor allowed to see this Borg. Never expose the port any
+  other way.
+
+The model gets a preview link from `publish_file` with `port`: the Borg asks
+the sandbox (`GET /v1/port/<port>`) whether something listens there, and only
+then returns `<gateway.public_url>/preview/<owner>/<port>/`, the owner in the
+same letters as a published file's link. The platform routes that path to
+this Borg's sandbox on `7844` with `x-preview-port: <port>`. The sandbox
+forwards the path it receives unchanged, so the path the router sends is the
+one the app sees. The model is told to start the server with `run_shell`
+action `start`, listening on `0.0.0.0`.
 
 A sandbox that cannot be reached is reported to the model as a tool result,
 so a conversation carries on while it starts.
