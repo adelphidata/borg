@@ -682,7 +682,7 @@ impl SandboxPolicy {
                 ),
             );
         }
-        if let Some(path) = non_utf8_socket_in(&self.deny_write) {
+        if let Some(path) = non_utf8_socket_in(&self.deny_write, &self.deny_read) {
             return fail_closed(
                 "socket name is not valid UTF-8",
                 &format!(

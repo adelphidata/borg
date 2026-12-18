@@ -109,16 +109,29 @@ pub fn non_utf8_path(home: Option<&Path>, tool_dir: &Path) -> Option<std::path::
         .map(Path::to_path_buf)
 }
 
-/// A unix socket directly inside one of `dirs` whose name is not UTF-8.
+/// A unix socket directly inside one of the `deny_write` directories whose
+/// name is not UTF-8.
 ///
 /// `hide_sockets` shadows each socket in a write-denied directory by name, and
 /// such a name cannot be passed to bubblewrap. Its fallback, a tmpfs over the
 /// whole directory, would also hide the binds the sandbox needs under it (the
-/// tool dir under `~/.borg`). The caller refuses to run instead.
+/// tool dir under `~/.borg`). The caller refuses to run instead. A directory
+/// with read-denied children (the data dir) is skipped: it is bound as a view
+/// of only what may be read, which never includes a socket.
 #[cfg(unix)]
-pub fn non_utf8_socket_in(dirs: &[String]) -> Option<std::path::PathBuf> {
+pub fn non_utf8_socket_in(
+    deny_write: &[String],
+    deny_read: &[String],
+) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::FileTypeExt;
-    dirs.iter()
+    let has_denied_child = |dir: &str| {
+        deny_read
+            .iter()
+            .any(|r| Path::new(r).parent() == Some(Path::new(dir)))
+    };
+    deny_write
+        .iter()
+        .filter(|dir| !has_denied_child(dir))
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flat_map(Iterator::flatten)
         .find(|entry| {
@@ -128,7 +141,10 @@ pub fn non_utf8_socket_in(dirs: &[String]) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(unix))]
-pub fn non_utf8_socket_in(_dirs: &[String]) -> Option<std::path::PathBuf> {
+pub fn non_utf8_socket_in(
+    _deny_write: &[String],
+    _deny_read: &[String],
+) -> Option<std::path::PathBuf> {
     None
 }
 
@@ -2505,13 +2521,19 @@ mod tests {
         let _odd = UnixListener::bind(denied.join(OsStr::from_bytes(b"d\xff.sock"))).unwrap();
 
         let denied_s = denied.to_str().unwrap().to_string();
-        let found = non_utf8_socket_in(std::slice::from_ref(&denied_s)).expect("found");
+        let dirs = std::slice::from_ref(&denied_s);
+        let found = non_utf8_socket_in(dirs, &[]).expect("found");
         assert_eq!(found.file_name().unwrap().as_bytes(), b"d\xff.sock");
+        // A dir bound as a view (it has a read-denied child) shows no socket.
+        assert_eq!(
+            non_utf8_socket_in(dirs, &[format!("{denied_s}/secret")]),
+            None
+        );
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let _ok = UnixListener::bind(plain.join("ok.sock")).unwrap();
         assert_eq!(
-            non_utf8_socket_in(&[plain.to_str().unwrap().to_string()]),
+            non_utf8_socket_in(&[plain.to_str().unwrap().to_string()], &[]),
             None
         );
 
