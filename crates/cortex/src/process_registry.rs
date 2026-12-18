@@ -1079,7 +1079,14 @@ fn send_term_then_kill(
     // Poll up to `grace_secs` for the process — and, for a group leader, every
     // process in its group — to exit. 100ms granularity keeps the sweep
     // responsive without burning CPU on a busy daemon.
-    let group_alive = || own_group && crate::util::process_tree::group_exists(pid as i32);
+    // A member other than the leader: an exited leader not yet reaped still
+    // counts as a member, and must not hold the sweep for the whole grace.
+    let group_alive = || {
+        own_group
+            && sandbox::process_group::group_members(pid as i32)
+                .into_iter()
+                .any(|member| member as u32 != pid && pid_alive(member as u32))
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(grace_secs);
     while std::time::Instant::now() < deadline {
         if !pid_alive(pid) && !group_alive() {
@@ -1618,6 +1625,43 @@ mod tests {
             unsafe { libc::kill(grandchild as libc::pid_t, libc::SIGKILL) };
         }
         assert!(!survived, "the shell's child outlived the reap");
+        drop(g);
+    }
+
+    /// A shell that exits on SIGTERM with nothing left in its group ends the
+    /// reap at once, even while the daemon has not reaped it yet: an exited
+    /// leader still counts as a group member, and must not hold the sweep for
+    /// the whole grace period.
+    #[cfg(unix)]
+    #[test]
+    fn a_lone_group_leader_that_exits_on_term_does_not_wait_out_the_grace() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        let reg = ProcessRegistry::new();
+        let g = reg.register(child.id(), ProcessKind::RunShell, "sleep 300", None);
+        force_started_at(&reg, g.id(), now_unix() - 999_999);
+        let policy = AutoReapPolicy {
+            max_age_secs: 60,
+            never_kill_patterns: vec![],
+            sigterm_grace_secs: 10,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(reg.auto_reap(now_unix(), &policy).killed_count(), 1);
+        let took = started.elapsed();
+        let _ = child.wait();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "the reap waited {took:?} on an exited, unreaped leader"
+        );
         drop(g);
     }
 

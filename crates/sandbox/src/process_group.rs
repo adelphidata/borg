@@ -206,7 +206,7 @@ mod imp {
     /// The `getpgid` re-check is the safety property, not an optimisation: PIDs
     /// are recycled, so a stale list could otherwise carry a signal to an
     /// unrelated process that happened to inherit the number.
-    fn group_members(pgid: i32) -> Vec<i32> {
+    pub fn group_members(pgid: i32) -> Vec<i32> {
         all_pids()
             .into_iter()
             .filter(|&pid| {
@@ -554,6 +554,8 @@ mod imp {
 pub use imp::close_nonstdio_fds;
 #[cfg(unix)]
 pub use imp::detach_from_tty;
+#[cfg(unix)]
+pub use imp::group_members;
 #[cfg(unix)]
 pub use imp::signal_group_or_members;
 
