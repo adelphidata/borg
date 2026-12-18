@@ -109,6 +109,29 @@ pub fn non_utf8_path(home: Option<&Path>, tool_dir: &Path) -> Option<std::path::
         .map(Path::to_path_buf)
 }
 
+/// A unix socket directly inside one of `dirs` whose name is not UTF-8.
+///
+/// `hide_sockets` shadows each socket in a write-denied directory by name, and
+/// such a name cannot be passed to bubblewrap. Its fallback, a tmpfs over the
+/// whole directory, would also hide the binds the sandbox needs under it (the
+/// tool dir under `~/.borg`). The caller refuses to run instead.
+#[cfg(unix)]
+pub fn non_utf8_socket_in(dirs: &[String]) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    dirs.iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(Iterator::flatten)
+        .find(|entry| {
+            entry.path().to_str().is_none() && entry.file_type().is_ok_and(|t| t.is_socket())
+        })
+        .map(|entry| entry.path())
+}
+
+#[cfg(not(unix))]
+pub fn non_utf8_socket_in(_dirs: &[String]) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// The first `fs_read`/`fs_write` entry at or under `/mnt/wslg/distro`, if any.
 ///
 /// Such a grant can only be honored by binding the duplicate root itself, which
@@ -2464,12 +2487,13 @@ mod tests {
         );
     }
 
-    /// A socket bwrap cannot be told the name of is hidden with the whole
-    /// directory around it, never skipped. Linux only: APFS refuses a name
-    /// that is not UTF-8.
+    /// A socket bwrap cannot be told the name of is found before the spawn
+    /// (which then refuses to run), and if the args are built anyway it is
+    /// hidden with the whole directory around it, never skipped. Linux only:
+    /// APFS refuses a name that is not UTF-8.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_socket_with_a_non_utf8_name_masks_its_whole_dir() {
+    fn a_socket_with_a_non_utf8_name_is_never_skipped() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::net::UnixListener;
@@ -2481,6 +2505,16 @@ mod tests {
         let _odd = UnixListener::bind(denied.join(OsStr::from_bytes(b"d\xff.sock"))).unwrap();
 
         let denied_s = denied.to_str().unwrap().to_string();
+        let found = non_utf8_socket_in(std::slice::from_ref(&denied_s)).expect("found");
+        assert_eq!(found.file_name().unwrap().as_bytes(), b"d\xff.sock");
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let _ok = UnixListener::bind(plain.join("ok.sock")).unwrap();
+        assert_eq!(
+            non_utf8_socket_in(&[plain.to_str().unwrap().to_string()]),
+            None
+        );
+
         let mut args = Vec::new();
         hide_sockets(&mut args, &denied_s);
         assert_eq!(args, vec!["--tmpfs".to_string(), denied_s]);

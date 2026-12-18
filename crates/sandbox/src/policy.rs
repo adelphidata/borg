@@ -656,8 +656,8 @@ impl SandboxPolicy {
         tool_dir: &std::path::Path,
     ) -> SandboxCommand {
         use crate::bubblewrap::{
-            build_bwrap_args, find_pre_sandbox_executable, non_utf8_path, wslg_distro_grant,
-            WSLG_DISTRO_DIR,
+            build_bwrap_args, find_pre_sandbox_executable, non_utf8_path, non_utf8_socket_in,
+            wslg_distro_grant, WSLG_DISTRO_DIR,
         };
         // Deliberate divergence from `wrap_windows`, which fails closed: bwrap is
         // an optional distro package, and hard-failing here would brick every
@@ -679,6 +679,15 @@ impl SandboxPolicy {
                 &format!(
                     "{path:?} cannot be spelled to bubblewrap, so its masks would not apply; \
                      rename it or set HOME to a UTF-8 path"
+                ),
+            );
+        }
+        if let Some(path) = non_utf8_socket_in(&self.deny_write) {
+            return fail_closed(
+                "socket name is not valid UTF-8",
+                &format!(
+                    "{path:?} is in a write-denied directory and cannot be spelled to \
+                     bubblewrap, so it could not be hidden; remove or rename it"
                 ),
             );
         }
