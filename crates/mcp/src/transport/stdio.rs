@@ -19,7 +19,7 @@
 //!   covering the daemon and operator tooling (`borg mcp …`) alike.
 
 use super::{is_env_allowed, Transport};
-use crate::errors::{McpError, Result};
+use crate::errors::{FrameHead, McpError, Result};
 use crate::protocol::{decode_line, Message};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -363,6 +363,93 @@ async fn skip_past_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::
     }
 }
 
+/// How many leading bytes of an over-cap line [`frame_head`] reads.
+const FRAME_HEAD_BYTES: usize = 256;
+
+/// Read what an over-cap line is from its first bytes, without parsing the
+/// rest: the leading members up to and including `"id"` and the member after
+/// it, or a leading `"method"`. String values with escapes, and any other
+/// layout, are [`FrameHead::Unknown`].
+fn frame_head(bytes: &[u8]) -> FrameHead {
+    let mut s = Scanner { bytes, at: 0 };
+    if !s.punct(b'{') {
+        return FrameHead::Unknown;
+    }
+    let mut id = None;
+    loop {
+        let Some(key) = s.string() else {
+            return FrameHead::Unknown;
+        };
+        if !s.punct(b':') {
+            return FrameHead::Unknown;
+        }
+        match (key, id) {
+            (b"method", _) => return FrameHead::Message,
+            (b"result" | b"error", Some(n)) => return FrameHead::ReplyTo(n),
+            (b"jsonrpc", _) => {
+                if s.string().is_none() {
+                    return FrameHead::Unknown;
+                }
+            }
+            (b"id", None) => match s.number() {
+                Some(n) => id = Some(n),
+                None => return FrameHead::Unknown,
+            },
+            _ => return FrameHead::Unknown,
+        }
+        if !s.punct(b',') {
+            return FrameHead::Unknown;
+        }
+    }
+}
+
+/// A forward-only reader over a line's first bytes, for [`frame_head`].
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn skip_ws(&mut self) {
+        while self.bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+            self.at += 1;
+        }
+    }
+
+    fn punct(&mut self, c: u8) -> bool {
+        self.skip_ws();
+        let found = self.bytes.get(self.at) == Some(&c);
+        self.at += usize::from(found);
+        found
+    }
+
+    /// A string with no escapes, returned without its quotes.
+    fn string(&mut self) -> Option<&'a [u8]> {
+        if !self.punct(b'"') {
+            return None;
+        }
+        let rest = &self.bytes[self.at..];
+        let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+        if rest[end] != b'"' {
+            return None;
+        }
+        self.at += end + 1;
+        Some(&rest[..end])
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let rest = &self.bytes[self.at..];
+        let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        // A number the head cut off could be longer than it looks.
+        if len == 0 || len == rest.len() {
+            return None;
+        }
+        self.at += len;
+        std::str::from_utf8(&rest[..len]).ok()?.parse().ok()
+    }
+}
+
 /// Strip any trailing `\r` bytes (CRLF framing) without allocating.
 fn trim_trailing_cr(buf: &[u8]) -> &[u8] {
     let end = buf.iter().rposition(|&b| b != b'\r').map_or(0, |i| i + 1);
@@ -439,13 +526,22 @@ impl Transport for StdioTransport {
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     // Oversized single line. Nothing past the cap is buffered:
                     // what was read is dropped and the rest of the line is
-                    // skipped on the next read. Only the waiting call fails;
-                    // one big reply does not take the server's tools away.
-                    self.line_buf.clear();
+                    // skipped on the next read. One big line does not take the
+                    // server's tools away; its first bytes say whose it was.
+                    let mut head = std::mem::take(&mut self.line_buf);
+                    if head.len() < FRAME_HEAD_BYTES {
+                        // The bytes that tripped the cap are still buffered,
+                        // so this returns without waiting on the pipe.
+                        if let Ok(rest) = self.reader.fill_buf().await {
+                            let take = rest.len().min(FRAME_HEAD_BYTES - head.len());
+                            head.extend_from_slice(&rest[..take]);
+                        }
+                    }
                     self.discarding = true;
                     return Err(McpError::ResponseTooLarge {
                         server: self.server_name.clone(),
                         limit: self.max_line_bytes,
+                        head: frame_head(&head),
                     });
                 }
                 Err(e) => {
@@ -640,6 +736,49 @@ mod tests {
         peer.write_all(b"\"id\":7}\n").await.unwrap();
         assert!(read_capped_line(&mut reader, &mut buf, 4096).await.unwrap());
         assert_eq!(buf, br#"{"jsonrpc":"2.0","id":7}"#);
+    }
+
+    #[test]
+    fn frame_head_reads_only_a_leading_id_or_method() {
+        use crate::errors::FrameHead;
+        let cases: [(&str, FrameHead); 10] = [
+            (
+                r#"{"jsonrpc":"2.0","id":7,"result":{"content":"#,
+                FrameHead::ReplyTo(7),
+            ),
+            (
+                r#"{ "id" : 12 , "jsonrpc":"2.0", "error":{"#,
+                FrameHead::ReplyTo(12),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"notifications/message","params":"#,
+                FrameHead::Message,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"sampling/createMessage""#,
+                FrameHead::Message,
+            ),
+            // The id comes after the payload, so the head cannot see it.
+            (
+                r#"{"jsonrpc":"2.0","result":{"content":[{"id":7"#,
+                FrameHead::Unknown,
+            ),
+            // Cut off mid-number: 12 could be 123.
+            (r#"{"jsonrpc":"2.0","id":12"#, FrameHead::Unknown),
+            (
+                r#"{"jsonrpc":"2.0","id":"abc","result":"#,
+                FrameHead::Unknown,
+            ),
+            (
+                r#"{"jsonr\u0070c":"2.0","id":1,"result":"#,
+                FrameHead::Unknown,
+            ),
+            (r#"{"jsonrpc":"2.0","id":1"#, FrameHead::Unknown),
+            ("xxxxxxxx", FrameHead::Unknown),
+        ];
+        for (head, want) in cases {
+            assert_eq!(frame_head(head.as_bytes()), want, "{head}");
+        }
     }
 
     #[tokio::test]

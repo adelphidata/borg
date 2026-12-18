@@ -574,6 +574,20 @@ impl SessionActor {
                         self.server_name
                     )));
                 }
+                // An over-cap line that was certainly not this call's reply
+                // (a notification, or a late reply to an abandoned call) is
+                // dropped; this call's own reply may still arrive.
+                Ok(Err(McpError::ResponseTooLarge { head, limit, .. }))
+                    if head.is_not_reply_to(id) =>
+                {
+                    tracing::warn!(
+                        server = %self.server_name,
+                        limit,
+                        ?head,
+                        "dropped an over-cap MCP message that was not this call's reply",
+                    );
+                    continue;
+                }
                 Ok(Err(e)) => return Err(e),
                 Err(_) => {
                     self.notify_cancelled(id, "timeout").await;
@@ -785,6 +799,68 @@ mod tests {
             sent[1].get("id").is_none(),
             "initialized must be a notification"
         );
+    }
+
+    /// Hands back a fixed sequence of `recv` outcomes, errors included.
+    struct QueuedTransport(VecDeque<Result<Option<Message>>>);
+
+    #[async_trait]
+    impl Transport for QueuedTransport {
+        async fn send(&mut self, _msg: Value) -> Result<()> {
+            Ok(())
+        }
+        async fn recv(&mut self) -> Result<Option<Message>> {
+            self.0.pop_front().unwrap_or(Ok(None))
+        }
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An over-cap line fails the call waiting on it only when it may be that
+    /// call's reply. A notification, or a late reply to another request, is
+    /// dropped, and the call's own reply that follows still lands.
+    #[tokio::test]
+    async fn an_over_cap_line_fails_a_call_only_when_it_may_be_its_reply() {
+        use crate::errors::FrameHead;
+        let reply = || Message {
+            jsonrpc: Some("2.0".into()),
+            id: Some(1),
+            method: None,
+            result: Some(json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "serverInfo": {"name": "demo", "version": "0.1"}
+            })),
+            error: None,
+            params: None,
+        };
+        for (head, survives) in [
+            (FrameHead::Message, true),
+            (FrameHead::ReplyTo(7), true),
+            (FrameHead::ReplyTo(1), false),
+            (FrameHead::Unknown, false),
+        ] {
+            let transport = Box::new(QueuedTransport(VecDeque::from([
+                Err(McpError::ResponseTooLarge {
+                    server: "echo".into(),
+                    limit: 1024,
+                    head,
+                }),
+                Ok(Some(reply())),
+            ])));
+            let mut session = SessionActor::new(&manifest(), transport);
+            match session.handshake().await {
+                Ok(info) => {
+                    assert!(survives, "{head:?} must fail the call");
+                    assert_eq!(info.as_deref(), Some("demo 0.1"));
+                }
+                Err(e) => {
+                    assert!(!survives, "{head:?} must not fail the call: {e}");
+                    assert_eq!(e.kind(), "response_too_large");
+                }
+            }
+        }
     }
 
     #[tokio::test]
