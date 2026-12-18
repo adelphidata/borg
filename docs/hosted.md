@@ -82,7 +82,6 @@ The managed config:
     "gateway.host": "0.0.0.0",
     "gateway.port": 7842,
     "provider": "custom",
-    "model": "claude-sonnet-5-5",
     "llm.base_url": "http://adelphi-gateway.adelphi-platform.svc.cluster.local:8000/v1/chat/completions",
     "gateway.public_url": "https://agent.example.com",
     "tools.policy.profile": "coding",
@@ -95,6 +94,9 @@ The managed config:
     "browser.enabled": false,
     "web.enabled": false,
     "onboarded": true
+  },
+  "defaults": {
+    "model": "claude-sonnet-5-5"
   }
 }
 ```
@@ -107,8 +109,16 @@ is off because the sandbox is the boundary: a command there cannot reach the
 Borg's key, its home or the network. `gateway.public_url` is the address
 people reach the Borg at, and is what published links start with.
 
-Every key in `settings` is a registry setting, and every value passes the
-same validation a write does: an unknown key or a bad value stops the start.
+The model is a default, not a lock: the owner picks another from the
+Model field, and an unset (or a reset) returns to the default. A key in
+`defaults` fills its setting while that is empty, and only a setting that is
+empty by default (`model` on a custom endpoint) takes one. A key cannot be
+both locked and defaulted. The provider and endpoint stay locked, so every
+model goes through the gateway, which decides what the owner may pick.
+
+Every key in `settings` and `defaults` is a registry setting, and every
+value passes the same validation a write does: an unknown key or a bad value
+stops the start.
 A named file that is missing or unreadable is an error, never a silent
 fallback to an unmanaged Borg.
 

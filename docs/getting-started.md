@@ -164,7 +164,7 @@ For the provider lists, key lookup and phone calls, see [Voice & phone](./voice.
 ```sh
 # Default Ollama on localhost — no settings needed.
 borg settings set llm.provider ollama
-borg settings set llm.model "gemma3:4b"
+borg settings set model "gemma3:4b"
 
 # Remote Ollama or non-default port — set OLLAMA_HOST or llm.base_url.
 export OLLAMA_HOST=http://10.0.0.5:11434          # scheme optional
@@ -176,7 +176,7 @@ borg settings set llm.base_url http://10.0.0.5:11434/v1/chat/completions
 # add one (llm.api_key / llm.api_key_env) only if the endpoint requires it.
 borg settings set llm.provider custom
 borg settings set llm.base_url http://localhost:8080/v1/chat/completions
-borg settings set llm.model "gemma-3-4b-it"
+borg settings set model "gemma-3-4b-it"
 ```
 
 Local-server tuning worth knowing:

@@ -80,7 +80,7 @@ impl Database {
     }
 
     /// The value of `key`: the managed value when `key` is managed, else the
-    /// stored row.
+    /// stored row, or the organization's default while that is empty.
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
         if let Some(value) = self.managed.as_ref().and_then(|m| m.get(key)) {
             return Ok(Some(value.to_string()));
@@ -89,10 +89,18 @@ impl Database {
             .conn
             .query("SELECT value FROM settings WHERE key = ?1", params!(key))
             .await?;
-        match rows.next().await? {
-            Some(row) => Ok(Some(row.get::<String>(0)?)),
-            None => Ok(None),
-        }
+        let stored = match rows.next().await? {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
+        };
+        Ok(
+            match self.managed.as_ref().and_then(|m| m.default_for(key)) {
+                Some(default) if stored.as_deref().is_none_or(str::is_empty) => {
+                    Some(default.to_string())
+                }
+                _ => stored,
+            },
+        )
     }
 
     /// Store `value` for `key`. A managed key accepts only its managed

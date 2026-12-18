@@ -627,15 +627,21 @@ impl SettingsResolver {
     }
 
     /// Get the effective value and its source for a single key.
-    /// Source is determined by comparing the DB value to the compiled default:
-    /// matching values report `Default`, differing values report `Database`.
+    /// Source is determined by comparing the DB value to the default (the
+    /// organization's, else the compiled one): matching values report
+    /// `Default`, differing values report `Database`.
     pub async fn get_with_source(&self, key: &str) -> Result<(String, SettingSource)> {
         let defaults = Config::default();
-        let default_value = config_value_for_key(&defaults, key)
+        let mut default_value = config_value_for_key(&defaults, key)
             .ok_or_else(|| anyhow::anyhow!("Unknown setting key: {key}"))?;
 
-        if let Some(value) = self.db.managed_settings().and_then(|m| m.get(key)) {
-            return Ok((value.to_string(), SettingSource::Managed));
+        if let Some(managed) = self.db.managed_settings() {
+            if let Some(value) = managed.get(key) {
+                return Ok((value.to_string(), SettingSource::Managed));
+            }
+            if let Some(default) = managed.default_for(key) {
+                default_value = default.to_string();
+            }
         }
         if let Some(db_value) = self.db.get_setting(key).await? {
             let source = if db_value == default_value {
@@ -754,6 +760,31 @@ mod tests {
         // The managed value itself is an accepted no-op.
         resolver.set("browser.enabled", "false").await.unwrap();
         assert!(!resolver.resolve().await.unwrap().browser.enabled);
+    }
+
+    #[tokio::test]
+    async fn a_managed_default_holds_until_the_person_picks_and_returns_on_unset() {
+        let resolver = managed_resolver(
+            r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"model":"org-model"}}"#,
+        )
+        .await;
+        // A Borg that ran under a locked model holds the compiled default row.
+        resolver.db.ensure_all_settings().await.unwrap();
+        assert_eq!(resolver.resolve().await.unwrap().llm.model, "org-model");
+        assert_eq!(
+            resolver.get_with_source("model").await.unwrap(),
+            ("org-model".to_string(), SettingSource::Default)
+        );
+
+        resolver.set("model", "own-model").await.unwrap();
+        assert_eq!(resolver.resolve().await.unwrap().llm.model, "own-model");
+        assert_eq!(
+            resolver.get_with_source("model").await.unwrap(),
+            ("own-model".to_string(), SettingSource::Database)
+        );
+
+        resolver.unset("model").await.unwrap();
+        assert_eq!(resolver.resolve().await.unwrap().llm.model, "org-model");
     }
 
     #[tokio::test]
