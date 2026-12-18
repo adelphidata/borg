@@ -1559,6 +1559,16 @@ fn render_thinking(text: &str, width: u16) -> Vec<Line<'static>> {
     out
 }
 
+/// Redact one line of a tool's live output tail. Whole lines, so a secret
+/// that arrived split across two deltas is still caught. No audit row: the
+/// tail is redrawn every frame, and the finished result is audited once by
+/// [`redact_tool_output`].
+pub(crate) fn redact_live_line(line: &str) -> std::borrow::Cow<'_, str> {
+    current_policy()
+        .without_audit()
+        .apply(OutputSink::Tui, None, line)
+}
+
 /// Render the live tail of a streaming tool's output: at most the last 8
 /// lines, with an elision notice folding in both the skipped and the
 /// already-dropped lines.
@@ -1585,7 +1595,7 @@ fn render_tool_streaming(
         } else {
             theme::dim()
         };
-        let parsed = parse_ansi_line(line_text, style);
+        let parsed = parse_ansi_line(&redact_live_line(line_text), style);
         let truncated = line_utils::truncate_line_with_ellipsis(parsed, hard_cap);
         let prefix = if *is_stderr { "! " } else { "\u{2502} " };
         let mut spans = vec![Span::styled(format!("  {prefix}"), style)];

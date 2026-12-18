@@ -871,12 +871,28 @@ impl<'a> App<'a> {
     }
 
     fn handle_event_tool_output_delta(&mut self, delta: String, is_stderr: bool) {
+        self.append_tool_output_delta(&delta, is_stderr);
         // Surface the most recent output line as live status details so the
         // user can see streaming tools (e.g. `cargo build`) are actually
-        // making progress — not just sitting on an open pipe.
-        if let Some(last_line) = delta.lines().rev().find(|l| !l.trim().is_empty()) {
-            self.stream_status.set_details(Some(last_line.to_string()));
+        // making progress — not just sitting on an open pipe. Taken from the
+        // accumulated cell, not the delta alone: a delta can end halfway
+        // through a line, and the redactor has to see the whole line.
+        let accumulated = match self.cells.last() {
+            Some(HistoryCell::ToolStreaming { lines, .. }) => lines
+                .iter()
+                .rev()
+                .map(|(line, _)| line.as_str())
+                .find(|l| !l.trim().is_empty()),
+            _ => None,
+        };
+        let last_line = accumulated.or_else(|| delta.lines().rev().find(|l| !l.trim().is_empty()));
+        if let Some(last_line) = last_line {
+            let shown = crate::tui::history::redact_live_line(last_line).into_owned();
+            self.stream_status.set_details(Some(shown));
         }
+    }
+
+    fn append_tool_output_delta(&mut self, delta: &str, is_stderr: bool) {
         // Attach to a ToolStreaming cell at the tail of the history. We only
         // consider it "active" if the most recent cell is ToolStreaming or
         // ToolStart — appending anywhere else would reorder transcript cells

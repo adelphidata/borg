@@ -166,6 +166,17 @@ impl RedactionPolicy {
         }
     }
 
+    /// The same toggle with the audit sink left off. For a sink that redraws
+    /// the same text many times (the TUI's live tool tail is rendered every
+    /// frame): each redraw would otherwise record the same hit again. The
+    /// text the redraw settles on is audited once, where it is finalized.
+    pub fn without_audit(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            audit: None,
+        }
+    }
+
     /// True if the operator toggle is on. Exposed for diagnostics
     /// (`borg doctor`, status JSON); the runtime path uses [`apply`].
     pub fn is_enabled(&self) -> bool {
@@ -311,6 +322,25 @@ mod tests {
         assert_eq!(rows[0].1.as_deref(), Some("user-1:thread-2"));
         assert_eq!(rows[0].2.label, "AWS Access Key");
         assert_eq!(rows[0].2.count, 1);
+    }
+
+    #[test]
+    fn without_audit_redacts_but_records_nothing() {
+        let (policy, rec) = enabled_policy();
+        let out =
+            policy
+                .without_audit()
+                .apply(OutputSink::Tui, None, "creds: AKIAIOSFODNN7EXAMPLE end");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert_eq!(rec.count(), 0);
+
+        let rec = Arc::new(Recorder::default());
+        let off = RedactionPolicy::with_audit(false, rec.clone().record_fn()).without_audit();
+        let out = off.apply(OutputSink::Tui, None, "creds: AKIAIOSFODNN7EXAMPLE end");
+        assert!(
+            out.contains("AKIAIOSFODNN7EXAMPLE"),
+            "the toggle carries over"
+        );
     }
 
     #[test]
