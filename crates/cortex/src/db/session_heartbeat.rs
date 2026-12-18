@@ -168,6 +168,21 @@ impl Database {
         Ok(out)
     }
 
+    /// When the next unpaused heartbeat is due, if any is set.
+    pub async fn earliest_session_heartbeat(&self) -> Result<Option<i64>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT MIN(next_fire_at) FROM session_heartbeats WHERE paused = 0",
+                (),
+            )
+            .await?;
+        match rows.next().await? {
+            Some(row) => Ok(row.get::<Option<i64>>(0)?),
+            None => Ok(None),
+        }
+    }
+
     /// Session ids of every active (unpaused) heartbeat.
     ///
     /// Used by the daemon's registry sweep to exempt heartbeat-owning sessions

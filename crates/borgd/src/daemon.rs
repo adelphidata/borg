@@ -101,6 +101,9 @@ pub struct Config {
     /// Config loaded once in `main` (for telemetry init) and threaded here to
     /// avoid a second DB open + decrypt at the start of `run`.
     pub core_config: CoreConfig,
+    /// The live sessions. Made by the caller so what runs around the daemon
+    /// (a hosted Borg's snapshots) can see whether a turn is in flight.
+    pub registry: SessionRegistry,
 }
 
 /// Bind the local listener at `path`: see [`LocalListener`].
@@ -186,7 +189,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     // The config→cost-bus sync bridge is started further down, once the
     // shutdown token exists, so it can run supervised — see below.
 
-    let registry = SessionRegistry::new();
+    let registry = cfg.registry.clone();
     // Daemon-wide subprocess registry — one handle, cloned everywhere
     // (`Arc` inside). Threaded into the session factory so tool handlers
     // see it via `ExecutionContext`, and wired into AdminSvc for RPC

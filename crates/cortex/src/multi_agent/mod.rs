@@ -12,8 +12,37 @@ mod stall;
 pub mod tools;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Sub-agents of every agent in this process whose task has not ended:
+/// queued for a permit or running. A child outlives the parent's turn, so
+/// nothing that watches turns sees it.
+static RUNNING_SUB_AGENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many sub-agents in this process are queued or running. A hosted Borg
+/// tells its platform it is busy while any are, so it is not put to sleep
+/// under them.
+pub fn running_sub_agents() -> usize {
+    RUNNING_SUB_AGENTS.load(Ordering::SeqCst)
+}
+
+/// Counts one sub-agent task in [`RUNNING_SUB_AGENTS`] for as long as it
+/// lives, however it ends.
+struct RunningSubAgent;
+
+impl RunningSubAgent {
+    fn enter() -> Self {
+        RUNNING_SUB_AGENTS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RunningSubAgent {
+    fn drop(&mut self) {
+        RUNNING_SUB_AGENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 use anyhow::{bail, Result};
 use tokio::sync::{mpsc, Notify, Semaphore};
@@ -997,7 +1026,14 @@ impl AgentControl {
             live: live.clone(),
             approval_relay: self.approval_relay.clone(),
         };
-        let join_handle = tokio::spawn(run_sub_agent_task(spawn_ctx));
+        // Counted from here, before the task is scheduled, so there is no
+        // moment between this call and the child starting in which nothing
+        // is running.
+        let running = RunningSubAgent::enter();
+        let join_handle = tokio::spawn(async move {
+            let _running = running;
+            run_sub_agent_task(spawn_ctx).await;
+        });
 
         let handle = SubAgentHandle {
             info,
@@ -2736,6 +2772,38 @@ mod sub_agent_surface_tests {
     }
 
     /// Fresh `session_id` per spawn — the CLAUDE.md:149 invariant. Two
+    /// A child still waiting for its permit has not finished its work, and
+    /// outlives the parent's turn: the process counts it as running. The
+    /// counter is process-wide and other tests may hold children, so only
+    /// the direction that cannot pass by accident is asserted.
+    #[tokio::test]
+    async fn a_queued_child_counts_as_a_running_sub_agent() {
+        let cfg = MultiAgentConfig {
+            enabled: true,
+            ..MultiAgentConfig::default()
+        };
+        let mut ctrl = AgentControl::new(&cfg, "root-session", 0);
+        ctrl.semaphore = Arc::new(Semaphore::new(0));
+        let (id, _) = ctrl
+            .spawn_agent(
+                "wait",
+                None,
+                None,
+                AgentRoleKind::Leaf,
+                None,
+                None,
+                None,
+                None,
+                &Config::default(),
+                None,
+                None,
+            )
+            .await
+            .expect("spawn");
+        assert!(running_sub_agents() >= 1, "a queued child is running work");
+        ctrl.shutdown_agent(&id).await.expect("shutdown");
+    }
+
     /// consecutive `prepare_sub_agent_info` calls must produce distinct
     /// UUIDs *and* neither must equal the parent's session id.
     #[tokio::test]

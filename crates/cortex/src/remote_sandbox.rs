@@ -35,6 +35,36 @@ pub const WORKSPACE: &str = "/workspace";
 /// The most one file may weigh when it is taken out of the sandbox.
 pub const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
 
+/// The port a sandbox takes its Borg's tool calls on.
+pub const SANDBOX_PORT: u16 = 7843;
+/// The port a sandbox serves previews of the apps running in it on.
+pub const PREVIEW_PORT: u16 = 7844;
+/// The lowest port a preview may name. Below it are the ports a process
+/// without privileges cannot listen on, so nothing the model starts is there.
+pub const MIN_PREVIEW_PORT: u16 = 1024;
+
+/// `port` as a port an app in the sandbox may be previewed on: one from
+/// [`MIN_PREVIEW_PORT`] up, and neither of the sandbox's own.
+pub fn preview_port(port: i64) -> Result<u16> {
+    let refused = || {
+        anyhow!(
+            "port {port} cannot be previewed: use a port from {MIN_PREVIEW_PORT} to 65535 other than {SANDBOX_PORT} and {PREVIEW_PORT}"
+        )
+    };
+    let port = u16::try_from(port).map_err(|_| refused())?;
+    if port < MIN_PREVIEW_PORT || port == SANDBOX_PORT || port == PREVIEW_PORT {
+        return Err(refused());
+    }
+    Ok(port)
+}
+
+/// What the sandbox answers about a port (`GET /v1/port/<port>`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortReply {
+    /// Whether something in the sandbox accepts connections on it.
+    pub listening: bool,
+}
+
 /// A command may run for minutes; the connection must not give up first.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How much longer than the time a call asks for its connection is kept, so
@@ -238,7 +268,41 @@ impl RemoteSandbox {
         }
         Ok(bytes.to_vec())
     }
+
+    /// Whether something in the sandbox accepts connections on `port`.
+    pub async fn is_listening(&self, port: u16) -> Result<bool> {
+        let response = self
+            .http
+            .get(format!("{}/v1/port/{port}", self.url))
+            .bearer_auth(&self.token)
+            .timeout(PORT_CHECK_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "the sandbox did not answer a port check");
+                anyhow!("the sandbox is not reachable right now (it may still be starting); try again in a few seconds")
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            let detail = detail.trim();
+            return Err(if detail.is_empty() {
+                anyhow!("the sandbox refused the port check ({status})")
+            } else {
+                anyhow!("{detail}")
+            });
+        }
+        let reply: PortReply = response
+            .json()
+            .await
+            .map_err(|e| anyhow!("the sandbox's answer to a port check was unreadable: {e}"))?;
+        Ok(reply.listening)
+    }
 }
+
+/// How long a port check may take. The sandbox answers it from one local
+/// connect, so anything longer is a sandbox in trouble.
+const PORT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 static CURRENT: RwLock<Option<Arc<RemoteSandbox>>> = RwLock::new(None);
 static FROM_ENV: Once = Once::new();
@@ -433,6 +497,17 @@ mod tests {
         let sandbox = RemoteSandbox::new(&url, "t").unwrap();
         let dropped = sandbox.call_tool(tn::RUN_SHELL, &json!({})).await.unwrap();
         assert_eq!(text(dropped), NO_ANSWER);
+    }
+
+    #[test]
+    fn a_preview_names_an_unprivileged_port_that_is_not_the_sandboxes_own() {
+        for port in [1024, 3000, 8000, 7842, 7845, 65535] {
+            assert_eq!(preview_port(port).unwrap(), port as u16, "{port}");
+        }
+        for port in [-1, 0, 80, 1023, 7843, 7844, 65536, i64::MAX] {
+            let refused = preview_port(port).unwrap_err().to_string();
+            assert!(refused.contains("cannot be previewed"), "{port}: {refused}");
+        }
     }
 
     #[test]
