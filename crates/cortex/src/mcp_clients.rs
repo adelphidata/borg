@@ -2348,6 +2348,9 @@ pub fn retry_deferred_starts(config: &Config, now: Instant) {
     }
     let builtin = builtin_tool_names();
     for name in due {
+        // A session's config can predate the reload that added the server, so
+        // a server it does not know is skipped, not cancelled: cancelling is
+        // `reload_from_config`'s job, which prunes by the current config.
         let wanted = config.mcp.enabled && !config.mcp.disabled_servers.contains(&name);
         let Some(cfg) = config
             .mcp
@@ -2355,7 +2358,6 @@ pub fn retry_deferred_starts(config: &Config, now: Instant) {
             .get(&name)
             .filter(|c| wanted && c.enabled)
         else {
-            lock_recover(deferred_starts()).remove(&name);
             continue;
         };
         tracing::info!(

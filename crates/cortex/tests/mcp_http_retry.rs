@@ -157,3 +157,50 @@ async fn a_transiently_failed_http_server_starts_on_a_later_turn() {
         "the deferred retry should have started the server"
     );
 }
+
+/// A turn holding a config that predates the server (it was added by a reload
+/// the session has not picked up) skips its retry and leaves it for a turn
+/// that knows the server, instead of cancelling it.
+#[tokio::test]
+async fn a_turn_with_an_older_config_leaves_the_retry_for_a_later_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.allow_plaintext_http = true;
+    cfg.mcp.allow_local_network = true;
+    cfg.mcp.startup_max_retries = 0;
+    cfg.mcp
+        .servers
+        .insert("added-later".into(), http_server(&server));
+    mcp_clients::initialize(&cfg)
+        .await
+        .expect("initialize tolerates a failing server");
+    let requests = || async { server.received_requests().await.expect("recorded").len() };
+    let after_start = requests().await;
+
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    let mut older = cfg.clone();
+    older.mcp.servers.remove("added-later");
+    mcp_clients::retry_deferred_starts(&older, later);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        requests().await,
+        after_start,
+        "a config without the server started it"
+    );
+
+    mcp_clients::retry_deferred_starts(&cfg, later);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while requests().await == after_start && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        requests().await > after_start,
+        "the retry was cancelled, not skipped"
+    );
+}
