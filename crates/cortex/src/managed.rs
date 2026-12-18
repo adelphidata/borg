@@ -15,6 +15,17 @@
 //! database layer, not in one service, is what covers every path that writes
 //! a setting: the admin API, MCP server edits, onboarding and the CLI.
 //!
+//! `defaults` holds values the organization starts a Borg on but does not
+//! lock. A default fills a setting while it is empty, stored or not, and the
+//! person's own value replaces it. Only `model` takes one, and only with
+//! `provider` locked: a model belongs to its provider, and on a custom
+//! endpoint (no catalog default) an empty model is never a choice the person
+//! made:
+//!
+//! ```json
+//! { "version": 1, "settings": { "provider": "custom" }, "defaults": { "model": "claude-sonnet-5-5" } }
+//! ```
+//!
 //! The file is read once per process. A named file that is missing or invalid
 //! is an error at every settings access, never a silent fallback to unmanaged.
 //!
@@ -71,6 +82,8 @@ pub struct ManagedSettingRefused {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManagedSettings {
     values: BTreeMap<String, String>,
+    /// Values that fill a setting while it is empty, never locked.
+    defaults: BTreeMap<String, String>,
     hosted: Option<HostedSurface>,
 }
 
@@ -99,16 +112,24 @@ pub struct HostedPlatform {
     pub snapshot_interval: std::time::Duration,
 }
 
+/// The settings a managed config may give a default: those whose empty
+/// value means "not chosen yet", never a choice the person made.
+const DEFAULTABLE: &[&str] = &["model"];
+
 /// The settings the owner of a hosted Borg may change: how the conversation
 /// behaves and who they are, nothing that reaches the host, the network or
-/// the organization's controls. An entry ending in `.` covers its section.
+/// the organization's controls. Entries are setting keys as a write sends
+/// them, not config field paths. An entry ending in `.` covers its section.
 const OWNER_SETTINGS: &[&str] = &[
     "conversation.",
     "user.",
     "ui.notify_on_complete",
-    "llm.model",
+    "model",
     "llm.thinking",
-    "heartbeat.enabled",
+    "heartbeat.interval",
+    "heartbeat.cron",
+    "heartbeat.quiet_hours_start",
+    "heartbeat.quiet_hours_end",
     "memory.active_injection.",
 ];
 
@@ -140,6 +161,8 @@ struct ManagedFile {
     hosted: Option<HostedFile>,
     #[serde(default)]
     settings: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    defaults: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -176,21 +199,33 @@ impl ManagedSettings {
             );
         }
         let hosted = file.hosted.map(|h| hosted_surface(h, owner)).transpose()?;
-        let defaults = Config::default();
         let mut values = BTreeMap::new();
         for (key, raw) in file.settings {
-            if config_value_for_key(&defaults, &key).is_none() {
-                bail!("managed config names an unknown setting: {key}");
-            }
-            let value =
-                stored_form(&raw).with_context(|| format!("managed config value for {key}"))?;
-            defaults
-                .clone()
-                .apply_setting(&key, &value)
-                .with_context(|| format!("managed config value for {key} is invalid"))?;
+            let value = validated(&key, &raw)?;
             values.insert(key, value);
         }
-        Ok(Self { values, hosted })
+        let mut defaults = BTreeMap::new();
+        for (key, raw) in file.defaults {
+            if !DEFAULTABLE.contains(&key.as_str()) {
+                bail!("managed config cannot give {key} a default; only {DEFAULTABLE:?} take one");
+            }
+            let value = validated(&key, &raw)?;
+            if values.contains_key(&key) {
+                bail!("managed config both locks {key} and gives it a default");
+            }
+            if key == "model" && !values.contains_key("provider") {
+                bail!("managed config default for model needs provider locked: a model belongs to its provider");
+            }
+            if value.is_empty() {
+                bail!("managed config default for {key} is empty");
+            }
+            defaults.insert(key, value);
+        }
+        Ok(Self {
+            values,
+            defaults,
+            hosted,
+        })
     }
 
     /// Read and validate the file at `path`.
@@ -214,6 +249,11 @@ impl ManagedSettings {
         self.values.contains_key(key)
     }
 
+    /// The organization's default for `key`, which fills it while it is empty.
+    pub fn default_for(&self, key: &str) -> Option<&str> {
+        self.defaults.get(key).map(String::as_str)
+    }
+
     /// Refuse a write of `value` to `key` when `key` is managed and the write
     /// would change it. Writing the managed value back is allowed and has no
     /// effect, so internal code that stores the effective value it just read
@@ -228,12 +268,21 @@ impl ManagedSettings {
     }
 
     /// Replace the value of every managed key in `rows`, and add the managed
-    /// keys `rows` lacks. The result is in key order.
+    /// keys `rows` lacks. A default fills its key when the row is empty or
+    /// missing. The result is in key order.
     pub fn overlay(&self, rows: Vec<(String, String, i64)>) -> Vec<(String, String, i64)> {
         let mut merged: BTreeMap<String, (String, i64)> = rows
             .into_iter()
             .map(|(key, value, updated_at)| (key, (value, updated_at)))
             .collect();
+        for (key, default) in &self.defaults {
+            let row = merged
+                .entry(key.clone())
+                .or_insert_with(|| (String::new(), 0));
+            if row.0.is_empty() {
+                row.0.clone_from(default);
+            }
+        }
         for (key, managed) in &self.values {
             merged
                 .entry(key.clone())
@@ -245,6 +294,20 @@ impl ManagedSettings {
             .map(|(key, (value, updated_at))| (key, value, updated_at))
             .collect()
     }
+}
+
+/// The stored form of `raw` for registry setting `key`, refused when the key
+/// is unknown or a write of the value would fail.
+fn validated(key: &str, raw: &serde_json::Value) -> Result<String> {
+    let mut defaults = Config::default();
+    if config_value_for_key(&defaults, key).is_none() {
+        bail!("managed config names an unknown setting: {key}");
+    }
+    let value = stored_form(raw).with_context(|| format!("managed config value for {key}"))?;
+    defaults
+        .apply_setting(key, &value)
+        .with_context(|| format!("managed config value for {key} is invalid"))?;
+    Ok(value)
 }
 
 fn hosted_surface(file: HostedFile, owner: Option<&str>) -> Result<HostedSurface> {
@@ -376,8 +439,10 @@ mod tests {
         for key in [
             "conversation.show_thinking",
             "user.timezone",
-            "llm.model",
-            "heartbeat.enabled",
+            "model",
+            "llm.thinking",
+            "heartbeat.interval",
+            "heartbeat.quiet_hours_end",
             "memory.active_injection.top_k",
         ] {
             assert!(hosted.owner_may_change(key), "{key}");
@@ -391,14 +456,33 @@ mod tests {
             "hooks.enabled",
             "ui.shell_mode_enabled",
             "llm.base_url",
-            "llm.modelx",
+            "modelx",
             "provider",
             "memory.honcho.base_url",
+            "heartbeat.pre_run_command",
+            "heartbeat.channels",
             "conversationx.y",
             "user",
             "",
         ] {
             assert!(!hosted.owner_may_change(key), "{key}");
+        }
+    }
+
+    /// The list holds the keys a write sends, never config field paths:
+    /// `llm.model` (the field behind `model`) matched no write, and every
+    /// model change from a hosted owner was refused.
+    #[test]
+    fn every_owner_setting_names_a_setting_key() {
+        let config = crate::config::Config::default();
+        for entry in OWNER_SETTINGS {
+            let known = match entry.strip_suffix('.') {
+                Some(_) => crate::settings::SETTING_REGISTRY
+                    .iter()
+                    .any(|(key, _)| key.starts_with(entry)),
+                None => crate::settings::config_value_for_key(&config, entry).is_some(),
+            };
+            assert!(known, "{entry} names no setting key");
         }
     }
 
@@ -470,6 +554,61 @@ mod tests {
         assert_eq!(refused.key, "browser.enabled");
         assert!(m.check_write("browser.enabled", None).is_err());
         assert!(m.check_write("web.enabled", Some("true")).is_ok());
+    }
+
+    #[test]
+    fn a_default_fills_only_an_empty_row() {
+        let m = parse(
+            r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"model":"org-model"}}"#,
+        )
+        .unwrap();
+        assert!(!m.is_managed("model"));
+        assert!(m.check_write("model", Some("own-model")).is_ok());
+        let provider = ("provider".to_string(), "custom".to_string(), 0);
+        for (stored, read) in [("", "org-model"), ("own-model", "own-model")] {
+            let rows = vec![("model".to_string(), stored.to_string(), 5)];
+            assert_eq!(
+                m.overlay(rows),
+                vec![("model".to_string(), read.to_string(), 5), provider.clone()]
+            );
+        }
+        assert_eq!(
+            m.overlay(Vec::new()),
+            vec![("model".to_string(), "org-model".to_string(), 0), provider]
+        );
+    }
+
+    #[test]
+    fn a_default_is_refused_where_empty_is_not_unset() {
+        for (doc, says) in [
+            (
+                r#"{"version":1,"defaults":{"browser.enabled":false}}"#,
+                "cannot give browser.enabled",
+            ),
+            (
+                r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"llm.aux":"auto"}}"#,
+                "cannot give llm.aux",
+            ),
+            (
+                r#"{"version":1,"defaults":{"model":"a"}}"#,
+                "needs provider locked",
+            ),
+            (
+                r#"{"version":1,"settings":{"provider":"custom"},"defaults":{"model":""}}"#,
+                "is empty",
+            ),
+            (
+                r#"{"version":1,"settings":{"model":"a"},"defaults":{"model":"b"}}"#,
+                "both locks",
+            ),
+            (
+                r#"{"version":1,"defaults":{"llm.model":"a"}}"#,
+                "cannot give llm.model",
+            ),
+        ] {
+            let err = format!("{:#}", parse(doc).unwrap_err());
+            assert!(err.contains(says), "{doc}: {err}");
+        }
     }
 
     #[test]

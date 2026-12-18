@@ -647,6 +647,14 @@ const REGISTRY: &[ModelMetadata] = &[
         max_context_window: 4_096,
         supports_thinking: false,
     },
+    // NVIDIA Nemotron Super 3, by the name a gateway serves it under
+    // (`nemotron-super-3-120b`). It sends no reasoning blocks back.
+    ModelMetadata {
+        slug: "nemotron-super-3",
+        context_window: 131_072,
+        max_context_window: 131_072,
+        supports_thinking: false,
+    },
 ];
 
 /// Strip a known vendor prefix (e.g. `anthropic/`, `openai/`) before matching.
@@ -979,6 +987,11 @@ mod tests {
         );
         assert_eq!(lookup("gemini-3-flash").unwrap().slug, "gemini-3-flash");
         assert_eq!(lookup("gemini-3-pro").unwrap().slug, "gemini-3-pro");
+    }
+
+    #[test]
+    fn nemotron_super_budgets_its_own_window_not_the_default() {
+        assert_eq!(context_window_for("nemotron-super-3-120b"), 131_072);
     }
 
     #[test]
