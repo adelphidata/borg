@@ -367,13 +367,17 @@ pub async fn run_tool(
                 .await
                 .map(ToolOutput::Text)
         }
-        crate::tool::Tool::RunShell(args) => {
+        crate::tool::Tool::RunShell(_) => {
             // Nobody is watching a sandbox's live output yet: the result is
             // the whole of it. The channel only keeps the handler's sends
             // from failing.
             let (events, mut drain) = tokio::sync::mpsc::channel(64);
             let drained = tokio::spawn(async move { while drain.recv().await.is_some() {} });
-            let out = crate::tool::run_shell::handle(
+            // The call as sent, not as parsed: the parsed form keeps only a
+            // command, and `action` (start, poll, kill) and `session_id`
+            // would be lost, so a server meant to keep running would run as
+            // a command that times out.
+            let out = crate::tool_handlers::handle_run_shell_with_context(
                 args,
                 config,
                 &crate::policy::ExecutionPolicy::default(),
