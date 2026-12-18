@@ -50,6 +50,17 @@ pub enum McpError {
     #[error("session expired: {0}")]
     SessionExpired(String),
 
+    /// A stdio reply line exceeded the transport's per-line cap. The rest of
+    /// the line is discarded, so only the call waiting on it fails: the
+    /// session stays up and the next call reads the next frame.
+    #[error("{server}: response exceeds max_line_bytes ({limit} bytes)")]
+    ResponseTooLarge {
+        /// Server that sent the reply.
+        server: String,
+        /// The per-line cap it exceeded, in bytes.
+        limit: usize,
+    },
+
     /// Tool call exceeded its per-call timeout.
     #[error("timeout after {ms}ms")]
     Timeout {
@@ -134,6 +145,7 @@ impl McpError {
             McpError::TransportClosed(_) => "transport_closed",
             McpError::TransientHttp { .. } => "transient_http",
             McpError::SessionExpired(_) => "session_expired",
+            McpError::ResponseTooLarge { .. } => "response_too_large",
             McpError::Timeout { .. } => "timeout",
             McpError::Cancelled(_) => "cancelled",
             McpError::RateLimited { .. } => "rate_limited",

@@ -282,6 +282,7 @@ pub async fn spawn(config: StdioConfig, stderr: StderrSink) -> Result<StdioTrans
         stdin: Arc::new(Mutex::new(Some(stdin))),
         reader,
         line_buf: Vec::new(),
+        discarding: false,
         max_line_bytes,
         stderr_pump: Some(stderr_pump),
         server_name: config.server_name,
@@ -340,6 +341,28 @@ async fn read_capped_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Consume bytes from `reader` through the next `\n`, keeping none of them.
+/// `Ok(true)` once the newline is consumed, `Ok(false)` at EOF. Cancel-safe:
+/// each chunk is consumed as it is examined, so a dropped call resumes.
+async fn skip_past_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<bool> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(false);
+        }
+        match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => {
+                reader.consume(idx + 1);
+                return Ok(true);
+            }
+            None => {
+                let n = available.len();
+                reader.consume(n);
+            }
+        }
+    }
+}
+
 /// Strip any trailing `\r` bytes (CRLF framing) without allocating.
 fn trim_trailing_cr(buf: &[u8]) -> &[u8] {
     let end = buf.iter().rposition(|&b| b != b'\r').map_or(0, |i| i + 1);
@@ -352,6 +375,9 @@ pub struct StdioTransport {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     reader: BufReader<tokio::process::ChildStdout>,
     line_buf: Vec<u8>,
+    /// The tail of an over-cap line is still to be skipped before the next
+    /// frame. Kept across `recv` calls so a read dropped mid-skip resumes it.
+    discarding: bool,
     /// Per-line byte cap for stdout, resolved from config at spawn.
     max_line_bytes: usize,
     stderr_pump: Option<JoinHandle<()>>,
@@ -394,18 +420,33 @@ impl Transport for StdioTransport {
 
     async fn recv(&mut self) -> Result<Option<Message>> {
         loop {
+            if self.discarding {
+                match skip_past_newline(&mut self.reader).await {
+                    Ok(true) => self.discarding = false,
+                    Ok(false) => return Ok(None),
+                    Err(e) => {
+                        return Err(McpError::TransportClosed(format!(
+                            "{}: stdout read failed: {e}",
+                            self.server_name
+                        )))
+                    }
+                }
+            }
             match read_capped_line(&mut self.reader, &mut self.line_buf, self.max_line_bytes).await
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    // Oversized single line: a hostile/broken peer. Tearing the
-                    // transport down (TransportClosed) triggers the existing
-                    // child-reaping path rather than buffering unbounded.
-                    return Err(McpError::TransportClosed(format!(
-                        "{}: stdout line exceeds max_line_bytes ({} bytes)",
-                        self.server_name, self.max_line_bytes
-                    )));
+                    // Oversized single line. Nothing past the cap is buffered:
+                    // what was read is dropped and the rest of the line is
+                    // skipped on the next read. Only the waiting call fails;
+                    // one big reply does not take the server's tools away.
+                    self.line_buf.clear();
+                    self.discarding = true;
+                    return Err(McpError::ResponseTooLarge {
+                        server: self.server_name.clone(),
+                        limit: self.max_line_bytes,
+                    });
                 }
                 Err(e) => {
                     return Err(McpError::TransportClosed(format!(
