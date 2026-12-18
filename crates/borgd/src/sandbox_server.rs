@@ -7,22 +7,32 @@
 //! SHA-384 of the token its Borg was given, so a caller that cannot present
 //! the token is refused and reading this process's environment yields
 //! nothing that opens it.
+//!
+//! A second listener ([`preview_router`]) forwards requests to the apps the
+//! model starts in the sandbox, so the person can open one by its preview
+//! link. It takes no token: see [`preview_router`] for what guards it.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use cortex::config::Config;
 use cortex::execution_context::ExecutionContext;
-use cortex::remote_sandbox::{self, ToolReply, ToolRequest, MAX_FILE_BYTES};
+use cortex::remote_sandbox::{self, PortReply, ToolReply, ToolRequest, MAX_FILE_BYTES};
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use sha2::{Digest, Sha384};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 /// The SHA-384 of the token this sandbox answers to, as hex.
 pub const TOKEN_SHA384_ENV: &str = "BORG_SANDBOX_TOKEN_SHA384";
@@ -32,6 +42,17 @@ pub const WORKSPACE_ENV: &str = "BORG_SANDBOX_WORKSPACE";
 pub const ADDR_ENV: &str = "BORG_SANDBOX_ADDR";
 /// Every interface, on the sandbox's own port.
 pub const DEFAULT_ADDR: &str = "0.0.0.0:7843";
+/// Where previews are served; [`DEFAULT_PREVIEW_ADDR`] when unset.
+pub const PREVIEW_ADDR_ENV: &str = "BORG_SANDBOX_PREVIEW_ADDR";
+/// Every interface, on the preview port.
+pub const DEFAULT_PREVIEW_ADDR: &str = "0.0.0.0:7844";
+/// The request header that names the port in the sandbox a preview request
+/// goes to. Set by the platform's router from the link's path.
+pub const PREVIEW_PORT_HEADER: &str = "x-preview-port";
+
+/// How long a port check waits for a connection. The app is on this
+/// machine, so an answer takes far less unless nothing is there.
+const PORT_CHECK_CONNECT: Duration = Duration::from_secs(2);
 
 /// A patch can carry whole files; the default body limit is too small for one.
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
@@ -95,6 +116,7 @@ pub fn router(sandbox: Sandbox) -> Router {
     Router::new()
         .route("/v1/tool", post(tool))
         .route("/v1/file", get(file))
+        .route("/v1/port/{port}", get(port))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn_with_state(
             sandbox.clone(),
@@ -169,16 +191,245 @@ async fn file(State(sandbox): State<Sandbox>, Query(query): Query<FileQuery>) ->
     }
 }
 
-/// Serve `sandbox` on `addr` until the process is told to stop.
-pub async fn serve(sandbox: Sandbox, addr: &str) -> Result<()> {
+/// Whether something accepts connections on `port` here: what the Borg
+/// asks before it hands out a preview link to it.
+async fn port(Path(port): Path<String>) -> Response {
+    let port = match port
+        .parse::<i64>()
+        .map_err(|_| anyhow!("{port} is not a port"))
+        .and_then(remote_sandbox::preview_port)
+    {
+        Ok(port) => port,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let listening = matches!(
+        tokio::time::timeout(
+            PORT_CHECK_CONNECT,
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    Json(PortReply { listening }).into_response()
+}
+
+/// The preview listener's routes: every request goes to the app on the
+/// port its [`PREVIEW_PORT_HEADER`] names, at `127.0.0.1` in this sandbox.
+/// `own_ports` are the sandbox's own listeners, which a preview never
+/// reaches.
+///
+/// There is no token here, by design: the person's browser cannot hold the
+/// sandbox's token, and the link is opened by them. What guards it is the
+/// network. The platform's mesh admits only its own router to this port,
+/// and the router forwards a request only for a signed-in visitor allowed to
+/// see this Borg. Never expose this port any other way.
+pub fn preview_router(own_ports: &[u16]) -> Router {
+    Router::new()
+        .fallback(forward_preview)
+        .with_state(Arc::<[u16]>::from(own_ports))
+}
+
+/// Headers that belong to one connection and are never forwarded
+/// (RFC 9110 §7.6.1), with the ones the old `Proxy-` and `Keep-Alive` drafts
+/// add.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Remove every hop-by-hop header, the ones `Connection` names included.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+}
+
+/// The protocol a request asks to switch to, when it asks to.
+fn upgrade_requested(headers: &HeaderMap) -> Option<HeaderValue> {
+    let asks = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    asks.then(|| headers.get(header::UPGRADE).cloned())
+        .flatten()
+}
+
+/// The port a preview request names, or why it names none we forward to.
+fn preview_target(headers: &HeaderMap, own_ports: &[u16]) -> Result<u16> {
+    let raw = headers
+        .get(PREVIEW_PORT_HEADER)
+        .ok_or_else(|| anyhow!("a preview request needs the {PREVIEW_PORT_HEADER} header"))?
+        .to_str()
+        .map_err(|_| anyhow!("{PREVIEW_PORT_HEADER} is not a port"))?
+        .trim();
+    let port = raw
+        .parse::<i64>()
+        .map_err(|_| anyhow!("{PREVIEW_PORT_HEADER} is not a port: {raw}"))
+        .and_then(remote_sandbox::preview_port)?;
+    if own_ports.contains(&port) {
+        bail!("port {port} is the sandbox's own and cannot be previewed");
+    }
+    Ok(port)
+}
+
+fn bad_gateway(text: String) -> Response {
+    (StatusCode::BAD_GATEWAY, text).into_response()
+}
+
+/// Forward one request to the app it names, and its answer back. A request
+/// that asks to switch protocols (a WebSocket) and is let switch becomes a
+/// two-way byte pipe between the browser and the app.
+async fn forward_preview(State(own_ports): State<Arc<[u16]>>, mut request: Request) -> Response {
+    let port = match preview_target(request.headers(), &own_ports) {
+        Ok(port) => port,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let nothing_there = || format!("Nothing is running on port {port} in your sandbox.");
+    let stream = match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(stream) => stream,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return bad_gateway(nothing_there())
+        }
+        Err(e) => {
+            tracing::warn!(port, error = %e, "preview: could not connect to the app");
+            return bad_gateway(nothing_there());
+        }
+    };
+    let (mut sender, connection) =
+        match hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(port, error = %e, "preview: the app's connection failed");
+                return bad_gateway(format!("The app on port {port} did not answer."));
+            }
+        };
+    tokio::spawn(async move {
+        if let Err(e) = connection.with_upgrades().await {
+            tracing::debug!(port, error = %e, "preview: connection to the app ended");
+        }
+    });
+
+    let upgrade = upgrade_requested(request.headers());
+    let browser_side = upgrade.is_some().then(|| hyper::upgrade::on(&mut request));
+    let (mut parts, body) = request.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+    parts.headers.remove(PREVIEW_PORT_HEADER);
+    if let Some(protocol) = &upgrade {
+        parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        parts.headers.insert(header::UPGRADE, protocol.clone());
+    }
+    // The app sees itself addressed as it is on this machine: development
+    // servers refuse a host they do not know. The name the browser used is
+    // passed on beside it.
+    if let Some(host) = parts.headers.remove(header::HOST) {
+        if !parts.headers.contains_key("x-forwarded-host") {
+            parts.headers.insert("x-forwarded-host", host);
+        }
+    }
+    if let Ok(local) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
+        parts.headers.insert(header::HOST, local);
+    }
+    parts.uri = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| Uri::from_static("/"), |path| Uri::from(path.clone()));
+    parts.version = Version::HTTP_11;
+
+    let mut response = match sender.send_request(Request::from_parts(parts, body)).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::warn!(port, error = %e, "preview: the app did not answer");
+            return bad_gateway(format!("The app on port {port} did not answer."));
+        }
+    };
+
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let (Some(browser_side), Some(protocol)) = (browser_side, upgrade) else {
+            return bad_gateway(format!(
+                "The app on port {port} switched protocols without being asked."
+            ));
+        };
+        let app_side = hyper::upgrade::on(&mut response);
+        tokio::spawn(async move {
+            match tokio::try_join!(browser_side, app_side) {
+                Ok((browser, app)) => {
+                    let (mut browser, mut app) = (TokioIo::new(browser), TokioIo::new(app));
+                    if let Err(e) = tokio::io::copy_bidirectional(&mut browser, &mut app).await {
+                        tracing::debug!(port, error = %e, "preview: upgraded connection ended");
+                    }
+                }
+                Err(e) => tracing::debug!(port, error = %e, "preview: upgrade did not complete"),
+            }
+        });
+        let (mut parts, _) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        parts.headers.insert(header::UPGRADE, protocol);
+        return Response::from_parts(parts, Body::empty());
+    }
+
+    let (mut parts, body) = response.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+    Response::from_parts(parts, Body::new(body))
+}
+
+/// Serve `sandbox` on `addr` and previews on `preview_addr`, until the
+/// process is told to stop. Either listener failing stops both, so the
+/// platform restarts a sandbox that has lost one.
+pub async fn serve(sandbox: Sandbox, addr: &str, preview_addr: &str) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("listen on {addr}"))?;
-    tracing::info!(%addr, "sandbox listening");
-    axum::serve(listener, router(sandbox))
-        .with_graceful_shutdown(stop_signal())
+    let previews = tokio::net::TcpListener::bind(preview_addr)
         .await
-        .context("serve the sandbox")
+        .with_context(|| format!("listen on {preview_addr}"))?;
+    let own_ports = [listener.local_addr()?.port(), previews.local_addr()?.port()];
+    tracing::info!(%addr, %preview_addr, "sandbox listening");
+
+    let stop = CancellationToken::new();
+    let stopper = stop.clone();
+    tokio::spawn(async move {
+        stop_signal().await;
+        stopper.cancel();
+    });
+    tokio::try_join!(
+        async {
+            axum::serve(listener, router(sandbox))
+                .with_graceful_shutdown(stop.clone().cancelled_owned())
+                .await
+                .context("serve the sandbox")
+        },
+        async {
+            axum::serve(previews, preview_router(&own_ports))
+                .with_graceful_shutdown(stop.clone().cancelled_owned())
+                .await
+                .context("serve previews")
+        },
+    )?;
+    Ok(())
 }
 
 /// Resolves when the process is asked to stop: an interrupt, or the
@@ -315,6 +566,228 @@ mod tests {
         assert!(too_big.contains("larger than 25 MB"), "{too_big}");
         let folder = borg.read_file("folder").await.unwrap_err().to_string();
         assert!(folder.contains("is not a file"), "{folder}");
+    }
+
+    /// A port nothing listens on: bound, then let go.
+    async fn free_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn the_sandbox_says_whether_a_port_has_a_server_on_it() {
+        let (url, _dir) = started().await;
+        let borg = RemoteSandbox::new(&url, TOKEN).unwrap();
+        let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = app.local_addr().unwrap().port();
+        assert!(borg.is_listening(open).await.unwrap());
+        assert!(!borg.is_listening(free_port().await).await.unwrap());
+
+        let reserved = borg.is_listening(7843).await.unwrap_err().to_string();
+        assert!(reserved.contains("cannot be previewed"), "{reserved}");
+        let stranger = RemoteSandbox::new(&url, "some-other-token").unwrap();
+        let refused = stranger.is_listening(open).await.unwrap_err().to_string();
+        assert!(refused.contains("only to its own Borg"), "{refused}");
+    }
+
+    /// A preview listener on a real port, never forwarding to `own`.
+    async fn previews(own: &[u16]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut own = own.to_vec();
+        own.push(addr.port());
+        tokio::spawn(async move { axum::serve(listener, preview_router(&own)).await });
+        format!("http://{addr}")
+    }
+
+    /// An app on a real port: it says what it was sent, and echoes a body.
+    async fn app() -> u16 {
+        use axum::routing::any;
+        async fn describe(request: Request) -> Response {
+            let seen = |name: &str| {
+                request
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-")
+                    .to_owned()
+            };
+            let text = format!(
+                "{} {} host={} forwarded={} port-header={} te={} keep={}",
+                request.method(),
+                request.uri(),
+                seen("host"),
+                seen("x-forwarded-host"),
+                seen(PREVIEW_PORT_HEADER),
+                seen("te"),
+                seen("keep-alive"),
+            );
+            (StatusCode::CREATED, [("x-app", "yes")], text).into_response()
+        }
+        async fn echo(body: Body) -> Body {
+            body
+        }
+        let router = Router::new()
+            .route("/echo", post(echo))
+            .fallback(any(describe));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_preview_request_reaches_the_app_on_the_port_it_names() {
+        let proxy = previews(&[]).await;
+        let port = app().await;
+        let http = reqwest::Client::new();
+
+        let got = http
+            .get(format!("{proxy}/a/page?x=1"))
+            .header(PREVIEW_PORT_HEADER, port.to_string())
+            .header("te", "trailers")
+            .header("keep-alive", "timeout=5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(got.status(), StatusCode::CREATED);
+        assert_eq!(got.headers()["x-app"], "yes");
+        let text = got.text().await.unwrap();
+        assert!(text.starts_with("GET /a/page?x=1 "), "{text}");
+        assert!(text.contains(&format!("host=127.0.0.1:{port}")), "{text}");
+        let proxy_host = proxy.trim_start_matches("http://");
+        assert!(text.contains(&format!("forwarded={proxy_host}")), "{text}");
+        // Neither the routing header nor a hop-by-hop one reaches the app.
+        assert!(text.contains("port-header=- te=- keep=-"), "{text}");
+
+        // A body larger than any single read streams through both ways.
+        const CHUNK: usize = 64 * 1024;
+        const CHUNKS: usize = 48;
+        let echoed = http
+            .post(format!("{proxy}/echo"))
+            .header(PREVIEW_PORT_HEADER, port.to_string())
+            .body(reqwest::Body::wrap_stream(futures::stream::iter(
+                (0..CHUNKS).map(|_| Ok::<_, std::io::Error>(vec![b'x'; CHUNK])),
+            )))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(echoed.status(), StatusCode::OK);
+        let back = echoed.bytes().await.unwrap();
+        assert_eq!(back.len(), CHUNK * CHUNKS);
+        assert!(back.iter().all(|&b| b == b'x'));
+    }
+
+    #[tokio::test]
+    async fn a_preview_upgrade_becomes_a_pipe_between_browser_and_app() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // An app that switches to an echo protocol and echoes until closed,
+        // after telling what headers its upgrade request carried.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let _ = head_tx.send(String::from_utf8_lossy(&head).to_lowercase());
+            socket
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: echo\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                socket.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+
+        let proxy = previews(&[]).await;
+        let mut browser = TcpStream::connect(proxy.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        browser
+            .write_all(
+                format!(
+                    "GET /socket HTTP/1.1\r\nhost: preview\r\nconnection: Upgrade\r\nupgrade: echo\r\n{PREVIEW_PORT_HEADER}: {port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            browser.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(head.contains("upgrade: echo"), "{head}");
+
+        let sent = head_rx.await.unwrap();
+        assert!(sent.contains("upgrade: echo"), "{sent}");
+        assert!(sent.contains("connection: upgrade"), "{sent}");
+        assert!(!sent.contains(PREVIEW_PORT_HEADER), "{sent}");
+
+        for message in ["ping", "and again"] {
+            browser.write_all(message.as_bytes()).await.unwrap();
+            let mut back = vec![0u8; message.len()];
+            tokio::time::timeout(Duration::from_secs(5), browser.read_exact(&mut back))
+                .await
+                .expect("the echo comes back")
+                .unwrap();
+            assert_eq!(back, message.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_with_no_usable_port_is_refused_and_one_with_no_app_is_a_bad_gateway() {
+        let own = free_port().await;
+        let proxy = previews(&[own]).await;
+        let http = reqwest::Client::new();
+        let status = |port: Option<String>| {
+            let http = http.clone();
+            let proxy = proxy.clone();
+            async move {
+                let mut request = http.get(format!("{proxy}/"));
+                if let Some(port) = port {
+                    request = request.header(PREVIEW_PORT_HEADER, port);
+                }
+                let response = request.send().await.unwrap();
+                (response.status(), response.text().await.unwrap())
+            }
+        };
+
+        let proxy_port: String = proxy.rsplit(':').next().unwrap().to_owned();
+        for bad in [
+            None,
+            Some("eighty".to_owned()),
+            Some("80".to_owned()),
+            Some("70000".to_owned()),
+            Some("7843".to_owned()),
+            Some("7844".to_owned()),
+            Some(own.to_string()),
+            Some(proxy_port),
+        ] {
+            let (code, text) = status(bad.clone()).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad:?}: {text}");
+        }
+
+        let empty = free_port().await;
+        let (code, text) = status(Some(empty.to_string())).await;
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            text,
+            format!("Nothing is running on port {empty} in your sandbox.")
+        );
     }
 
     #[test]

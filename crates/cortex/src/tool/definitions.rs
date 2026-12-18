@@ -110,17 +110,22 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
 /// an existing tool with an extra action variant.
 /// What the model must know when its file and shell tools run in a sandbox
 /// and not on the Borg's own machine.
-const SANDBOX_NOTE: &str = " This runs in your private sandbox, a separate Linux machine: files live under /workspace, there is no internet access (pip install, npm install and downloads fail), and python3 with numpy, pandas, matplotlib, reportlab, openpyxl and python-docx, node and git are installed. The user cannot see the sandbox's files; use publish_file to give them one.";
+const SANDBOX_NOTE: &str = " This runs in your private sandbox, a separate Linux machine: files live under /workspace, there is no internet access (pip install, npm install and downloads fail), and python3 with numpy, pandas, matplotlib, reportlab, openpyxl, python-docx, pillow and jinja2, node (without npm), git, jq and sqlite3 are installed. The user cannot see the sandbox's files or servers. To show them one page or file, call publish_file with its path. To show them a running app, start it with action='start' listening on 0.0.0.0:<port>, then call publish_file with that port.";
+
+/// The `run_shell` line of the `<tooling>` section when a sandbox runs it,
+/// in place of the [`TOOL_SUMMARIES`] one that says it runs on the host.
+pub const SANDBOXED_RUN_SHELL_SUMMARY: &str =
+    "Execute shell commands in your sandbox (separate Linux machine, no internet)";
 
 /// With a sandbox, say where the file and shell tools run, and offer
-/// `publish_file`, the one way a file leaves it.
+/// `publish_file`, the one way a file or an app leaves it.
 fn describe_sandbox(defs: &mut Vec<ToolDefinition>) {
     for def in defs.iter_mut() {
         if def.function.name == tool_names::RUN_SHELL {
             def.function.description.push_str(SANDBOX_NOTE);
         }
     }
-    defs.push(ToolDefinition::new(tool_names::PUBLISH_FILE, "Give the user a file from your sandbox: a web page, PDF, report, spreadsheet, image or any other file you made. Copies the file out of the sandbox and returns a link the user can open (web pages open in the browser, other files download). This is the only way to hand over a file or a link; never invent a URL. A web page must be one self-contained HTML file with its CSS and JavaScript inline; what it keeps in localStorage or cookies lasts only until the tab is closed.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file in the sandbox (relative to /workspace or absolute)"}},"required":["path"]})));
+    defs.push(ToolDefinition::new(tool_names::PUBLISH_FILE, "Give the user a link to something in your sandbox; this is the only way to hand over a file or a link. With `path`: copies a file you made (web page, PDF, report, spreadsheet, image or any other file) out of the sandbox; web pages open in the browser, other files download. A single page must be one self-contained HTML file with its CSS and JavaScript inline; what it keeps in localStorage or cookies lasts only until the tab is closed. With `port`: links to a server running in the sandbox (an app, an API, a site of several pages); start it first with run_shell action='start' listening on 0.0.0.0:<port>, and it must keep running. Give the user exactly the link this returns; never invent a URL.", serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"Path of the file in the sandbox (relative to /workspace or absolute)"},"port":{"type":"integer","description":"Port of a server running in the sandbox, listening on 0.0.0.0 (1024-65535, not 7843 or 7844). Give this instead of path to link to a running app."}}})));
 }
 
 pub async fn core_tool_definitions(config: &Config) -> Vec<ToolDefinition> {
@@ -896,6 +901,46 @@ mod tests {
                  that tool definition — remove the stale summary"
             );
         }
+    }
+
+    /// With a sandbox, the model learns where its files are, that nothing
+    /// can be installed, and how a running app reaches the user: a
+    /// `publish_file` call with the port, which takes either that or a path.
+    #[tokio::test]
+    async fn a_sandboxed_borg_is_told_how_to_show_a_running_app() {
+        let config = Config::default();
+        let local = core_tool_definitions_for(&config, false).await;
+        assert!(!local
+            .iter()
+            .any(|d| d.function.name == tool_names::PUBLISH_FILE));
+
+        let defs = core_tool_definitions_for(&config, true).await;
+        let find = |name: &str| {
+            defs.iter()
+                .find(|d| d.function.name == name)
+                .unwrap_or_else(|| panic!("{name} is offered"))
+        };
+        let shell = &find(tool_names::RUN_SHELL).function.description;
+        for told in [
+            "/workspace",
+            "no internet",
+            "0.0.0.0:<port>",
+            "publish_file with that port",
+        ] {
+            assert!(shell.contains(told), "run_shell must say {told:?}: {shell}");
+        }
+        let publish = &find(tool_names::PUBLISH_FILE).function;
+        assert!(
+            publish.description.contains("exactly the link"),
+            "{}",
+            publish.description
+        );
+        assert_eq!(publish.parameters["properties"]["port"]["type"], "integer");
+        assert_eq!(publish.parameters["properties"]["path"]["type"], "string");
+        assert!(
+            publish.parameters.get("required").is_none(),
+            "a preview has no path and a file has no port"
+        );
     }
 
     #[tokio::test]

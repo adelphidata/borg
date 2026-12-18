@@ -136,6 +136,40 @@ fn on_disk(name: &str) -> String {
 /// [`letters`], which is how the route and whatever fronts a hosted Borg
 /// read it back.
 pub fn link(config: &Config, owner: &str, id: &str, name: &str) -> Result<String> {
+    with_path(
+        config,
+        &[
+            ROUTE_PREFIX.trim_start_matches('/'),
+            &letters(owner.as_bytes()),
+            id,
+            name,
+        ],
+    )
+}
+
+/// The link to an app running in the sandbox on `port`:
+/// `<base>/preview/<owner>/<port>/`, the base and the owner as in [`link`].
+/// Whatever fronts a hosted Borg routes it to the sandbox's preview
+/// listener.
+pub fn preview_link(config: &Config, owner: &str, port: u16) -> Result<String> {
+    with_path(
+        config,
+        &[
+            PREVIEW_ROUTE_PREFIX.trim_start_matches('/'),
+            &letters(owner.as_bytes()),
+            &port.to_string(),
+            // The trailing slash, so the app's relative links resolve under
+            // the preview and not beside it.
+            "",
+        ],
+    )
+}
+
+/// The path previews are served under: `/preview/<owner>/<port>/`.
+pub const PREVIEW_ROUTE_PREFIX: &str = "/preview";
+
+/// The base of this Borg's links with `segments` appended.
+fn with_path(config: &Config, segments: &[&str]) -> Result<String> {
     let base = match config.gateway.public_url.as_deref().map(str::trim) {
         Some(url) if !url.is_empty() => url.to_owned(),
         _ => {
@@ -157,12 +191,7 @@ pub fn link(config: &Config, owner: &str, id: &str, name: &str) -> Result<String
     link.path_segments_mut()
         .map_err(|()| anyhow!("gateway.public_url must be an http(s) URL to publish links"))?
         .pop_if_empty()
-        .extend([
-            ROUTE_PREFIX.trim_start_matches('/'),
-            &letters(owner.as_bytes()),
-            id,
-            name,
-        ]);
+        .extend(segments);
     Ok(link.into())
 }
 
@@ -333,6 +362,35 @@ mod tests {
         );
         config.gateway.public_url = Some("agent.example.com".into());
         assert!(link(&config, "abc", id, "a.html").is_err());
+    }
+
+    #[test]
+    fn a_preview_link_spells_the_owner_as_a_published_link_does() {
+        let mut config = Config::default();
+        config.gateway.public_url = Some("https://agent.example.com/".into());
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        let published = link(&config, "74235b1a", id, "a.html").unwrap();
+        let preview = preview_link(&config, "74235b1a", 8000).unwrap();
+        let owner = published
+            .strip_prefix("https://agent.example.com/s/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        assert_eq!(
+            preview,
+            format!("https://agent.example.com/preview/{owner}/8000/")
+        );
+        config.gateway.public_url = Some("https://example.com/borg".into());
+        assert_eq!(
+            preview_link(&config, "abc", 3000).unwrap(),
+            "https://example.com/borg/preview/gbgcgd/3000/"
+        );
+        config.gateway.public_url = None;
+        assert_eq!(
+            preview_link(&config, LOCAL_OWNER, 3000).unwrap(),
+            "http://127.0.0.1:7842/preview/gmgpgdgbgm/3000/"
+        );
+        config.gateway.public_url = Some("agent.example.com".into());
+        assert!(preview_link(&config, "abc", 3000).is_err());
     }
 
     #[test]

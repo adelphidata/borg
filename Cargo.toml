@@ -156,6 +156,7 @@ qrcodegen = "1"
 prost = "0.14"
 prost-types = "0.14"
 hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
 fs2 = "0.4"
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 

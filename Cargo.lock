@@ -948,6 +948,7 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hostname",
+ "hyper",
  "hyper-util",
  "identity",
  "image",

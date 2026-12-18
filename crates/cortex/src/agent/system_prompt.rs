@@ -461,7 +461,15 @@ impl Agent {
         if tools.is_empty() {
             return String::new();
         }
+        // `publish_file` is offered only with a sandbox, and with one the
+        // shell runs there, not on the host its summary describes.
+        let sandboxed = tools
+            .iter()
+            .any(|def| def.function.name == crate::tool::names::PUBLISH_FILE);
         let static_summary = |name: &str| -> Option<&'static str> {
+            if sandboxed && name == crate::tool::names::RUN_SHELL {
+                return Some(crate::tool::definitions::SANDBOXED_RUN_SHELL_SUMMARY);
+            }
             crate::tool::definitions::TOOL_SUMMARIES
                 .iter()
                 .chain(crate::multi_agent::tools::MULTI_AGENT_TOOL_SUMMARIES.iter())
@@ -1500,6 +1508,32 @@ mod build_system_prompt_tests {
         );
         assert!(section.starts_with("\n<tooling>"));
         assert!(section.trim_end().ends_with("</tooling>"));
+    }
+
+    /// With a sandbox (`publish_file` is offered only then) the shell runs
+    /// there, so the model must not be told it has the whole host.
+    #[test]
+    fn tooling_section_says_where_the_shell_runs() {
+        use crate::agent::Agent;
+        use crate::types::{FunctionDefinition, ToolDefinition};
+
+        let tool = |name: &str| ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: name.to_string(),
+                description: "Does a thing.".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        };
+        let host = Agent::build_tooling_section(&[tool("run_shell")]);
+        assert!(host.contains("not sandboxed"), "{host}");
+
+        let sandboxed = Agent::build_tooling_section(&[tool("run_shell"), tool("publish_file")]);
+        assert!(!sandboxed.contains("not sandboxed"), "{sandboxed}");
+        assert!(
+            sandboxed.contains("- run_shell: Execute shell commands in your sandbox"),
+            "{sandboxed}"
+        );
     }
 
     /// The setup turn deliberately ships zero tools. Emitting a header with no

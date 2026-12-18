@@ -2,7 +2,9 @@
 //! `borgd::sandbox_server`.
 
 use anyhow::Result;
-use borgd::sandbox_server::{self, Sandbox, ADDR_ENV, DEFAULT_ADDR};
+use borgd::sandbox_server::{
+    self, Sandbox, ADDR_ENV, DEFAULT_ADDR, DEFAULT_PREVIEW_ADDR, PREVIEW_ADDR_ENV,
+};
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -20,8 +22,10 @@ fn main() -> Result<()> {
 
     let sandbox = Sandbox::from_env()?;
     let addr = std::env::var(ADDR_ENV).unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
+    let preview_addr =
+        std::env::var(PREVIEW_ADDR_ENV).unwrap_or_else(|_| DEFAULT_PREVIEW_ADDR.to_owned());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(sandbox_server::serve(sandbox, &addr))
+        .block_on(sandbox_server::serve(sandbox, &addr, &preview_addr))
 }

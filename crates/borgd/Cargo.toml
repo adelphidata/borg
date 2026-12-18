@@ -45,6 +45,9 @@ tonic = { workspace = true }
 tonic-web = { workspace = true }
 axum = { workspace = true }
 prost = { workspace = true }
+# The sandbox's preview listener forwards to the apps it runs, upgrades
+# (WebSockets) included.
+hyper = { workspace = true }
 hyper-util = { workspace = true }
 tower = { workspace = true }
 futures = { workspace = true }
