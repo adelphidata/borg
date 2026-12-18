@@ -83,14 +83,20 @@ async fn preview(
         Err(e) => return Ok(format!("Error: could not check port {port}: {e}")),
     }
     let link = crate::published::preview_link(config, owner, port)?;
-    let opens_for = if crate::managed::hosted().ok().flatten().is_some() {
-        " It opens for people signed in to this Borg's organization."
-    } else {
-        ""
-    };
+    let opens_for = preview_opens_for(crate::managed::hosted().ok().flatten().is_some());
     Ok(format!(
         "The server on port {port} is running.\nLink: {link}\nGive the user exactly this link. It works while the server keeps running in the sandbox.{opens_for}"
     ))
+}
+
+/// Who a preview link opens for, as the model is told: on a hosted Borg the
+/// platform lets in its owner alone, unlike a published file.
+fn preview_opens_for(hosted: bool) -> &'static str {
+    if hosted {
+        " It opens only for the person this Borg belongs to, once they sign in; anyone else who opens it is refused. To show it to someone else, publish the files instead."
+    } else {
+        ""
+    }
 }
 
 /// What the model is told about a publication: the link, and who it opens
@@ -139,6 +145,17 @@ mod tests {
             local.contains("only on the machine this Borg runs on"),
             "{local}"
         );
+    }
+
+    #[test]
+    fn a_hosted_preview_is_said_to_open_for_its_owner_alone() {
+        let hosted = preview_opens_for(true);
+        assert!(
+            hosted.contains("only for the person this Borg belongs to"),
+            "{hosted}"
+        );
+        assert!(!hosted.contains("organization"), "{hosted}");
+        assert_eq!(preview_opens_for(false), "");
     }
 
     /// A sandbox whose port check answers `listening` for `port`.

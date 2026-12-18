@@ -112,7 +112,13 @@ pub fn token_digest(token: &str) -> String {
 }
 
 /// The sandbox's routes. Only the probe is open.
+///
+/// Also installs the process's shell-session registry, once: without it
+/// `run_shell action=start` answers that sessions need the daemon, and the
+/// model falls back to a plain run whose timeout kills the server it
+/// started, so a preview has nothing to show.
 pub fn router(sandbox: Sandbox) -> Router {
+    cortex::shell_session::install_global(cortex::shell_session::ShellSessionRegistry::new());
     Router::new()
         .route("/v1/tool", post(tool))
         .route("/v1/file", get(file))
@@ -502,6 +508,48 @@ mod tests {
         assert_eq!(borg.read_file("answer.txt").await.unwrap(), b"42\n");
         let missing = borg.read_file("nope.txt").await.unwrap_err().to_string();
         assert!(missing.contains("no file at nope.txt"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn a_server_started_in_the_sandbox_keeps_running_after_the_call() {
+        let (url, _dir) = started().await;
+        let borg = RemoteSandbox::new(&url, TOKEN).unwrap();
+        let port = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let command = format!("python3 -m http.server {port} --bind 127.0.0.1");
+        let reply = text(
+            borg.call_tool(
+                "run_shell",
+                &json!({ "action": "start", "command": command, "timeout_ms": 1000 }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(reply.starts_with("Started shell session"), "{reply}");
+
+        // Past the call's timeout, the server still answers.
+        let mut listening = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if borg.is_listening(port).await.unwrap() {
+                listening = true;
+                break;
+            }
+        }
+        assert!(listening, "the started server never listened on {port}");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(borg.is_listening(port).await.unwrap(), "the server stopped");
+
+        let id = reply
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .trim_end_matches('.');
+        borg.call_tool("run_shell", &json!({ "action": "kill", "session_id": id }))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
