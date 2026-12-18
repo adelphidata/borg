@@ -2570,6 +2570,12 @@ pub async fn reload_from_config(config: &Config) -> Result<ReloadReport> {
         HashSet::new()
     };
 
+    // A server waiting for a deferred retry is neither live nor starting, so
+    // the teardown below never sees it. One the operator removed or disabled
+    // loses its retry here; otherwise a turn whose config predates this
+    // reload would start it again.
+    lock_recover(deferred_starts()).retain(|name, _| desired.contains(name));
+
     // Live *or* starting. A server whose start is still in flight has no
     // `session_map` entry yet, so keying on that alone would put it in
     // `to_add` and spawn a second child for it.
