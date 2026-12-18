@@ -656,7 +656,8 @@ impl SandboxPolicy {
         tool_dir: &std::path::Path,
     ) -> SandboxCommand {
         use crate::bubblewrap::{
-            build_bwrap_args, find_pre_sandbox_executable, wslg_distro_grant, WSLG_DISTRO_DIR,
+            build_bwrap_args, find_pre_sandbox_executable, non_utf8_path, wslg_distro_grant,
+            WSLG_DISTRO_DIR,
         };
         // Deliberate divergence from `wrap_windows`, which fails closed: bwrap is
         // an optional distro package, and hard-failing here would brick every
@@ -672,6 +673,15 @@ impl SandboxPolicy {
         // A grant under WSLg's duplicate root reaches, by a second name, the
         // very paths `deny_read` masks — and no overlay can mask both names
         // while honoring the grant. Refuse rather than silently widen it.
+        if let Some(path) = non_utf8_path(dirs::home_dir().as_deref(), tool_dir) {
+            return fail_closed(
+                "sandbox path is not valid UTF-8",
+                &format!(
+                    "{path:?} cannot be spelled to bubblewrap, so its masks would not apply; \
+                     rename it or set HOME to a UTF-8 path"
+                ),
+            );
+        }
         if let Some(path) = wslg_distro_grant(self) {
             return fail_closed(
                 "sandbox grant under the WSLg duplicate root",

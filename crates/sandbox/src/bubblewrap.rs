@@ -96,6 +96,19 @@ fn same_inode(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// The home directory or tool dir, if either is not valid UTF-8.
+///
+/// bwrap's arguments are built as strings. Such a path would be spelled
+/// lossily: the masks for `~/.ssh`, `~/.borg` and the rest would name paths
+/// that do not exist, and a mask for a missing path is skipped, leaving the
+/// real one readable. The caller refuses to run instead.
+pub fn non_utf8_path(home: Option<&Path>, tool_dir: &Path) -> Option<std::path::PathBuf> {
+    home.into_iter()
+        .chain([tool_dir])
+        .find(|p| p.to_str().is_none())
+        .map(Path::to_path_buf)
+}
+
 /// The first `fs_read`/`fs_write` entry at or under `/mnt/wslg/distro`, if any.
 ///
 /// Such a grant can only be honored by binding the duplicate root itself, which
@@ -582,10 +595,27 @@ fn hide_sockets(args: &mut Vec<String>, path: &str) {
             return;
         }
     };
+    let mut sockets = Vec::new();
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|t| t.is_socket()) {
-            hide_path(args, &entry.path().to_string_lossy());
+            let socket = entry.path();
+            let Some(socket) = socket.to_str() else {
+                // bwrap's arguments are strings here: a name that is not
+                // UTF-8 would be spelled lossily, name nothing, and leave the
+                // socket reachable. Hide the whole directory instead.
+                tracing::warn!(
+                    path,
+                    "sandbox: a socket in a write-denied dir has a non-UTF-8 name; \
+                     masking the dir with a tmpfs"
+                );
+                args.extend(["--tmpfs".to_string(), path.to_string()]);
+                return;
+            };
+            sockets.push(socket.to_string());
         }
+    }
+    for socket in sockets {
+        hide_path(args, &socket);
     }
 }
 
@@ -2432,6 +2462,51 @@ mod tests {
             None,
             "sockets outside must stay reachable"
         );
+    }
+
+    /// A socket bwrap cannot be told the name of is hidden with the whole
+    /// directory around it, never skipped. Linux only: APFS refuses a name
+    /// that is not UTF-8.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_with_a_non_utf8_name_masks_its_whole_dir() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let denied = root.join("b");
+        std::fs::create_dir_all(&denied).unwrap();
+        let _named = UnixListener::bind(denied.join("ok.sock")).unwrap();
+        let _odd = UnixListener::bind(denied.join(OsStr::from_bytes(b"d\xff.sock"))).unwrap();
+
+        let denied_s = denied.to_str().unwrap().to_string();
+        let mut args = Vec::new();
+        hide_sockets(&mut args, &denied_s);
+        assert_eq!(args, vec!["--tmpfs".to_string(), denied_s]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_home_or_tool_dir_is_reported() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let odd = Path::new(OsStr::from_bytes(b"/home/\xffuser"));
+        let home = Path::new("/home/user");
+        let tools = Path::new("/opt/tools");
+        let cases: [(Option<&Path>, &Path, Option<&Path>); 4] = [
+            (Some(home), tools, None),
+            (None, tools, None),
+            (Some(odd), tools, Some(odd)),
+            (Some(home), odd, Some(odd)),
+        ];
+        for (home, tool_dir, want) in cases {
+            assert_eq!(
+                non_utf8_path(home, tool_dir).as_deref(),
+                want,
+                "home={home:?} tool_dir={tool_dir:?}"
+            );
+        }
     }
 
     fn wsl_host() -> HostProbe {
