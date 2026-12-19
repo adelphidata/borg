@@ -232,7 +232,8 @@ pub struct LlmConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_cli_path: Option<String>,
     /// Prompt caching configuration. Honored by the native Anthropic
-    /// provider and by OpenRouter when the selected model is Claude-family
+    /// provider and by OpenRouter or a custom endpoint when the selected
+    /// model is Claude-family
     /// (the OpenAI-compat path injects Anthropic-style `cache_control`
     /// markers on the system prompt and a rolling tail of recent messages).
     /// Other OpenAI-compatible providers ignore the markers and rely on
