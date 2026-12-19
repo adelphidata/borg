@@ -92,15 +92,16 @@ fn stream_options_rejected(err: &LlmError) -> bool {
 
 /// Whether the (provider, model) pair accepts Anthropic-style `cache_control`
 /// markers in the request body. Always true for the native Anthropic
-/// provider. True for OpenRouter only when the model is Anthropic-backed
-/// (Claude family) — sending the marker on, say, `openai/gpt-4o-mini` via
-/// OpenRouter is at best ignored and at worst rejected. False for every
-/// other provider, which use implicit caching keyed by `prompt_cache_key`
-/// or no cache at all.
+/// provider. True for OpenRouter and a custom OpenAI-compatible endpoint
+/// (LiteLLM, the Adelphi gateway) only when the model is Anthropic-backed
+/// (Claude family): Claude caches nothing without a marker, and sending the
+/// marker on, say, `openai/gpt-4o-mini` is at best ignored and at worst
+/// rejected. False for every other provider, which use implicit caching
+/// keyed by `prompt_cache_key` or no cache at all.
 pub(crate) fn supports_anthropic_cache_control(provider: Provider, model: &str) -> bool {
     match provider {
         Provider::Anthropic => true,
-        Provider::OpenRouter => {
+        Provider::OpenRouter | Provider::Custom => {
             // Anchor on prefix rather than `contains("claude")` so hypothetical
             // slugs like `anti-claude-7b` or vendor-prefixed `xai/claude-clone`
             // can't sneak past. Covers the canonical OpenRouter form
@@ -114,7 +115,8 @@ pub(crate) fn supports_anthropic_cache_control(provider: Provider, model: &str) 
 }
 
 /// Inject Anthropic `cache_control` markers into an OpenAI-compatible chat
-/// request body in place. Used when proxying Claude through OpenRouter.
+/// request body in place. Used when proxying Claude through OpenRouter or a
+/// custom OpenAI-compatible endpoint.
 ///
 /// Marks the system message (when `cache_system` is set in the layout) and
 /// applies a rolling tail of breakpoints to the most recent

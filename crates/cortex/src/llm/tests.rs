@@ -3464,8 +3464,8 @@ fn make_tool(name: &str) -> ToolDefinition {
 
 #[test]
 fn supports_anthropic_cache_control_table() {
-    // Native Anthropic always wins; OpenRouter only on Claude-family
-    // models; everything else is off. Locks the (provider, model)
+    // Native Anthropic always wins; OpenRouter and custom endpoints only
+    // on Claude-family models; everything else is off. Locks the (provider, model)
     // gating used by the streaming and non-streaming OpenAI-compat paths.
     let cases: &[(Provider, &str, bool)] = &[
         (Provider::Anthropic, "claude-sonnet-4", true),
@@ -3478,6 +3478,13 @@ fn supports_anthropic_cache_control_table() {
         (Provider::OpenRouter, "openai/gpt-4o-mini", false),
         (Provider::OpenRouter, "google/gemini-2.5-pro", false),
         (Provider::OpenRouter, "deepseek/deepseek-r1", false),
+        // A custom endpoint serving Claude (LiteLLM, the Adelphi gateway):
+        // without the marker Claude caches nothing, so every turn pays for
+        // the whole prompt again.
+        (Provider::Custom, "claude-sonnet-5-5", true),
+        (Provider::Custom, "anthropic/claude-opus-5-5", true),
+        (Provider::Custom, "llama-3.1-70b", false),
+        (Provider::Custom, "gpt-4.1", false),
         // Other OpenAI-compatible providers: implicit cache only
         (Provider::OpenAi, "gpt-4.1", false),
         (Provider::Gemini, "gemini-2.5-flash", false),
