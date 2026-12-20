@@ -145,35 +145,119 @@ fn rename_guard_targets(path: &str) -> Vec<String> {
     targets
 }
 
+/// The most links followed for one path, as the kernel's own limit.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Every symlink the kernel follows to reach `path`, each as the name it has
+/// once everything before it is resolved: the name an unlink or a rename of
+/// that link is checked against.
+///
+/// For `.env -> links/current -> ../private/prod.env` under `/w` this is
+/// `/w/.env` and `/w/links/current`. The walk stops, with what it has, at the
+/// first name that does not exist, at a link that cannot be read, and after
+/// [`MAX_LINK_HOPS`] links (a loop).
+fn link_hops(path: &Path) -> Vec<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let mut hops = Vec::new();
+    // Resolved so far: holds no link. And the names still to walk.
+    let mut done = PathBuf::new();
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    while let Some(name) = todo.pop_front() {
+        match Path::new(&name).components().next() {
+            Some(Component::RootDir | Component::Prefix(_)) => {
+                done = PathBuf::from(&name);
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                done.pop();
+                continue;
+            }
+            Some(Component::Normal(_)) => {}
+        }
+        let here = done.join(&name);
+        let Ok(meta) = std::fs::symlink_metadata(&here) else {
+            return hops;
+        };
+        if !meta.file_type().is_symlink() {
+            done = here;
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&here) else {
+            return hops;
+        };
+        hops.push(here);
+        if hops.len() >= MAX_LINK_HOPS {
+            return hops;
+        }
+        // The link's target is walked next, from the directory the link is
+        // in (or from the root, when the target is absolute).
+        for part in target.components().rev() {
+            todo.push_front(part.as_os_str().to_os_string());
+        }
+    }
+    hops
+}
+
 /// Emit the rename guards for every protected path, deduplicated.
 ///
 /// Ancestors are shared heavily — every `SENSITIVE_HOME_PATHS` entry contributes
 /// the same `$HOME`, `/Users`, … chain — so without the set a profile repeats one
 /// rule a dozen times.
+///
+/// A protected path that is, or passes through, a symlink has more than one
+/// chain to hold. The deny rules name the path as written and where it
+/// resolves to, and three things can still move the content out from under
+/// them:
+///
+///   * a directory above the *resolved* location is renamed
+///     (`.env -> secrets/prod.env`, then `mv secrets s2`): guarded like the
+///     ancestors of the path as written;
+///   * a link on the way is removed or replaced, so the next profile resolves
+///     the path somewhere else and no longer names the real file: writes to
+///     that one name are denied;
+///   * a directory above such a link is renamed, which replaces the link by
+///     another route: guarded as an ancestor.
 fn push_rename_guards(profile: &mut String, protected: &[String]) {
     let mut seen = std::collections::BTreeSet::new();
+    let mut guard = |profile: &mut String, operation: &'static str, form: String| {
+        if !seen.insert((operation, form.clone())) {
+            return;
+        }
+        // The protected path itself already passed `validate_seatbelt_path`
+        // via `push_subpath_rule`; an ancestor can still fail it (a
+        // non-ASCII username, say). Skipping a *guard* is not the same
+        // failure as skipping a deny — the deny still stands, this only
+        // leaves the rename open — so warn and keep the rest rather than
+        // refusing to build a sandbox at all.
+        if validate_seatbelt_path(&form).is_err() {
+            tracing::warn!(
+                path = %form,
+                "Seatbelt rename guard skipped: path is not expressible in a profile"
+            );
+            return;
+        }
+        profile.push_str(&format!("(deny {operation} (literal \"{form}\"))\n"));
+    };
     for path in protected {
         for target in rename_guard_targets(path) {
             let resolved = resolve_symlinks_best_effort(Path::new(&target));
-            for form in [target.clone(), resolved] {
-                if !seen.insert(form.clone()) {
-                    continue;
-                }
-                // The protected path itself already passed `validate_seatbelt_path`
-                // via `push_subpath_rule`; an ancestor can still fail it (a
-                // non-ASCII username, say). Skipping a *guard* is not the same
-                // failure as skipping a deny — the deny still stands, this only
-                // leaves the rename open — so warn and keep the rest rather than
-                // refusing to build a sandbox at all.
-                if validate_seatbelt_path(&form).is_err() {
-                    tracing::warn!(
-                        path = %form,
-                        "Seatbelt rename guard skipped: path is not expressible in a profile"
-                    );
-                    continue;
-                }
-                profile.push_str(&format!("(deny file-write-unlink (literal \"{form}\"))\n"));
+            guard(profile, "file-write-unlink", target);
+            guard(profile, "file-write-unlink", resolved);
+        }
+        let resolved = resolve_symlinks_best_effort(Path::new(path));
+        for target in rename_guard_targets(&resolved) {
+            guard(profile, "file-write-unlink", target);
+        }
+        for hop in link_hops(Path::new(path)) {
+            let hop = hop.to_string_lossy().into_owned();
+            for target in rename_guard_targets(&hop) {
+                guard(profile, "file-write-unlink", target);
             }
+            guard(profile, "file-write*", hop);
         }
     }
 }
@@ -595,6 +679,119 @@ mod tests {
             b"TOPSECRET",
             "the protected file was modified from inside the sandbox"
         );
+    }
+
+    /// Spec: the walk names each link by the path it has once everything
+    /// before it is resolved, follows relative and absolute targets, and
+    /// ends at a missing name or a loop with what it has found.
+    #[cfg(unix)]
+    #[test]
+    fn link_hops_names_every_link_on_the_way() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["links", "private", "real/deep"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("private/prod.env"), b"x").unwrap();
+        symlink("../private/prod.env", root.join("links/current")).unwrap();
+        symlink("links/current", root.join(".env")).unwrap();
+        symlink(root.join("real"), root.join("abs")).unwrap();
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+        let hops = |rel: &str| link_hops(&root.join(rel));
+
+        assert_eq!(
+            hops(".env"),
+            [root.join(".env"), root.join("links/current")],
+            "a chain, with a `..` in the second target"
+        );
+        assert_eq!(
+            hops("abs/deep/file-not-made-yet"),
+            [root.join("abs")],
+            "a link in the middle of the path, to an absolute target"
+        );
+        assert!(hops("private/prod.env").is_empty(), "no link on the way");
+        assert!(hops("nothing/here").is_empty(), "a missing name");
+        assert_eq!(hops("a").len(), MAX_LINK_HOPS, "a loop ends at the limit");
+    }
+
+    /// Spec: a deny on a name that is a link protects the content the link
+    /// leads to, wherever that content can be reached. The deny rules name
+    /// the link and its target; the directories above the target must not
+    /// move, or `mv secrets s2 && cat s2/prod.env` reads the file under a
+    /// name no rule mentions. A link on the way (`.env -> links/current ->
+    /// ../private/prod.env`) must not be replaced either, or the next
+    /// profile follows it somewhere else and leaves the real file open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_guards_the_way_to_the_target_of_a_denied_link_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["secrets", "private", "links", "free"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("secrets/prod.env"), b"TOPSECRET").unwrap();
+        std::fs::write(root.join("private/prod.env"), b"TOPSECRET").unwrap();
+        std::os::unix::fs::symlink("secrets/prod.env", root.join(".env")).unwrap();
+        std::os::unix::fs::symlink("../private/prod.env", root.join("links/current")).unwrap();
+        std::os::unix::fs::symlink("links/current", root.join(".env2")).unwrap();
+
+        let path = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let policy = SandboxPolicy {
+            fs_write: vec![path("")],
+            deny_read: vec![path(".env"), path(".env2")],
+            ..Default::default()
+        };
+        let profile =
+            generate_profile(&policy, Path::new(TEST_TOOL_DIR), TEST_RUNTIME_BIN).unwrap();
+        let profile_path = root.join("p.sb");
+        std::fs::write(&profile_path, &profile).unwrap();
+        let run = |script: &str| {
+            let out = std::process::Command::new("sandbox-exec")
+                .arg("-f")
+                .arg(&profile_path)
+                .args([
+                    "/bin/sh",
+                    "-c",
+                    &format!("cd '{}' && {script}", root.display()),
+                ])
+                .output()
+                .expect("sandbox-exec must be present on macOS");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+
+        // The directory above a link's target cannot be moved away.
+        let (_, out) = run("mv secrets s2; cat s2/prod.env secrets/prod.env 2>/dev/null");
+        assert!(!out.contains("TOPSECRET"), "read after a move: {out}");
+        assert!(root.join("secrets/prod.env").exists(), "the target moved");
+
+        // Nor the directory above the target of a second link in the chain,
+        // nor the directory that holds that second link.
+        let (_, out) = run("mv private p2; mv links l2; cat p2/prod.env 2>/dev/null");
+        assert!(!out.contains("TOPSECRET"), "read after a move: {out}");
+        assert!(root.join("private/prod.env").exists(), "the target moved");
+        assert!(
+            root.join("links/current").exists(),
+            "the link's directory moved"
+        );
+
+        // The link in the middle cannot be replaced or removed.
+        let (_, _) = run("rm -f links/current; ln -sfn ../free links/current");
+        assert_eq!(
+            std::fs::read_link(root.join("links/current")).unwrap(),
+            Path::new("../private/prod.env"),
+            "a link on the way to a denied file was retargeted"
+        );
+
+        // The guards are literals: the rest of the grant still works, in a
+        // guarded directory and beside it.
+        let (ok, _) = run("echo x > secrets/new && echo x > links/new && mv free moved");
+        assert!(ok, "ordinary writes and moves must still work");
+        assert!(root.join("secrets/new").exists() && root.join("moved").is_dir());
     }
 
     /// Spec: last-match-wins. Seatbelt applies the final matching rule, so the

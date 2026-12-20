@@ -1246,8 +1246,11 @@ goals, or habits the conversation does not state. When unsure, leave it out.
     ///
     /// Every compaction lane — proactive, reactive (context overflow), and
     /// manual `/compact` — goes through here, so none of them can lose the
-    /// fallback on its own. Errors are client-construction failures only (no
-    /// provider, no key); summarizer failures come back as the failure class.
+    /// fallback on its own. Summarizer failures come back as the failure
+    /// class. The only error is a primary client that cannot be built (no
+    /// provider, no key): an override client that cannot be built (a provider
+    /// name with a typo, an unset key variable) is one more way the override
+    /// does not work, and goes to the primary like the others.
     ///
     /// A rescue by the primary is reported to the user once per session
     /// through `event_tx` (`SystemNotice`, category `compaction`): the
@@ -1260,19 +1263,34 @@ goals, or habits the conversation does not state. When unsure, leave it out.
         event_tx: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<(usize, Option<SummarizeFailure>)> {
         let compaction_config = compaction_llm_config(&self.config);
-        let mut compaction_llm = self.make_llm_client_from_config(&compaction_config).await?;
-        let (dropped, failure) = self.run_llm_compaction(target, &mut compaction_llm).await;
-        self.record_side_call_usage(&mut compaction_llm).await;
-        if dropped > 0
-            || !self.config.compaction.has_overrides()
-            || history_tokens(&self.history) <= target
-        {
-            return Ok((dropped, failure));
-        }
-        let override_failure = failure;
-        warn!(
-            "compaction via [compaction] override made no progress; retrying with the primary model"
-        );
+        let has_overrides = self.config.compaction.has_overrides();
+        let why = match self.make_llm_client_from_config(&compaction_config).await {
+            Ok(mut compaction_llm) => {
+                let (dropped, failure) = self.run_llm_compaction(target, &mut compaction_llm).await;
+                self.record_side_call_usage(&mut compaction_llm).await;
+                if dropped > 0 || !has_overrides || history_tokens(&self.history) <= target {
+                    return Ok((dropped, failure));
+                }
+                warn!(
+                    "compaction via [compaction] override made no progress; retrying with the primary model"
+                );
+                match failure {
+                    Some(SummarizeFailure::Persistent(category)) => {
+                        format!("it was rejected ({category})")
+                    }
+                    Some(SummarizeFailure::Transient) => "it returned no summary".to_string(),
+                    None => "it made no progress".to_string(),
+                }
+            }
+            Err(e) if has_overrides => {
+                warn!(
+                    "compaction via [compaction] override could not build a client ({e:#}); \
+                     using the primary model"
+                );
+                format!("it could not be set up ({e})")
+            }
+            Err(e) => return Err(e),
+        };
         let mut primary_llm = self.make_llm_client_from_config(&self.config).await?;
         let outcome = self.run_llm_compaction(target, &mut primary_llm).await;
         self.record_side_call_usage(&mut primary_llm).await;
@@ -1280,13 +1298,6 @@ goals, or habits the conversation does not state. When unsure, leave it out.
             if let Some(event_tx) = event_tx {
                 self.compaction_override_rescue_announced = true;
                 let override_model = compaction_config.llm.model.clone();
-                let why = match override_failure {
-                    Some(SummarizeFailure::Persistent(category)) => {
-                        format!("it was rejected ({category})")
-                    }
-                    Some(SummarizeFailure::Transient) => "it returned no summary".to_string(),
-                    None => "it made no progress".to_string(),
-                };
                 let _ = event_tx
                     .send(AgentEvent::SystemNotice {
                         category: "compaction".to_string(),

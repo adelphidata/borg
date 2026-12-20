@@ -3,6 +3,9 @@ use ratatui::style::Color;
 use std::io::Write;
 use std::sync::OnceLock;
 
+/// One color as the terminal reports it: red, green, blue.
+type Rgb = (u8, u8, u8);
+
 /// Cached terminal background RGB, queried once via OSC 11.
 static TERMINAL_BG: OnceLock<Option<(u8, u8, u8)>> = OnceLock::new();
 /// Cached terminal foreground RGB, queried once via OSC 10.
@@ -22,25 +25,54 @@ impl Drop for RawModeGuard {
 /// Must be called **before** entering the alternate screen, as some terminals
 /// don't respond to OSC queries inside the alt buffer.
 pub(super) fn query_terminal_bg() {
-    TERMINAL_BG.get_or_init(|| {
-        query_osc_color(b"\x1b]11;?\x07").or_else(|| {
-            // Fallback: try COLORFGBG env var (rxvt-family terminals)
-            if let Ok(val) = std::env::var("COLORFGBG") {
-                if let Some(bg_str) = val.rsplit(';').next() {
-                    if let Ok(bg_idx) = bg_str.trim().parse::<u8>() {
-                        let is_light = bg_idx == 7 || bg_idx >= 9;
-                        return Some(if is_light {
-                            (240, 240, 240)
-                        } else {
-                            (30, 30, 30)
-                        });
-                    }
-                }
-            }
-            None
-        })
-    });
-    TERMINAL_FG.get_or_init(|| query_osc_color(b"\x1b]10;?\x07"));
+    if TERMINAL_BG.get().is_some() && TERMINAL_FG.get().is_some() {
+        return;
+    }
+    let (bg, fg) = probe_default_colors();
+    TERMINAL_BG.get_or_init(|| bg.or_else(colorfgbg_background));
+    TERMINAL_FG.get_or_init(|| fg);
+}
+
+/// The background the `COLORFGBG` variable implies (rxvt-family terminals),
+/// for a terminal that did not answer OSC 11.
+fn colorfgbg_background() -> Option<(u8, u8, u8)> {
+    let val = std::env::var("COLORFGBG").ok()?;
+    let bg_idx = val.rsplit(';').next()?.trim().parse::<u8>().ok()?;
+    let is_light = bg_idx == 7 || bg_idx >= 9;
+    Some(if is_light {
+        (240, 240, 240)
+    } else {
+        (30, 30, 30)
+    })
+}
+
+/// OSC 11 (background), OSC 10 (foreground), then DA1 (`CSI c`).
+const DEFAULT_COLORS_QUERY: &[u8] = b"\x1b]11;?\x07\x1b]10;?\x07\x1b[c";
+
+/// Ask for both default colors in one round trip. Returns (background,
+/// foreground).
+///
+/// The two queries used to go out one after the other, each with its own
+/// deadline. A terminal that answers neither cost two full deadlines at
+/// every start, and a reply that came after its deadline was read by the
+/// input loop as typed text (`]11;rgb:…` in the composer). Every terminal
+/// answers DA1, and answers in the order asked, so the DA1 reply marks the
+/// end: what came before it is all there will be. A terminal with no
+/// OSC 10/11 costs one round trip, and one that is slow is waited for up to
+/// the two deadlines the serial probes had between them.
+fn probe_default_colors() -> (Option<Rgb>, Option<Rgb>) {
+    let deadline = super::constants::TERMINAL_COLOR_PROBE_TIMEOUT * 2;
+    let Some(reply) = query_terminal(
+        DEFAULT_COLORS_QUERY,
+        deadline,
+        super::tui_lifecycle::da1_reply_complete,
+    ) else {
+        return (None, None);
+    };
+    (
+        parse_osc_color_reply(&reply, 11),
+        parse_osc_color_reply(&reply, 10),
+    )
 }
 
 /// Cached terminal background color (None if not detected).
@@ -62,27 +94,20 @@ pub(super) fn is_light_terminal() -> bool {
     }
 }
 
-/// Send an OSC 10/11 query and parse the terminal's color response.
-#[cfg(unix)]
-fn query_osc_color(query: &[u8]) -> Option<(u8, u8, u8)> {
-    // An OSC reply ends in BEL (\x07) or ST (\x1b\\).
-    let reply = query_terminal(query, |bytes| {
-        bytes.contains(&0x07) || bytes.windows(2).any(|w| w == b"\x1b\\")
-    })?;
-    parse_osc_color_response(&reply)
-}
-
 /// Write `query` to the terminal and read its reply from stdin.
 ///
 /// Briefly enters raw mode, sends the query, reads raw bytes using `poll(2)`
-/// with a [`TERMINAL_COLOR_PROBE_TIMEOUT`] deadline — stopping as soon as
-/// `is_complete` says the reply is whole — then restores terminal state.
+/// until `timeout` has passed — stopping as soon as `is_complete` says the
+/// reply is whole — then restores terminal state.
 /// Returns `None` when nothing arrived before the deadline. Every byte read
 /// is consumed here and never reaches the input loop, so a probe must run
 /// before the TUI starts reading events.
 #[cfg(unix)]
-pub(super) fn query_terminal(query: &[u8], is_complete: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-    use super::constants::TERMINAL_COLOR_PROBE_TIMEOUT;
+pub(super) fn query_terminal(
+    query: &[u8],
+    timeout: std::time::Duration,
+    is_complete: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::io::AsRawFd;
 
@@ -100,9 +125,10 @@ pub(super) fn query_terminal(query: &[u8], is_complete: impl Fn(&[u8]) -> bool) 
     let _ = stdout.write_all(query);
     let _ = stdout.flush();
 
-    let mut buf = [0u8; 128];
+    // Two color replies and a DA1 reply with a long attribute list.
+    let mut buf = [0u8; 256];
     let mut total = 0usize;
-    let deadline = std::time::Instant::now() + TERMINAL_COLOR_PROBE_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
 
     let stdin = std::io::stdin();
     let fd = stdin.as_raw_fd();
@@ -148,23 +174,30 @@ pub(super) fn query_terminal(query: &[u8], is_complete: impl Fn(&[u8]) -> bool) 
 }
 
 #[cfg(not(unix))]
-fn query_osc_color(_query: &[u8]) -> Option<(u8, u8, u8)> {
-    None
-}
-
-#[cfg(not(unix))]
 pub(super) fn query_terminal(
     _query: &[u8],
+    _timeout: std::time::Duration,
     _is_complete: impl Fn(&[u8]) -> bool,
 ) -> Option<Vec<u8>> {
     None
 }
 
-/// Parse an OSC 10/11 response like `\x1b]11;rgb:1c1c/1c1c/1c1c\x07`
-fn parse_osc_color_response(data: &[u8]) -> Option<(u8, u8, u8)> {
-    let s = std::str::from_utf8(data).ok()?;
-    let rgb_start = s.find("rgb:")?;
-    let rgb_part = &s[rgb_start + 4..];
+/// Find and parse the reply to OSC `number` (10 = foreground, 11 =
+/// background) in `data`, like `\x1b]11;rgb:1c1c/1c1c/1c1c\x07`.
+///
+/// The reply is matched by its number: `data` holds the replies to several
+/// queries, and a reply to one must never be read as the answer to another.
+/// Bytes around it (the other replies, a key pressed during the probe) are
+/// skipped.
+fn parse_osc_color_reply(data: &[u8], number: u8) -> Option<(u8, u8, u8)> {
+    let lead = format!("\x1b]{number};rgb:");
+    let start = data
+        .windows(lead.len())
+        .position(|w| w == lead.as_bytes())?
+        + lead.len();
+    let rgb_part = std::str::from_utf8(&data[start..])
+        .or_else(|e| std::str::from_utf8(&data[start..start + e.valid_up_to()]))
+        .ok()?;
     // Isolate the color value before any terminator
     let rgb_end = rgb_part.find(['\x07', '\x1b'])?;
     let rgb_value = &rgb_part[..rgb_end];
@@ -273,28 +306,79 @@ fn color_dist(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> u32 {
     dr * dr + dg * dg + db * db
 }
 
+/// The user-message tint for a terminal background: a subtle blend toward
+/// black on a light background, toward white on a dark one.
+fn tint_rgb((bg_r, bg_g, bg_b): (u8, u8, u8)) -> (u8, u8, u8) {
+    let is_light = luminance(bg_r, bg_g, bg_b) > 128.0;
+    let (fg, alpha) = if is_light { (0u8, 0.04) } else { (255u8, 0.12) };
+    (
+        blend_channel(fg, bg_r, alpha),
+        blend_channel(fg, bg_g, alpha),
+        blend_channel(fg, bg_b, alpha),
+    )
+}
+
 /// Compute the user message background color.
 /// Blends a subtle tint onto the detected terminal background.
 pub(super) fn user_message_bg() -> Option<Color> {
-    let (bg_r, bg_g, bg_b) = *TERMINAL_BG.get()?.as_ref()?;
-    let is_light = luminance(bg_r, bg_g, bg_b) > 128.0;
+    let (r, g, b) = tint_rgb(*TERMINAL_BG.get()?.as_ref()?);
+    best_color(r, g, b)
+}
 
-    let (fg_r, fg_g, fg_b, alpha) = if is_light {
-        (0u8, 0u8, 0u8, 0.04)
+/// The least luminance gap, on the 0-255 scale, at which text on the tint
+/// still reads. Below it the detected foreground is not used.
+const MIN_TINT_CONTRAST: f64 = 96.0;
+
+/// The text color to draw on `tint`: the terminal's own foreground when it
+/// reads on the tint, else black or white, whichever is further from it.
+fn readable_on(tint: (u8, u8, u8), fg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let tint_lum = luminance(tint.0, tint.1, tint.2);
+    if (luminance(fg.0, fg.1, fg.2) - tint_lum).abs() >= MIN_TINT_CONTRAST {
+        fg
+    } else if tint_lum > 128.0 {
+        (0, 0, 0)
     } else {
-        (255u8, 255u8, 255u8, 0.12)
-    };
+        (255, 255, 255)
+    }
+}
 
-    let r = blend_channel(fg_r, bg_r, alpha);
-    let g = blend_channel(fg_g, bg_g, alpha);
-    let b = blend_channel(fg_b, bg_b, alpha);
-
+/// The text color that goes with [`user_message_bg`].
+///
+/// The tint is computed once, from the colors the terminal reported at
+/// start. A cell with only a background set takes whatever the terminal's
+/// default foreground is when it is drawn, so a terminal that changes its
+/// theme afterwards (the system switches to light or dark) puts its new
+/// foreground on the old tint: dark text on a dark fill. A tinted cell
+/// therefore names its foreground too, the one that was detected with the
+/// background. `None` when either color is unknown, as the tint is.
+pub(super) fn user_message_fg() -> Option<Color> {
+    let tint = tint_rgb(*TERMINAL_BG.get()?.as_ref()?);
+    let fg = default_fg()?;
+    let (r, g, b) = readable_on(tint, fg);
     best_color(r, g, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec: text on the tint must read. The terminal's own foreground is
+    /// kept when it does; one that is too close to the tint (a palette that
+    /// was reported wrong, or half changed) gives way to black or white.
+    #[test]
+    fn the_color_paired_with_a_tint_reads_on_it() {
+        let dark = tint_rgb((30, 30, 30));
+        let light = tint_rgb((250, 250, 250));
+        assert!(luminance(dark.0, dark.1, dark.2) < 128.0);
+        assert!(luminance(light.0, light.1, light.2) > 128.0);
+
+        // An ordinary pair is kept as the terminal reported it.
+        assert_eq!(readable_on(dark, (204, 204, 204)), (204, 204, 204));
+        assert_eq!(readable_on(light, (40, 40, 40)), (40, 40, 40));
+        // Too close to the fill: the far end of the scale is used.
+        assert_eq!(readable_on(dark, (60, 60, 60)), (255, 255, 255));
+        assert_eq!(readable_on(light, (230, 230, 230)), (0, 0, 0));
+    }
 
     #[test]
     fn parse_osc11_handles_all_digit_widths_and_both_terminators() {
@@ -311,7 +395,7 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(
-                parse_osc_color_response(input),
+                parse_osc_color_reply(input, 11),
                 Some(*expected),
                 "input: {:?}",
                 std::str::from_utf8(input).unwrap_or("<bytes>")
@@ -323,9 +407,51 @@ mod tests {
     fn parse_osc11_malformed_returns_none() {
         // Garbage, truncated (missing third component), and empty inputs must
         // not be silently coerced to a color.
-        assert_eq!(parse_osc_color_response(b"garbage"), None);
-        assert_eq!(parse_osc_color_response(b"\x1b]11;rgb:ff/00\x07"), None);
-        assert_eq!(parse_osc_color_response(b""), None);
+        assert_eq!(parse_osc_color_reply(b"garbage", 11), None);
+        assert_eq!(parse_osc_color_reply(b"\x1b]11;rgb:ff/00\x07", 11), None);
+        assert_eq!(parse_osc_color_reply(b"", 11), None);
+    }
+
+    /// Spec: one read holds the replies to both queries and the DA1 reply
+    /// that ends them. Each color is taken from the reply with its own
+    /// number, in whatever order and with whatever else arrived.
+    #[test]
+    fn each_color_is_read_from_the_reply_with_its_own_number() {
+        let both = b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07\x1b]10;rgb:c0c0/c0c0/c0c0\x1b\\\x1b[?62;22c";
+        assert_eq!(parse_osc_color_reply(both, 11), Some((0x1c, 0x1c, 0x1c)));
+        assert_eq!(parse_osc_color_reply(both, 10), Some((0xc0, 0xc0, 0xc0)));
+
+        // Only the background came: it is not the foreground too.
+        let bg_only = b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[?1;2c";
+        assert_eq!(parse_osc_color_reply(bg_only, 11), Some((0xff, 0xff, 0xff)));
+        assert_eq!(parse_osc_color_reply(bg_only, 10), None);
+
+        // A terminal with no color replies answers DA1 alone.
+        assert_eq!(parse_osc_color_reply(b"\x1b[?1;2c", 11), None);
+        // A key pressed during the probe, bytes that are not UTF-8.
+        let noisy = b"q\xff\x1b]10;rgb:0/0/0\x07\xfe\x1b[?6c";
+        assert_eq!(parse_osc_color_reply(noisy, 10), Some((0, 0, 0)));
+    }
+
+    /// Spec: the probe ends at the DA1 reply, so a terminal that has no
+    /// color replies does not cost the deadline, and it does not end before
+    /// it, so a color reply is never left for the input loop to read as
+    /// typed text.
+    #[test]
+    fn the_color_probe_reads_up_to_the_da1_reply() {
+        use super::super::tui_lifecycle::da1_reply_complete;
+        assert!(
+            DEFAULT_COLORS_QUERY.ends_with(b"\x1b[c"),
+            "DA1 is asked last"
+        );
+        assert!(da1_reply_complete(b"\x1b[?1;2c"), "no color replies at all");
+        assert!(!da1_reply_complete(b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07"));
+        assert!(!da1_reply_complete(
+            b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07\x1b]10;rgb:c0c0/c0c0/c0c0\x07"
+        ));
+        assert!(da1_reply_complete(
+            b"\x1b]11;rgb:1c1c/1c1c/1c1c\x07\x1b]10;rgb:c0c0/c0c0/c0c0\x07\x1b[?62;22c"
+        ));
     }
 
     #[test]

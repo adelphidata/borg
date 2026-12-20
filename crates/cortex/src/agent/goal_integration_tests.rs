@@ -80,6 +80,7 @@ async fn agent_with_db(db: Option<Database>) -> Agent {
         compaction_strikes: super::prompt_assembly::CompactionStrikes::new(),
         compaction_outage: None,
         compaction_override_rescue_announced: false,
+        llm_http: std::sync::OnceLock::new(),
         stream_health: super::stream_handler::StreamHealth::new(),
         prompt_cache_scope: None,
     }

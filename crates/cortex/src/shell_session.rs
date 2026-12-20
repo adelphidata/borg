@@ -57,6 +57,19 @@ const KILL_POLL: Duration = Duration::from_millis(10);
 /// workflow never reaches this.
 pub const MAX_SESSIONS: usize = 16;
 
+/// A session's stdin and whether a write to it was cut.
+struct StdinSlot {
+    /// `None` once stdin has been taken/closed.
+    pipe: Option<ChildStdin>,
+    /// A write did not finish, so the pipe can hold the first part of a
+    /// line. The next write would be joined to it and run as one command
+    /// (`rm -rf /tmp/build/ca` + `echo ok`), so no more input is taken.
+    cut: bool,
+}
+
+/// How long one `write_stdin` may wait for the session to take its input.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Most sessions one owner (conversation) keeps alive at once. The registry
 /// is process-global, so without this one chatty conversation could fill
 /// every slot of [`MAX_SESSIONS`] and lock every other channel out of the
@@ -176,8 +189,7 @@ struct Session {
     pid: Option<u32>,
     /// Child stdin, behind an async mutex so `write_stdin` can `.await` the
     /// write without holding the registry's std mutex across an await point.
-    /// `None` once stdin has been taken/closed.
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    stdin: Arc<AsyncMutex<StdinSlot>>,
     /// Unread stdout+stderr. Appended by the drain task; drained by `poll`.
     output: Arc<Mutex<SessionOutput>>,
     /// Subprocess-registry guard. Marked `killed` on `kill`; its `Drop` marks
@@ -302,7 +314,10 @@ impl ShellSessionRegistry {
             Session {
                 child,
                 pid,
-                stdin: Arc::new(AsyncMutex::new(stdin)),
+                stdin: Arc::new(AsyncMutex::new(StdinSlot {
+                    pipe: stdin,
+                    cut: false,
+                })),
                 output,
                 guard,
                 drain,
@@ -345,19 +360,50 @@ impl ShellSessionRegistry {
 
     /// Write `data` to the session's stdin and flush. Errors if the session is
     /// unknown, owned by a different conversation, or its stdin has closed.
+    ///
+    /// A program that does not read its stdin leaves the pipe full, and a
+    /// write larger than the pipe then never returns. `run_shell` has no
+    /// per-call deadline of its own, so the write is bounded here: after
+    /// [`STDIN_WRITE_TIMEOUT`] it is given up, and the error says that some
+    /// of the input may have arrived. The wait for the lock is inside the
+    /// bound too, so a second write behind a stuck one does not hang either.
+    ///
+    /// After a write that did not finish, the session takes no more input
+    /// (see [`StdinSlot::cut`]); it can still be polled and killed.
     pub async fn write_stdin(&self, id: &str, data: &str, caller: Option<&str>) -> Result<()> {
         let stdin = {
             let mut inner = self.lock();
             Self::get_owned(&mut inner, id, caller)?.stdin.clone()
         };
-        let mut guard = stdin.lock().await;
-        match guard.as_mut() {
-            Some(si) => {
-                si.write_all(data.as_bytes()).await?;
-                si.flush().await?;
-                Ok(())
+        let write = async {
+            let mut slot = stdin.lock().await;
+            let StdinSlot { pipe, cut } = &mut *slot;
+            if *cut {
+                return Err(anyhow!(
+                    "shell session {id} takes no more input: an earlier write was cut, and \
+                     new input would be joined to the part that arrived. Kill the session \
+                     and start a new one."
+                ));
             }
-            None => Err(anyhow!("shell session {id} stdin is closed")),
+            let Some(si) = pipe.as_mut() else {
+                return Err(anyhow!("shell session {id} stdin is closed"));
+            };
+            // Set for the time of the write: a write that is dropped at the
+            // deadline, or that fails part way, leaves it set.
+            *cut = true;
+            si.write_all(data.as_bytes()).await?;
+            si.flush().await?;
+            *cut = false;
+            Ok(())
+        };
+        match tokio::time::timeout(STDIN_WRITE_TIMEOUT, write).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "shell session {id} is not reading its stdin: gave up after {}s, \
+                 and part of the input may have been written. It takes no more input. \
+                 Poll it for its output, then kill it.",
+                STDIN_WRITE_TIMEOUT.as_secs()
+            )),
         }
     }
 
@@ -1178,6 +1224,58 @@ mod tests {
         );
 
         reg.kill(&id, None).await.expect("kill");
+    }
+
+    /// A session that never reads its stdin fills the pipe. The write used
+    /// to wait for ever, with the turn and the stdin lock held; it now ends
+    /// with an error that says what happened. The pipe then holds the first
+    /// part of the input, so a later write is refused at once: it would be
+    /// joined to that part. The session can still be killed.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_write_to_a_session_that_does_not_read_is_given_up() {
+        let reg = ShellSessionRegistry::new();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::util::process_tree::spawn_in_own_group(&mut cmd);
+        let id = reg
+            .register(cmd.spawn().expect("spawn sleep"), None, TEST_CAP, None)
+            .expect("register");
+
+        // Far more than a pipe holds (64 KiB on Linux, 16-64 KiB on macOS).
+        let big = "x".repeat(1024 * 1024);
+        let err = reg
+            .write_stdin(&id, &big, None)
+            .await
+            .expect_err("the pipe fills and nothing reads it");
+        let text = err.to_string();
+        assert!(text.contains("not reading its stdin"), "{text}");
+        assert!(
+            text.contains("part of the input may have been written"),
+            "{text}"
+        );
+
+        // A short write would fit in no time if the lock were free and the
+        // pipe empty. It is refused because of the cut, not after a wait.
+        let before = tokio::time::Instant::now();
+        let refused = reg
+            .write_stdin(&id, "echo ok\n", None)
+            .await
+            .expect_err("no input after a cut write");
+        assert!(
+            refused.to_string().contains("takes no more input"),
+            "{refused}"
+        );
+        assert!(
+            before.elapsed() < STDIN_WRITE_TIMEOUT,
+            "the refusal does not wait for the lock or the pipe"
+        );
+        reg.kill(&id, None).await.expect("kill after a stuck write");
+        assert!(!reg.contains(&id));
     }
 
     #[tokio::test]

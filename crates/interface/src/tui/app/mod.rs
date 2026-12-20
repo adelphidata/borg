@@ -1057,6 +1057,11 @@ impl<'a> App<'a> {
     /// Popups consume the paste exclusively — either into their text-input
     /// buffer or as a no-op when no input field is active. Paste never leaks
     /// to the composer while any popup is open, regardless of `AppState`.
+    ///
+    /// Otherwise a paste goes where typed keys go in that state, as text
+    /// only: to the open question's notes field, or to the message being
+    /// written. It never answers a question, and it is never dropped where
+    /// typing would have been kept.
     pub fn handle_paste(&mut self, text: String) -> AppAction {
         // Popups get absolute first priority across ALL states.
         // A popup can be visible during Streaming if drain_queued_if_idle
@@ -1064,8 +1069,12 @@ impl<'a> App<'a> {
         if self.dispatch_paste_to_popup(&text) {
             return AppAction::Continue;
         }
+        // An open question takes every key, so it takes the paste too.
+        if self.bottom_pane.handle_paste(&text) {
+            return AppAction::Continue;
+        }
 
-        match self.state {
+        match &mut self.state {
             AppState::Idle => {
                 self.composer.handle_paste(&text);
                 // Update popup filters (same as after handle_key)
@@ -1078,9 +1087,26 @@ impl<'a> App<'a> {
                 }
                 AppAction::Continue
             }
-            _ => {
-                // While streaming, queue the pasted text
-                self.pending_steers.push_back(text);
+            // Typed keys go to the composer while a turn runs, so the
+            // message can be written ahead. So does a paste.
+            AppState::Streaming { .. } => {
+                self.composer.handle_paste(&text);
+                AppAction::Continue
+            }
+            // A letter that is not an answer starts a message while an
+            // approval is open, and a paste is never an answer. An answer
+            // key that has not settled yet was the start of that message
+            // (the rule for a second letter), so it goes in first.
+            AppState::AwaitingApproval { choice, .. } => {
+                if let Some(pressed) = choice.take() {
+                    self.composer.handle_paste(&pressed.key.to_string());
+                }
+                self.composer.handle_paste(&text);
+                AppAction::Continue
+            }
+            // Plan review, the pager and the uninstall question take keys
+            // as commands and have no text field.
+            AppState::PlanReview | AppState::TranscriptPager | AppState::ConfirmingUninstall => {
                 AppAction::Continue
             }
         }

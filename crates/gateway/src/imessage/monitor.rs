@@ -134,7 +134,7 @@ async fn monitor_loop(
 
                             match decision {
                                 InboundDecision::Dispatch { sender_id, text, channel_id } => {
-                                    info!("iMessage from {sender_id}: {}", &text[..text.len().min(50)]);
+                                    info!("iMessage from {sender_id}: {}", log_preview(&text));
 
                                     // Reading + base64-encoding attachments can take tens of ms
                                     // for a 10 MB image; offload to the blocking pool so the
@@ -257,6 +257,15 @@ async fn monitor_loop(
     }
 
     Ok(())
+}
+
+/// How much of an inbound message the log line shows.
+const LOG_PREVIEW_BYTES: usize = 50;
+
+/// The start of `text` for a log line, cut between characters: a message is
+/// rarely ASCII, and a cut inside an emoji would panic the monitor loop.
+fn log_preview(text: &str) -> &str {
+    &text[..cortex::util::truncate::floor_char_boundary(text, LOG_PREVIEW_BYTES)]
 }
 
 /// Evaluate a message through all decision gates.
@@ -657,6 +666,16 @@ async fn save_last_rowid(state_path: &std::path::Path, rowid: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Messages carry emoji and non-Latin text. The preview stops before a
+    /// character the limit would split, and leaves a short message whole.
+    #[test]
+    fn log_preview_never_splits_a_character() {
+        // 48 ASCII bytes, then a four-byte emoji that straddles byte 50.
+        let long = format!("{}\u{1F600} and more", "a".repeat(48));
+        assert_eq!(log_preview(&long), "a".repeat(48));
+        assert_eq!(log_preview("\u{4F60}\u{597D}"), "\u{4F60}\u{597D}");
+    }
 
     #[tokio::test]
     async fn load_last_rowid_missing_file() {

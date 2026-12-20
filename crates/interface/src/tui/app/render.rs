@@ -750,6 +750,17 @@ impl<'a> App<'a> {
         let min_tail = if available_tail >= 3 { 3 } else { 1 };
         let tail = pending.min(max_tail).max(min_tail);
         let total = chrome.saturating_add(tail);
+        // A question from Borg is drawn up from the bottom of the composer,
+        // over whatever is above it, and is cut at the top of the viewport.
+        // It is answered from what is on screen, so the viewport grows to
+        // the rows the picker asks for, plus the footer below the composer.
+        let shown_footer = if terminal_size.width < 56 { 0 } else { footer };
+        let total = if self.bottom_pane.is_active() {
+            let picker = self.bottom_pane.desired_height(terminal_size.width);
+            total.max(picker.saturating_add(shown_footer))
+        } else {
+            total
+        };
         total.min(terminal_size.height)
     }
 

@@ -550,6 +550,8 @@ pub struct Agent {
     /// failed and the primary model summarized instead; one notice per
     /// session is enough.
     pub(super) compaction_override_rescue_announced: bool,
+    /// See [`Agent::llm_http_client`].
+    pub(super) llm_http: std::sync::OnceLock<reqwest::Client>,
     /// Cross-turn stale-stream circuit breaker: counts consecutive streams
     /// killed as stale/timed out with nothing usable received, and
     /// short-circuits turns once tripped. See
@@ -720,6 +722,7 @@ impl Agent {
             // them and the cooldown would never elapse.
             compaction_outage: prompt_assembly::load_compaction_outage(),
             compaction_override_rescue_announced: false,
+            llm_http: std::sync::OnceLock::new(),
             stream_health: stream_handler::StreamHealth::new(),
             prompt_cache_scope: None,
         }
@@ -942,14 +945,32 @@ impl Agent {
             .on_memory_written("global", crate::constants::IDENTITY_FILE);
     }
 
+    /// The HTTP client behind every `LlmClient` this agent builds. The loop
+    /// builds an `LlmClient` for each request, and compaction and auxiliary
+    /// calls build their own; each used to open a new connection pool, so
+    /// every request paid a DNS lookup and a TCP and TLS handshake. Built on
+    /// first use and then shared: the second request of a turn reuses the
+    /// first one's connection.
+    ///
+    /// Owned by the agent, not the process: a pooled connection belongs to
+    /// the runtime that opened it, and an agent lives on one runtime.
+    fn llm_http_client(&self) -> Result<reqwest::Client> {
+        if let Some(client) = self.llm_http.get() {
+            return Ok(client.clone());
+        }
+        let client = crate::llm::credentialed_http_client()?;
+        Ok(self.llm_http.get_or_init(|| client).clone())
+    }
+
     async fn make_llm_client_from_config(&self, config: &Config) -> Result<LlmClient> {
         // Every client this agent builds — main loop, compaction, aux —
         // carries the session-scoped cache/routing key. Background calls
         // without it route independently of the conversation they serve
         // (no provider stickiness, no shard-stable auto-caching).
+        let http = Some(self.llm_http_client()?);
         let mut client = match self.llm_role {
-            LlmRole::Primary => LlmClient::new(config).await?,
-            LlmRole::Auxiliary => LlmClient::for_auxiliary(config).await?,
+            LlmRole::Primary => LlmClient::new_with_http(config, http).await?,
+            LlmRole::Auxiliary => LlmClient::for_auxiliary_with_http(config, http).await?,
         }
         .with_prompt_cache_key(self.prompt_cache_key());
         if let Some(ref sink) = self.cost_event_sink {

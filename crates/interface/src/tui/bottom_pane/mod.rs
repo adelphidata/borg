@@ -52,6 +52,11 @@ pub(crate) trait BottomPaneView {
     /// requests a redraw after this call.
     fn handle_key_event(&mut self, key: KeyEvent);
 
+    /// Take a bracketed paste while the view is active. A paste is text for
+    /// a field, never a choice: the default ignores it, so pasted characters
+    /// cannot move a selection or submit the view.
+    fn handle_paste(&mut self, _text: &str) {}
+
     /// `true` once the view has finished and the host should drop it. The
     /// host checks this after every input dispatch.
     fn is_complete(&self) -> bool {
@@ -122,6 +127,16 @@ impl BottomPane {
         if view.is_complete() {
             self.view = None;
         }
+        true
+    }
+
+    /// Route a bracketed paste to the active view. Returns `true` if a view
+    /// was present (so the caller should NOT forward to the composer).
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        let Some(view) = self.view.as_mut() else {
+            return false;
+        };
+        view.handle_paste(text);
         true
     }
 

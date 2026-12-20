@@ -86,13 +86,22 @@ impl ApnsClient {
 /// isn't secret per se, but it's enough to push to that device, so we
 /// avoid spreading it across log files.
 fn redact_token(t: &str) -> &str {
-    &t[..t.len().min(8)]
+    &t[..cortex::util::truncate::floor_char_boundary(t, 8)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A device token comes from a client. One that is not the expected hex
+    /// must not panic the push path when it is logged.
+    #[test]
+    fn redact_token_cuts_between_characters() {
+        assert_eq!(redact_token("0123456789abcdef"), "01234567");
+        assert_eq!(redact_token("abcdef\u{00E9}\u{00E9}"), "abcdef\u{00E9}");
+        assert_eq!(redact_token("ab"), "ab");
+    }
 
     fn complete_config() -> ApnsConfig {
         ApnsConfig {

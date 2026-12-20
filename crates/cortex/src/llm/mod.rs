@@ -1394,6 +1394,37 @@ fn default_endpoint(provider: Provider, cfg: &LlmConfig) -> Option<String> {
     }
 }
 
+/// The HTTP client LLM requests go through.
+///
+/// Credential-bearing: it refuses cross-host redirects, so provider API-key
+/// headers and OAuth bodies cannot leak to a redirect target. That policy is
+/// why this is not [`crate::http::shared`]. `connect_timeout` bounds only the
+/// TCP/TLS handshake: without it a host that blackholes SYNs consumes the
+/// whole request timeout, which is sized for a model that may think for
+/// minutes.
+///
+/// Nothing here depends on the provider or the model, so one client serves
+/// every request of an agent and its pool keeps their connections.
+///
+/// A kept connection has no handshake, so `connect_timeout` does not see one
+/// that died while it was idle (a VPN that went down). The HTTP client's own
+/// TCP keepalive finds it in about a minute. On HTTP/2 a ping while a
+/// request is open finds it sooner; without one the request waits out the
+/// whole request timeout.
+pub(crate) fn credentialed_http_client() -> Result<Client> {
+    Client::builder()
+        .redirect(cross_host_safe_redirect_policy())
+        .connect_timeout(blackhole::CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(POOLED_KEEPALIVE_INTERVAL)
+        .http2_keep_alive_timeout(blackhole::CONNECT_TIMEOUT)
+        .build()
+        .context("build credentialed LLM http client")
+}
+
+/// How long an HTTP/2 connection with an open request may be silent before
+/// it is pinged.
+const POOLED_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 impl LlmClient {
     /// Effective API URL: config override → provider default, with provider-
     /// specific normalization (e.g. Gemini base-URL suffix correction).
@@ -1432,6 +1463,14 @@ impl LlmClient {
 
     /// Create a new LLM client from config (resolves provider and API keys).
     pub async fn new(config: &Config) -> Result<Self> {
+        Self::new_with_http(config, None).await
+    }
+
+    /// [`Self::new`] on an HTTP client the caller already has. A client owns
+    /// its connection pool, so a caller that makes many requests (the agent
+    /// loop builds one `LlmClient` per request) passes the same one each time
+    /// and keeps its connections and TLS sessions. `None` builds a fresh one.
+    pub async fn new_with_http(config: &Config, http: Option<Client>) -> Result<Self> {
         let (provider, keys) = config.resolve_api_keys()?;
         // Air-gap policy: when `providers.outbound_allowed = false` we refuse
         // any non-Local provider before constructing the client so no HTTP
@@ -1509,16 +1548,10 @@ impl LlmClient {
         }
 
         let debug_logging = config.debug.llm_logging;
-        // Credential-bearing client: refuse cross-host redirects so provider
-        // API-key headers / OAuth bodies can't leak to a redirect target.
-        // `connect_timeout` bounds only the TCP/TLS handshake — without it a
-        // host that blackholes SYNs consumes the whole request timeout, which
-        // is sized for a model that may think for minutes.
-        let client = Client::builder()
-            .redirect(cross_host_safe_redirect_policy())
-            .connect_timeout(blackhole::CONNECT_TIMEOUT)
-            .build()
-            .context("build credentialed LLM http client")?;
+        let client = match http {
+            Some(client) => client,
+            None => credentialed_http_client()?,
+        };
         let mut keys_remaining = keys.clone();
         let api_key = keys_remaining.remove(0);
 
@@ -1624,17 +1657,23 @@ impl LlmClient {
     /// Both fall-throughs are silent — auxiliary failover must never block
     /// the daemon at boot.
     pub async fn for_auxiliary(config: &Config) -> Result<Self> {
+        Self::for_auxiliary_with_http(config, None).await
+    }
+
+    /// [`Self::for_auxiliary`] on an HTTP client the caller already has; see
+    /// [`Self::new_with_http`].
+    pub async fn for_auxiliary_with_http(config: &Config, http: Option<Client>) -> Result<Self> {
         // Set on the wrapper, not inside, because the body has four
-        // `Self::new(config)` fall-through paths — tagging each one is exactly
-        // the kind of thing a later edit silently forgets.
-        let mut client = Self::for_auxiliary_inner(config).await?;
+        // `Self::new_with_http` fall-through paths — tagging each one is
+        // exactly the kind of thing a later edit silently forgets.
+        let mut client = Self::for_auxiliary_inner(config, http).await?;
         client.aux_concurrency = Some(config.llm.aux_max_concurrent);
         Ok(client)
     }
 
-    async fn for_auxiliary_inner(config: &Config) -> Result<Self> {
+    async fn for_auxiliary_inner(config: &Config, http: Option<Client>) -> Result<Self> {
         let Some(aux) = config.llm.aux.as_ref() else {
-            return Self::new(config).await;
+            return Self::new_with_http(config, http).await;
         };
 
         // Resolve provider: explicit aux override → primary's provider.
@@ -1644,7 +1683,7 @@ impl LlmClient {
             // is also unset). Fall through so the existing primary-path
             // error surfaces a coherent message rather than us inventing
             // one here.
-            return Self::new(config).await;
+            return Self::new_with_http(config, http).await;
         };
 
         // Resolve the `"auto"` sentinel via the hardcoded provider→model
@@ -1653,7 +1692,7 @@ impl LlmClient {
         let resolved_model = if aux.model_is_auto() {
             match aux_model_picker::pick_aux_model(&provider_str) {
                 Some(m) => m.to_string(),
-                None => return Self::new(config).await,
+                None => return Self::new_with_http(config, http).await,
             }
         } else {
             aux.model.clone()
@@ -1750,7 +1789,7 @@ impl LlmClient {
 
         let mut synthetic_config = config.clone();
         synthetic_config.llm = synthetic;
-        Self::new(&synthetic_config).await
+        Self::new_with_http(&synthetic_config, http).await
     }
 
     /// Attach a stable prompt cache key (typically the session id) so that

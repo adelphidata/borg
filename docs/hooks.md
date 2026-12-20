@@ -83,6 +83,25 @@ Code one. The `$1` copy carries only `name` and `is_error`.
 }
 ```
 
+### A patch sent through the shell
+
+The model can send a patch as a shell command (`apply_patch <<'EOF' … EOF`
+through `run_shell`). Borg applies it through the patch path, so the hooks see
+it under both names: first as `run_shell` with the command, then as
+`apply_patch` with `{"patch": …}`, and the same pair after it ran. A block
+under either name stops the patch. A hook with no matcher therefore fires
+twice for such a call.
+
+The paths in such a patch are relative to the directory the command runs in.
+The `apply_patch` form therefore also has `workdir` (the `workdir` of the
+shell call) and `cd` (the directory of a leading `cd <dir> &&`), each only
+when the call has it. A hook that judges paths must apply both: `cd protected
+&& apply_patch …` edits files in `protected/`.
+
+A rewrite of the `apply_patch` form cannot be put back into the command. Unless
+the rewrite is the same as the input, the call is refused, and the model is told to send the patch with the
+`apply_patch` tool, where the rewrite applies.
+
 ## Rewriting a tool call (`PreToolUse`)
 
 A `PreToolUse` hook can change the arguments instead of blocking the call.

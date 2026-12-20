@@ -502,7 +502,9 @@ fn push_bind_if_exists(args: &mut Vec<String>, flag: &str, path: &str) {
 /// work that never landed on the host. Creating the directory keeps the grant
 /// real; if that fails we warn and drop the entry rather than let bwrap refuse
 /// the entire invocation over one stale config line.
-fn push_write_bind(args: &mut Vec<String>, path: &str) {
+///
+/// Returns whether the grant was bound.
+fn push_write_bind(args: &mut Vec<String>, path: &str) -> bool {
     let p = Path::new(path);
     if !p.exists() {
         if let Err(e) = std::fs::create_dir_all(p) {
@@ -512,10 +514,70 @@ fn push_write_bind(args: &mut Vec<String>, path: &str) {
                 "sandbox: dropping write grant — path is absent and could not be created; \
                  writes there will not persist"
             );
-            return;
+            return false;
         }
     }
     push_bind(args, "--bind", path);
+    true
+}
+
+/// The directories to pin so that no mask can be moved out from under its
+/// name: every directory that lies strictly between a write grant and a mask
+/// below it.
+///
+/// A mask sits on one path. Inside a write grant the command can rename any
+/// directory that is not itself a mount point, so with the grant on `~` and a
+/// mask on `~/.config/gh`, `mv ~/.config ~/c2` succeeds on the host. The
+/// mask stays with the moved directory for that run, but the next run looks
+/// for `~/.config/gh`, finds nothing to hide, and `~/c2/gh` is plain content
+/// of the grant. A directory that is a mount point cannot be renamed
+/// (`EBUSY`), and a mask already is one; binding each directory in between
+/// onto itself makes the whole chain immovable. This is what the Seatbelt
+/// backend's rename guards do on macOS.
+///
+/// `masks` are mount points as the masks use them (real locations and alias
+/// names), so a pin is found under whichever name the grant has inside the
+/// sandbox. A mask on a path that is absent is not emitted and pins nothing.
+/// A directory at or below a `deny_write` mount point is read-only there
+/// and needs no pin.
+///
+/// The result is ordered parents first. A bind covers what was mounted below
+/// it, so a pin must come after the pins above it; for the same reason the
+/// caller emits every pin after the write grants and before the first mask.
+///
+/// The cost: a pinned directory is its own mount, so the command cannot
+/// rename or remove that directory, and a `rename(2)` of a file across its
+/// edge fails with `EXDEV` (`mv` falls back to a copy).
+fn rename_pins(write_binds: &[String], masks: &[&String], deny_write: &[String]) -> Vec<String> {
+    let mut pins: Vec<&Path> = Vec::new();
+    for mask in masks {
+        let mask = Path::new(mask.as_str());
+        if mounted_kind(mask).is_err_and(|e| path_is_absent(&e)) {
+            continue;
+        }
+        for grant in write_binds {
+            let grant = Path::new(grant);
+            if mask == grant || !mask.starts_with(grant) {
+                continue;
+            }
+            for dir in mask.ancestors().skip(1) {
+                if dir == grant {
+                    break;
+                }
+                let read_only = deny_write.iter().any(|d| dir.starts_with(d));
+                // Only a real directory can be a bind destination: bwrap
+                // refuses a link, and nothing else lies above a mask.
+                let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
+                if !read_only && is_dir && !pins.contains(&dir) {
+                    pins.push(dir);
+                }
+            }
+        }
+    }
+    pins.sort_by_key(|dir| (dir.components().count(), dir.to_path_buf()));
+    pins.iter()
+        .filter_map(|dir| dir.to_str().map(str::to_string))
+        .collect()
 }
 
 /// Make `path` unreadable inside the sandbox by overlaying it: an empty tmpfs
@@ -810,6 +872,7 @@ pub fn build_bwrap_args_probed(
         push_bind_if_exists(&mut args, "--ro-bind", &mount);
     }
 
+    let mut write_binds: Vec<String> = Vec::new();
     for path in &policy.fs_write {
         // Component-wise, not string, prefix: a deny of `/home/u/.borg` must
         // not swallow a sibling grant like `/home/u/.borg-tools`. By the
@@ -824,7 +887,9 @@ pub fn build_bwrap_args_probed(
         if !denied {
             let mount = grant_mount_point(path, &roots);
             note_alias(&mut aliases, &mount);
-            push_write_bind(&mut args, &mount);
+            if push_write_bind(&mut args, &mount) {
+                write_binds.push(mount);
+            }
         }
     }
 
@@ -839,6 +904,27 @@ pub fn build_bwrap_args_probed(
     // holds whichever name a grant gave the content inside the sandbox.
     let deny_read = deny_mount_points(&policy.deny_read, &aliases);
     let deny_write = deny_mount_points(&policy.deny_write, &aliases);
+    // The well-known sensitive home directories, masked below whether or
+    // not the policy names them.
+    let sensitive: Vec<String> = dirs::home_dir().map_or_else(Vec::new, |home| {
+        let paths: Vec<String> = crate::constants::SENSITIVE_HOME_PATHS
+            .iter()
+            .map(|sensitive| format!("{}/{sensitive}", home.to_string_lossy()))
+            .collect();
+        deny_mount_points(&paths, &aliases)
+    });
+
+    // Pin the directories between each write grant and each mask below it.
+    // After every grant bind, which would cover a pin; before every mask,
+    // which a pin would cover.
+    let masks: Vec<&String> = deny_read
+        .iter()
+        .chain(&deny_write)
+        .chain(&sensitive)
+        .collect();
+    for pin in rename_pins(&write_binds, &masks, &deny_write) {
+        push_bind(&mut args, "--bind", &pin);
+    }
 
     // A write-denied directory with read-denied children (the data dir) is
     // bound as a view without them; any other is bound read-only as it is.
@@ -878,14 +964,8 @@ pub fn build_bwrap_args_probed(
     // Defense-in-depth backstop: hide the well-known sensitive home directories
     // even if they were not explicitly in deny_read, matching the Seatbelt
     // backend's SENSITIVE_HOME_PATHS behavior.
-    if let Some(home) = dirs::home_dir() {
-        let sensitive: Vec<String> = crate::constants::SENSITIVE_HOME_PATHS
-            .iter()
-            .map(|sensitive| format!("{}/{sensitive}", home.to_string_lossy()))
-            .collect();
-        for path in deny_mount_points(&sensitive, &aliases) {
-            hide_path(&mut args, &path);
-        }
+    for path in &sensitive {
+        hide_path(&mut args, path);
     }
 
     // WSL interop: the sockets under `/run/WSL` let a process start Windows
@@ -1668,6 +1748,194 @@ mod tests {
     #[cfg(unix)]
     fn path_string(path: &Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    /// Position of `flag a b` in the argument list.
+    #[cfg(unix)]
+    fn position_of(args: &[String], flag: &str, a: &str, b: &str) -> Option<usize> {
+        args.windows(3)
+            .position(|w| w[0] == flag && w[1] == a && w[2] == b)
+    }
+
+    /// Spec: every directory between a write grant and a mask below it is
+    /// bound onto itself, so it cannot be renamed to carry the masked path
+    /// away. A pin comes after the grant (which would cover it), before the
+    /// mask (which it would cover), and after the pin above it.
+    #[cfg(unix)]
+    #[test]
+    fn the_directories_between_a_write_grant_and_a_mask_are_pinned_in_order() {
+        let (_tmp, root) = link_tree();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(home.join("a/b")).unwrap();
+        std::fs::write(home.join("a/b/.env"), "secret").unwrap();
+        std::fs::create_dir_all(home.join("plain/sub")).unwrap();
+        let home_s = path_string(&home);
+
+        let policy = SandboxPolicy {
+            fs_write: vec![home_s.clone()],
+            deny_read: vec![
+                format!("{home_s}/.config/gh"),
+                format!("{home_s}/a/b/.env"),
+                // Absent: no mask is emitted, so nothing is pinned for it.
+                format!("{home_s}/gone/deep/secret"),
+            ],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+
+        let grant = position_of(&args, "--bind", &home_s, &home_s).expect("the grant");
+        let pin = |rel: &str| {
+            let dir = format!("{home_s}/{rel}");
+            position_of(&args, "--bind", &dir, &dir)
+                .unwrap_or_else(|| panic!("{dir} must be pinned: {args:?}"))
+        };
+        let (config, a, ab) = (pin(".config"), pin("a"), pin("a/b"));
+        let gh = format!("{home_s}/.config/gh");
+        let gh_mask = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == gh)
+            .expect("the directory mask");
+        let env = format!("{home_s}/a/b/.env");
+        let env_mask = position_of(&args, "--ro-bind", "/dev/null", &env).expect("the file mask");
+
+        assert!(
+            grant < config && grant < a,
+            "pins follow the grant: {args:?}"
+        );
+        assert!(a < ab, "a pin follows the pin above it: {args:?}");
+        assert!(
+            config < gh_mask && ab < env_mask,
+            "masks follow the pins: {args:?}"
+        );
+
+        // Nothing else is pinned: not a directory with no mask below it, not
+        // the masked directory itself, not the way to a mask that is absent.
+        for unpinned in ["plain", "plain/sub", ".config/gh", "gone"] {
+            let dir = format!("{home_s}/{unpinned}");
+            assert!(
+                position_of(&args, "--bind", &dir, &dir).is_none(),
+                "{dir} must not be pinned: {args:?}"
+            );
+        }
+    }
+
+    /// Spec: a directory inside a write-denied directory is read-only there
+    /// and is not pinned; the directories above the write-denied one are.
+    /// Without a write grant above a mask there is nothing to pin.
+    #[cfg(unix)]
+    #[test]
+    fn pins_stop_at_a_write_denied_directory_and_need_a_write_grant() {
+        let (_tmp, root) = link_tree();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("x/borg/db")).unwrap();
+        std::fs::write(home.join("x/borg/db/key"), "secret").unwrap();
+        let home_s = path_string(&home);
+        let pinned = |args: &[String], rel: &str| {
+            let dir = format!("{home_s}/{rel}");
+            position_of(args, "--bind", &dir, &dir).is_some()
+        };
+
+        let policy = SandboxPolicy {
+            fs_write: vec![home_s.clone()],
+            deny_write: vec![format!("{home_s}/x/borg")],
+            deny_read: vec![format!("{home_s}/x/borg/db/key")],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(
+            pinned(&args, "x"),
+            "the way to the write-denied dir: {args:?}"
+        );
+        assert!(
+            !pinned(&args, "x/borg") && !pinned(&args, "x/borg/db"),
+            "{args:?}"
+        );
+
+        let read_only = SandboxPolicy {
+            fs_read: vec![home_s.clone()],
+            deny_read: vec![format!("{home_s}/x/borg/db/key")],
+            ..Default::default()
+        };
+        let args = build_bwrap_args(&read_only, Path::new(TEST_TOOL_DIR), Path::new(NO_BWRAP));
+        assert!(!args.contains(&"--bind".to_string()), "{args:?}");
+    }
+
+    /// The same, run by a real bwrap, as two launches. The first tries to
+    /// move the directory that holds a masked path; the second reads the
+    /// place it would have been moved to. Before the pins the move worked,
+    /// the second launch found nothing to mask under the old name, and the
+    /// secret was plain content of the grant.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_bwrap_keeps_a_masked_path_from_being_moved_out_of_its_mask() {
+        let Ok(bwrap) = which::which("bwrap") else {
+            eprintln!("bwrap is not installed; nothing to run");
+            return;
+        };
+        let (_tmp, root) = link_tree();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::write(home.join(".config/gh/hosts.yml"), "token").unwrap();
+        std::fs::create_dir_all(home.join(".config/other")).unwrap();
+        std::fs::create_dir_all(home.join("a/b")).unwrap();
+        std::fs::write(home.join("a/b/.env"), "secret").unwrap();
+        let home_s = path_string(&home);
+
+        let policy = SandboxPolicy {
+            fs_read: vec![home_s.clone()],
+            fs_write: vec![home_s.clone()],
+            deny_read: vec![format!("{home_s}/.config/gh"), format!("{home_s}/a/b/.env")],
+            ..Default::default()
+        };
+        let run = |script: String| {
+            let mut args = build_bwrap_args(&policy, Path::new(TEST_TOOL_DIR), &bwrap);
+            args.extend(["/bin/sh".to_string(), "-c".to_string(), script]);
+            let out = std::process::Command::new(&bwrap)
+                .args(&args)
+                .output()
+                .expect("run bwrap");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "status {:?}\nargs: {args:?}\nstdout: {stdout}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            stdout
+        };
+
+        // Launch 1: neither directory on the way to a mask can be moved, and
+        // the grant still takes ordinary writes, inside a pin and beside it.
+        let first = run(format!(
+            "cd '{home_s}' \
+             && ! mv .config c2 2>/dev/null && ! mv a a2 2>/dev/null \
+             && ! mv a/b a/b2 2>/dev/null \
+             && echo x > .config/other/new && echo x > a/new && echo x > top \
+             && mkdir free && mv free moved && echo moves-refused"
+        ));
+        assert!(first.contains("moves-refused"), "{first}");
+        assert!(
+            home.join(".config/gh/hosts.yml").exists(),
+            "still in place on the host"
+        );
+        assert!(home.join("a/b/.env").exists(), "still in place on the host");
+        assert!(
+            home.join(".config/other/new").exists(),
+            "a write inside a pin lands"
+        );
+        assert!(
+            home.join("moved").is_dir(),
+            "an unpinned directory still moves"
+        );
+
+        // Launch 2: the masks hold under the only names the content has.
+        let second = run(format!(
+            "cd '{home_s}' && ! test -e c2 && ! test -e a2 \
+             && ! test -e .config/gh/hosts.yml && test -z \"$(cat a/b/.env 2>/dev/null)\" \
+             && echo still-masked"
+        ));
+        assert!(second.contains("still-masked"), "{second}");
     }
 
     /// Spec: bwrap refuses a mount on a symlink it can see. A grant that is a

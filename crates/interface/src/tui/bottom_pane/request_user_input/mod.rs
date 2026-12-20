@@ -266,6 +266,31 @@ impl RequestUserInputOverlay {
         self.handle_key_in_options(key)
     }
 
+    /// Put pasted text into the notes field. The field is one line: a line
+    /// break becomes a space, and other control characters are dropped, so a
+    /// pasted escape sequence cannot reach the terminal and a pasted newline
+    /// cannot submit the answer.
+    ///
+    /// With the options in focus a character is a command (`j`, `3`, space),
+    /// so the paste is never read as keys. It is text the user wants to give,
+    /// and the notes field is the one place for text: the paste opens it and
+    /// moves the focus there, as Tab does.
+    pub(crate) fn paste_into_notes(&mut self, text: &str) {
+        if self.done || text.chars().all(char::is_control) {
+            return;
+        }
+        self.focus = Focus::Notes;
+        let answer = &mut self.answers[self.current_idx];
+        answer.notes_visible = true;
+        for c in text.chars() {
+            match c {
+                '\n' | '\r' | '\t' => answer.notes.insert_char(' '),
+                c if c.is_control() => {}
+                c => answer.notes.insert_char(c),
+            }
+        }
+    }
+
     fn handle_key_in_notes(&mut self, key: KeyEvent) {
         let answer = &mut self.answers[self.current_idx];
         answer.notes_visible = true;
@@ -502,9 +527,14 @@ impl BottomPaneView for RequestUserInputOverlay {
         let options = self.options_preferred_height(width);
         let notes = self.notes_input_height(width);
         let footer = self.footer_required_height(width);
-        // +1 progress row, +1 spacer between question and options when both
-        // are present. Matches the layout module's preferred allocation.
-        let spacers = if question > 0 && options > 0 { 1 } else { 0 };
+        // +1 progress row, plus the spacers the layout module puts round the
+        // options: one below the question, and one more above the key hints
+        // while the notes are closed. A row short here costs an option row.
+        let spacers = match (options > 0, self.notes_ui_visible()) {
+            (false, _) => 0,
+            (true, true) => 1,
+            (true, false) => DESIRED_SPACERS_BETWEEN_SECTIONS,
+        };
         question
             .saturating_add(options)
             .saturating_add(notes)
@@ -526,6 +556,10 @@ impl BottomPaneView for RequestUserInputOverlay {
         // is delivered via `on_ctrl_c` so the host can ALSO cancel the
         // in-flight turn.
         self.handle_key(key);
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        self.paste_into_notes(text);
     }
 
     fn is_complete(&self) -> bool {
@@ -618,6 +652,41 @@ mod tests {
         let overlay = RequestUserInputOverlay::new(vec![q("a", "pick one", 3)]).unwrap();
         assert_eq!(overlay.current().options.len(), 3);
         assert_eq!(overlay.current_options_len(), 4);
+    }
+
+    /// Spec: a paste is text. It arrives in the notes field as one line with
+    /// no control characters. With the options in focus, where a character
+    /// is a command, it is not read as keys and is not lost: the notes field
+    /// opens and takes it.
+    #[test]
+    fn a_paste_goes_into_the_notes_field_and_never_picks_an_option() {
+        let mut overlay = RequestUserInputOverlay::new(vec![q("a", "pick", 3)]).unwrap();
+        assert_eq!(overlay.focus, Focus::Options);
+        let before = overlay.answers[0].options_state.selected_idx;
+        overlay.paste_into_notes("3 j\n");
+        assert_eq!(overlay.answers[0].options_state.selected_idx, before);
+        assert_eq!(overlay.answers[0].notes.text(), "3 j ");
+        assert_eq!(
+            overlay.focus,
+            Focus::Notes,
+            "the text is where the user sees it"
+        );
+        assert!(overlay.notes_ui_visible());
+        assert!(!overlay.is_done(), "a pasted newline does not submit");
+
+        let mut overlay = RequestUserInputOverlay::new(vec![q("a", "pick", 3)]).unwrap();
+        overlay.focus = Focus::Notes;
+        overlay.paste_into_notes("first line\r\nsecond\x1b[31m line\n");
+        assert_eq!(
+            overlay.answers[0].notes.text(),
+            "first line  second[31m line "
+        );
+        assert!(!overlay.is_done(), "a pasted newline does not submit");
+
+        // A paste with nothing to show does not move the focus.
+        let mut overlay = RequestUserInputOverlay::new(vec![q("a", "pick", 3)]).unwrap();
+        overlay.paste_into_notes("\x1b\n");
+        assert_eq!(overlay.focus, Focus::Options);
     }
 
     /// Notes section is collapsed by default and expands when the user

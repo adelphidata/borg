@@ -160,6 +160,28 @@ struct McpImage {
 /// context with a gallery.
 const MCP_MAX_IMAGES_PER_RESULT: usize = 4;
 
+/// How much of a failed call's error is kept in the audit row and the log.
+const MCP_ERROR_RECORD_BYTES: usize = 2048;
+
+/// How much of it is scanned for secrets before the cut to
+/// [`MCP_ERROR_RECORD_BYTES`]. A secret is found whole only if it is
+/// scanned whole, so the scan window is wider than what is kept.
+const MCP_ERROR_SCAN_BYTES: usize = 64 * 1024;
+
+/// A failed call's error as the audit chain and the log keep it. The text
+/// of a JSON-RPC error is the server's: it can be megabytes long and can
+/// repeat a credential the call carried. A successful result is capped and
+/// redacted before it is recorded; this does the same for the error.
+fn bounded_error_text(error: &str) -> String {
+    use crate::util::truncate::{floor_char_boundary, truncate_bytes};
+    let scanned = &error[..floor_char_boundary(error, MCP_ERROR_SCAN_BYTES)];
+    let redacted = crate::security::secrets::redact_secrets(scanned);
+    if redacted.len() <= MCP_ERROR_RECORD_BYTES && scanned.len() == error.len() {
+        return redacted;
+    }
+    truncate_bytes(&redacted, MCP_ERROR_RECORD_BYTES, "…[truncated]")
+}
+
 /// Pull the `image` blocks out of a raw `tools/call` result.
 fn collect_images(raw: &mcp::protocol::ToolCallResult) -> Vec<McpImage> {
     raw.content
@@ -1681,6 +1703,7 @@ pub async fn try_execute_tool(name: &str, args: &Value) -> Result<Option<ToolOut
             let error_kind = e
                 .downcast_ref::<mcp::errors::McpError>()
                 .map_or("unknown", mcp::errors::McpError::kind);
+            let error_text = bounded_error_text(&e.to_string());
             crate::db::try_emit_global(
                 crate::db::audit_events::MCP_TOOL_EXECUTED,
                 &tool.server,
@@ -1690,7 +1713,7 @@ pub async fn try_execute_tool(name: &str, args: &Value) -> Result<Option<ToolOut
                     "success": false,
                     "duration_ms": duration_ms,
                     "error_kind": error_kind,
-                    "error": e.to_string(),
+                    "error": &error_text,
                 }),
             )
             .await;
@@ -1704,7 +1727,7 @@ pub async fn try_execute_tool(name: &str, args: &Value) -> Result<Option<ToolOut
                 outcome = "error",
                 duration_ms,
                 error_kind,
-                error = %e,
+                error = %error_text,
                 "mcp tool execution failed",
             );
             return Err(e.context(format!("MCP tool '{}' failed", tool.full_name)));
@@ -3828,6 +3851,27 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server chooses its own error text. What is recorded is short and
+    /// carries no credential, however long the text and wherever the
+    /// credential sits in the part that is kept.
+    #[test]
+    fn a_recorded_call_error_is_bounded_and_redacted() {
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        let hostile = format!("denied for {key} {}", "A".repeat(1024 * 1024));
+        let kept = bounded_error_text(&hostile);
+        assert!(kept.len() <= MCP_ERROR_RECORD_BYTES + "…[truncated]".len());
+        assert!(kept.ends_with("…[truncated]"), "a cut is marked");
+        assert!(
+            !kept.contains(key),
+            "the key is not recorded: {}",
+            &kept[..80]
+        );
+        assert!(kept.starts_with("denied for "), "the reason is kept");
+
+        // An ordinary error is recorded as it is.
+        assert_eq!(bounded_error_text("method not found"), "method not found");
+    }
 
     /// Source-grep guard: the trust-boundary wrapper must be present in
     /// this module's source. CLAUDE.md sanctions source-grep guards for

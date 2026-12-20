@@ -55,6 +55,8 @@ On macOS, the sandbox generates a Seatbelt profile with a deny-all default and e
 
 The generated profile is passed to `sandbox-exec -p <profile>`.
 
+A denied path cannot be moved out from under its rule. The path and every directory above it are guarded against rename and removal (the directory's contents are not). When a denied path is, or passes through, a symlink, the directories above the place it resolves to are guarded too, and each link on the way cannot be removed or replaced.
+
 ## Linux (Bubblewrap)
 
 On Linux, Bubblewrap creates an isolated namespace:
@@ -67,6 +69,8 @@ On Linux, Bubblewrap creates an isolated namespace:
 - Network is unshared (isolated) unless `network = true`
 - A new PID namespace is created
 - Unless a grant binds `/`, the root that Bubblewrap builds and its `/dev` tree are made read-only once every mount is in place. A write to a path that no grant names fails with a read-only error; it does not succeed into a scratch filesystem that is thrown away with the namespace. `/tmp`, `/dev/shm` and the `fs_write` paths stay writable. A tool that keeps a cache under an ungranted `$HOME` needs a grant for it, as on macOS.
+- A masked path cannot be moved out from under its mask. Each directory between an `fs_write` grant and a deny entry below it is bound onto itself, which makes it a mount point: it cannot be renamed or removed, so `mv ~/.config ~/c2` fails when `~/.config/gh` is denied. The price is that such a directory is a separate mount. A `rename(2)` of a file across its edge fails with `EXDEV`; `mv` then copies. A deny entry directly below the grant, or outside every write grant, pins nothing.
+- Known limit: a symlink on the way to a deny entry is not guarded on Linux. `bwrap` cannot mount on a link, so the mask and the pins are at the place the entry resolves to. When the link is inside an `fs_write` grant, a sandboxed process can replace the link. The mask holds for that run. The next run resolves the entry through the new link, and the first place is no longer denied. Deny the resolved path too when a denied path passes through a link that the sandbox can write.
 - Paths that are symlinks are followed. A deny entry is masked at its real location, and also under the name of each grant that shows it by another spelling (a grant on `/home/u` where `/home` links to `/var/home`). A grant that is itself a symlink inside a bound directory is mounted on the link's target.
 
 Requires `bwrap` to be installed. On Debian/Ubuntu:

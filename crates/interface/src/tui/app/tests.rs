@@ -2370,6 +2370,52 @@ fn slash_dismisses_open_popup_and_falls_through_to_composer() {
     );
 }
 
+/// Spec: what is pasted while a turn runs is kept, where typed keys go: in
+/// the message being written. It used to be dropped without a trace.
+#[test]
+fn a_paste_during_a_turn_goes_into_the_message_being_written() {
+    let mut app = make_app();
+    app.state = AppState::Streaming {
+        start: std::time::Instant::now(),
+    };
+    app.handle_key(key(KeyCode::Char('s'))).unwrap();
+    app.handle_paste("ee https://example.com/a?b=1\nand this".to_string());
+    assert_eq!(
+        app.composer.text(),
+        "see https://example.com/a?b=1\nand this"
+    );
+    assert!(
+        app.pending_steers.is_empty(),
+        "a paste is not a steer the daemon was sent"
+    );
+    assert!(matches!(app.state, AppState::Streaming { .. }));
+}
+
+/// Spec: a paste never answers an approval, whatever it holds. It starts a
+/// message, as a letter that is not an answer does; an answer key pressed
+/// just before it was the first letter of that message.
+#[test]
+fn a_paste_at_an_approval_question_is_a_message_and_never_an_answer() {
+    let mut app = make_app();
+    let mut answer = ask_for_approval(&mut app, Some("cargo test commands"));
+    read_the_question(&mut app);
+
+    app.handle_paste("y".to_string());
+    app.tick_approval();
+    assert!(answer.try_recv().is_err(), "a pasted y allowed the action");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert_eq!(app.composer.text(), "y");
+    app.composer.set_text("");
+
+    // `a` pressed, then the rest of the sentence pasted before it settled.
+    app.handle_key(key(KeyCode::Char('a'))).unwrap();
+    app.handle_paste("ctually, wait".to_string());
+    let_the_answer_stand(&mut app);
+    assert!(answer.try_recv().is_err(), "the pending a was applied");
+    assert!(matches!(app.state, AppState::AwaitingApproval { .. }));
+    assert_eq!(app.composer.text(), "actually, wait");
+}
+
 #[test]
 fn paste_goes_to_popup_not_composer_during_streaming() {
     let mut app = make_app();
@@ -3624,6 +3670,70 @@ fn screen(app: &mut App<'static>, width: u16, height: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Spec: a question is answered from what is on screen. Its picker gets the
+/// rows it asks for when the terminal has them: the whole question, every
+/// option, and the row that says how to answer. The viewport used to be
+/// sized for a streaming preview, so a long question lost its end and its
+/// key hints with no sign that anything was cut.
+#[test]
+fn a_question_from_borg_shows_all_of_itself_when_the_terminal_has_room() {
+    use cortex::tool_handlers::user_input::{Question, QuestionOption};
+    let mut app = make_app();
+    app.state = AppState::Streaming {
+        start: Instant::now(),
+    };
+    let question = (1..=6)
+        .map(|n| format!("Line {n} of the question, long enough to need most of one row here."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let options = ["Alpha", "Bravo", "Charlie", "Delta"]
+        .iter()
+        .map(|label| QuestionOption {
+            label: (*label).to_string(),
+            description: format!("what {label} does"),
+        })
+        .collect();
+    let (respond, _answer) = oneshot::channel();
+    app.process_agent_event(AgentEvent::UserInputRequest {
+        questions: vec![Question {
+            id: "pick".into(),
+            header: "Pick".into(),
+            question,
+            options,
+            multi_select: false,
+        }],
+        respond,
+    });
+    assert!(app.bottom_pane.is_active());
+
+    let wanted = app.bottom_pane.desired_height(80);
+    assert!(
+        wanted > 10 && wanted < 30,
+        "the fixture must need rows: {wanted}"
+    );
+    let text = screen(&mut app, 80, 40);
+    // The question wraps, so it is read with its row ends taken out.
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for n in 1..=6 {
+        assert!(
+            flat.contains(&format!("Line {n} of the question")),
+            "{text}"
+        );
+    }
+    for label in ["Alpha", "Bravo", "Charlie", "Delta"] {
+        assert!(text.contains(label), "{label} is missing:\n{text}");
+    }
+    assert!(
+        text.contains("enter submit"),
+        "the key hints are missing:\n{text}"
+    );
+
+    // A terminal with less room than the picker wants gives it all it has
+    // and never more than the terminal.
+    use ratatui::layout::Size;
+    assert_eq!(app.compute_viewport_height(Size::new(80, 12)), 12);
 }
 
 #[test]

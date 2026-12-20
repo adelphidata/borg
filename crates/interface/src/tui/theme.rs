@@ -297,10 +297,23 @@ pub fn format_elapsed(secs: u64) -> String {
 }
 
 /// Style for user message lines — subtle background tint when terminal bg is known.
+///
+/// A tinted cell names its text color too, when the terminal reported one:
+/// see [`super::colors::user_message_fg`].
 pub fn user_message_style() -> Style {
-    match super::colors::user_message_bg() {
-        Some(bg) => Style::default().bg(bg),
-        None => Style::default(),
+    tinted_style(
+        super::colors::user_message_bg(),
+        super::colors::user_message_fg(),
+    )
+}
+
+/// A tint with the text color that goes with it. No tint, no text color:
+/// without a fill the terminal's own pair is already consistent.
+fn tinted_style(bg: Option<ratatui::style::Color>, fg: Option<ratatui::style::Color>) -> Style {
+    match (bg, fg) {
+        (Some(bg), Some(fg)) => Style::default().bg(bg).fg(fg),
+        (Some(bg), None) => Style::default().bg(bg),
+        (None, _) => Style::default(),
     }
 }
 
@@ -308,6 +321,20 @@ pub fn user_message_style() -> Style {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// Spec: a fill never appears without its text color when one is known,
+    /// and a text color never appears without a fill.
+    #[test]
+    fn a_tint_carries_its_text_color_and_nothing_is_set_without_a_tint() {
+        use ratatui::style::Color;
+        let (bg, fg) = (Color::Rgb(57, 57, 57), Color::Rgb(204, 204, 204));
+        assert_eq!(
+            tinted_style(Some(bg), Some(fg)),
+            Style::default().bg(bg).fg(fg)
+        );
+        assert_eq!(tinted_style(Some(bg), None), Style::default().bg(bg));
+        assert_eq!(tinted_style(None, Some(fg)), Style::default());
+    }
 
     // -- format_elapsed --
 

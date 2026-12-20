@@ -573,27 +573,36 @@ async fn manage_tasks_update(args: &serde_json::Value, config: &Config) -> Resul
     .await
 }
 
+/// How much of a failed run's error the run list shows.
+const RUN_ERROR_PREVIEW_BYTES: usize = 200;
+
+/// One line per run, newest first, with the start of a failed run's error.
+/// The error is cut on a character boundary: stored errors hold dashes,
+/// arrows and whatever a provider or a command printed.
+fn format_run_history(runs: &[crate::db::TaskRunRow]) -> String {
+    let mut out = String::new();
+    for run in runs {
+        let when = chrono::DateTime::from_timestamp(run.started_at, 0)
+            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| run.started_at.to_string());
+        let status = tasks::format_run_status(&run.status);
+        out.push_str(&format!("  {when} [{status}] {}ms", run.duration_ms));
+        if let Some(ref e) = run.error {
+            let end = crate::util::truncate::floor_char_boundary(e, RUN_ERROR_PREVIEW_BYTES);
+            out.push_str(&format!("\n    Error: {}", &e[..end]));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 async fn manage_tasks_runs(args: &serde_json::Value) -> Result<String> {
     let task_id = require_str_param(args, "task_id")?.to_string();
     let limit = optional_u64_param(args, "limit", 5) as usize;
     with_db(move |db| async move {
         match db.task_run_history(&task_id, limit).await {
             Ok(runs) if runs.is_empty() => Ok("No runs recorded.".to_string()),
-            Ok(runs) => {
-                let mut out = String::new();
-                for run in &runs {
-                    let when = chrono::DateTime::from_timestamp(run.started_at, 0)
-                        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
-                        .unwrap_or_else(|| run.started_at.to_string());
-                    let status = tasks::format_run_status(&run.status);
-                    out.push_str(&format!("  {when} [{status}] {}ms", run.duration_ms));
-                    if let Some(ref e) = run.error {
-                        out.push_str(&format!("\n    Error: {}", &e[..e.len().min(200)]));
-                    }
-                    out.push('\n');
-                }
-                Ok(out)
-            }
+            Ok(runs) => Ok(format_run_history(&runs)),
             Err(e) => Ok(format!("Error: {e}")),
         }
     })
@@ -929,6 +938,35 @@ pub async fn update_task_status(task_id: &str, status: &str, verb: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored error is not ASCII: Borg's own messages hold dashes and a
+    /// command can print anything. A cut inside a character used to panic the
+    /// tool call; the list keeps the whole characters before the limit.
+    #[test]
+    fn run_history_cuts_a_long_error_between_characters() {
+        // 199 ASCII bytes, then a three-byte dash that straddles byte 200.
+        let error = format!("{}\u{2014}tail", "e".repeat(199));
+        let run = crate::db::TaskRunRow {
+            id: 1,
+            task_id: "t".into(),
+            started_at: 0,
+            duration_ms: 12,
+            result: None,
+            error: Some(error),
+            status: "error".into(),
+        };
+        let out = format_run_history(&[run]);
+        let shown = out
+            .split("Error: ")
+            .nth(1)
+            .expect("the error line")
+            .trim_end();
+        assert_eq!(
+            shown,
+            "e".repeat(199),
+            "the split character is dropped whole"
+        );
+    }
 
     /// An unknown zone would be stored and then evaluated as UTC, so the task
     /// fires at the wrong hour while the tool reports success. Both write

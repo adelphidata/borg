@@ -126,13 +126,17 @@ fn initial_alternate_scroll() -> bool {
 
 fn probe_alternate_scroll() -> Option<bool> {
     // DECRQM for mode 1007, then DA1 (`CSI c`) as a barrier.
-    let reply = super::colors::query_terminal(b"\x1b[?1007$p\x1b[c", da1_reply_complete)?;
+    let reply = super::colors::query_terminal(
+        b"\x1b[?1007$p\x1b[c",
+        super::constants::TERMINAL_COLOR_PROBE_TIMEOUT,
+        da1_reply_complete,
+    )?;
     parse_decrpm_1007(&reply)
 }
 
 /// True once the bytes hold a DA1 reply (`CSI ? ... c`). The DECRPM reply the
 /// probe wants arrives before it, so the probe can stop reading here.
-fn da1_reply_complete(bytes: &[u8]) -> bool {
+pub(super) fn da1_reply_complete(bytes: &[u8]) -> bool {
     let mut rest = bytes;
     while let Some(start) = rest.windows(3).position(|w| w == b"\x1b[?") {
         let body = &rest[start + 3..];

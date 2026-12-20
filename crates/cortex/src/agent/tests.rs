@@ -367,6 +367,7 @@ pub(super) fn minimal_test_agent(config: Config) -> Agent {
         compaction_strikes: super::prompt_assembly::CompactionStrikes::new(),
         compaction_outage: None,
         compaction_override_rescue_announced: false,
+        llm_http: std::sync::OnceLock::new(),
         stream_health: super::stream_handler::StreamHealth::new(),
         prompt_cache_scope: None,
     }
@@ -856,6 +857,142 @@ async fn a_compaction_retry_on_the_primary_model_counts_too() {
         "both the override and the primary must have been asked: {models:?}"
     );
     assert_eq!(monthly_tokens(&agent).await, 18 * models.len() as u64);
+}
+
+/// A server that keeps its connections open and counts them. Every reply
+/// has a `Content-Length`, so a client that read it can use the connection
+/// again. Returns the URL and the number of connections accepted so far.
+fn serve_keep_alive_sse(body: String) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            count.fetch_add(1, Ordering::SeqCst);
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 65536];
+                loop {
+                    // One whole request (head and body), then one reply.
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    let whole = text.find("\r\n\r\n").and_then(|head_end| {
+                        let body_len = text[..head_end]
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        (raw.len() >= head_end + 4 + body_len).then_some(head_end + 4 + body_len)
+                    });
+                    if let Some(end) = whole {
+                        raw.drain(..end);
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                             Content-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+            });
+        }
+    });
+    (
+        format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        accepted,
+    )
+}
+
+/// The loop builds an `LlmClient` for every request. Each one used to bring
+/// its own connection pool, so every request of a turn opened a connection
+/// (and, to a real provider, did a TLS handshake). The clients an agent
+/// builds now share a pool: the second request goes out on the first one's
+/// connection.
+#[tokio::test]
+async fn the_requests_of_one_agent_share_a_connection() {
+    let (url, accepted) =
+        serve_keep_alive_sse(crate::llm::test_server::reply_with_usage("done", "stop"));
+    let mut config = Config::default();
+    config.llm.provider = Some("custom".to_string());
+    config.llm.model = "test-model".to_string();
+    config.llm.base_url = Some(url);
+    config.llm.max_retries = 0;
+    let agent = minimal_test_agent(config);
+
+    for turn in 0..3 {
+        let mut llm = agent
+            .make_llm_client_from_config(&agent.config)
+            .await
+            .expect("client");
+        let reply = llm
+            .chat_streamed(&[Message::user("hello")])
+            .await
+            .unwrap_or_else(|e| panic!("request {turn}: {e:#}"));
+        assert_eq!(reply.text_content(), Some("done"));
+    }
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "three requests of one agent go out on one connection"
+    );
+}
+
+/// A `[compaction]` override whose client cannot be built at all (a provider
+/// name with a typo, a key variable that is not set) ended every turn that
+/// needed compaction before the primary model was tried. The primary now
+/// summarizes, and the user is told once what is wrong with the override.
+#[tokio::test]
+async fn a_compaction_override_that_cannot_build_a_client_falls_back_to_the_primary() {
+    let (mut agent, requests) = agent_on_a_local_llm(crate::llm::test_server::reply_with_usage(
+        "The user asked for a dependency audit.",
+        "stop",
+    ))
+    .await;
+    agent.config.compaction.provider = Some("no-such-provider".to_string());
+    fill_history(&mut agent);
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let (dropped, failure) = agent
+        .run_compaction_with_fallback(400, Some(&tx))
+        .await
+        .expect("a broken override is not the end of the turn");
+    assert!(
+        dropped > 0 && failure.is_none(),
+        "the primary must summarize: dropped {dropped}, failure {failure:?}"
+    );
+    assert!(requests_served(&requests) >= 1, "the primary was asked");
+
+    let notice = rx.try_recv().expect("the user is told about the override");
+    let AgentEvent::SystemNotice { category, text } = notice else {
+        panic!("expected a system notice");
+    };
+    assert_eq!(category, "compaction");
+    assert!(text.contains("could not be set up"), "{text}");
+    assert!(text.contains("main model summarized"), "{text}");
+}
+
+/// With no override there is no second client to try: a primary client that
+/// cannot be built is still an error the caller sees.
+#[tokio::test]
+async fn a_primary_client_that_cannot_be_built_is_still_an_error() {
+    let (mut agent, _requests) =
+        agent_on_a_local_llm(crate::llm::test_server::reply_with_usage("unused", "stop")).await;
+    agent.config.llm.provider = Some("no-such-provider".to_string());
+    fill_history(&mut agent);
+
+    assert!(agent.run_compaction_with_fallback(400, None).await.is_err());
 }
 
 /// The pre-compaction memory flush is a side call too. "SKIP" is the flush

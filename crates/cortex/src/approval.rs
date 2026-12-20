@@ -278,7 +278,7 @@ pub(crate) fn protected_read(
 /// The arguments as the executor reads them. Some models send the whole
 /// object encoded a second time, as a JSON string; the executor unwraps that
 /// and runs the call, so judging the string would judge nothing.
-fn parse_args(raw_args: &str) -> Value {
+pub(crate) fn parse_args(raw_args: &str) -> Value {
     match serde_json::from_str(raw_args) {
         Ok(Value::String(inner)) => match serde_json::from_str(&inner) {
             Ok(object @ Value::Object(_)) => object,

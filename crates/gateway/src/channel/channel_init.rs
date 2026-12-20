@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use cortex::config::Config;
 use cortex::util::retry::{backoff_with_config, BackoffConfig};
+use cortex::util::truncate::floor_char_boundary;
 use tracing::{info, warn};
 
 use crate::discord::api::DiscordClient;
@@ -289,7 +290,7 @@ pub(crate) fn init_twilio(
         (Some(sid), Some(token)) => {
             info!(
                 "Twilio native integration active (account: {}...)",
-                &sid[..sid.len().min(8)]
+                &sid[..floor_char_boundary(sid, 8)]
             );
             match TwilioClient::new(sid, token) {
                 Ok(client) => Some(Arc::new(client)),
@@ -367,7 +368,7 @@ pub(crate) fn init_teams(
         (Some(app_id), Some(app_secret)) => {
             info!(
                 "Teams native integration active (app: {}...)",
-                &app_id[..app_id.len().min(8)]
+                &app_id[..floor_char_boundary(app_id, 8)]
             );
             Some(Arc::new(TeamsClient::new(app_id, app_secret)?))
         }
