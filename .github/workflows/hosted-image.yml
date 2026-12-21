@@ -104,7 +104,7 @@ jobs:
       # The gate a hosting platform applies when it copies the image in
       # (adelphi-helm-charts mirror-image.yaml): a fixable CRITICAL or HIGH
       # refuses it. Failing here names the problem on the commit that made it.
-      - uses: anchore/scan-action/download-grype@v6
+      - uses: anchore/scan-action/download-grype@v7
         id: grype
       - name: Vulnerability gate
         run: |
