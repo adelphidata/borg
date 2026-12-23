@@ -321,6 +321,9 @@ fn high_risk_result(
     files: &[coding::PlannedFile],
     touched: &BTreeSet<String>,
 ) -> io::Result<Option<String>> {
+    if let Some(refusal) = oversized_refusal(files) {
+        return Ok(Some(refusal));
+    }
     for skill in touched {
         let (Some(skill_md), references) = patched_skill_text(skills_dir, files, skill)? else {
             // No `SKILL.md` after the patch: nothing the loader would read.
@@ -343,6 +346,26 @@ fn high_risk_result(
         }
     }
     Ok(None)
+}
+
+/// The refusal for a patch that writes a file the loader would skip for its
+/// size: the patch would report success and the text would never be loaded.
+/// A file the patch does not write is not judged, so a skill that already
+/// holds an oversized reference can still be edited.
+fn oversized_refusal(files: &[coding::PlannedFile]) -> Option<String> {
+    let cap = crate::constants::MAX_SKILL_FILE_BYTES;
+    let file = files.iter().find(|file| {
+        let path = Path::new(&file.path);
+        file.content.as_ref().is_some_and(|text| text.len() > cap)
+            && (path.ends_with(SKILL_FILE)
+                || (path.extension().is_some_and(|e| e == "md")
+                    && path.parent().is_some_and(|p| p.ends_with(REFERENCES_DIR))))
+    })?;
+    Some(format!(
+        "Rejected: with this patch {} would be over the {cap}-byte limit, and Borg would \
+         not load it. Nothing was written. Make the text shorter or split it.",
+        file.path
+    ))
 }
 
 /// A text file the loader would read, or `None` for one it would not: a
@@ -509,6 +532,35 @@ mod tests {
                 sha256: sha_of(dir.path(), "fieldlog/SKILL.md"),
             }]
         );
+    }
+
+    /// The loader skips a file over its limit, so a patch that makes one must
+    /// not report success.
+    #[test]
+    fn a_skill_too_large_to_load_is_refused_and_nothing_is_written() {
+        let big = "word ".repeat(crate::constants::MAX_SKILL_FILE_BYTES / 5 + 1);
+        for file in ["fieldlog/SKILL.md", "fieldlog/references/data.md"] {
+            let dir = TempDir::new().unwrap();
+            run(dir.path(), &add_file("fieldlog/SKILL.md", CLEAN));
+            let before = sha_of(dir.path(), "fieldlog/SKILL.md");
+
+            let (text, changes) = run(dir.path(), &add_file(file, &format!("{CLEAN}\n{big}")));
+
+            assert!(text.starts_with("Rejected:"), "{file}: {text}");
+            assert!(text.contains("limit"), "{file}: {text}");
+            assert!(changes.is_empty(), "{file}");
+            assert_eq!(sha_of(dir.path(), "fieldlog/SKILL.md"), before, "{file}");
+            assert!(!dir.path().join("fieldlog/references/data.md").exists());
+        }
+
+        // An oversized reference that is already there does not lock the skill.
+        let dir = TempDir::new().unwrap();
+        run(dir.path(), &add_file("fieldlog/SKILL.md", CLEAN));
+        std::fs::create_dir_all(dir.path().join("fieldlog/references")).unwrap();
+        std::fs::write(dir.path().join("fieldlog/references/data.md"), &big).unwrap();
+        let edit = replace_line("fieldlog/SKILL.md", "# Field log", "# Field notes");
+        let (text, _) = run(dir.path(), &edit);
+        assert!(text.contains("applied successfully"), "{text}");
     }
 
     #[test]

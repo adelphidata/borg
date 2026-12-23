@@ -128,7 +128,7 @@ pub(crate) fn special_file_note(path: &std::path::Path) -> Option<String> {
 }
 
 /// Read at most `cap` bytes of `path`; `Ok(None)` when it holds more.
-fn read_bounded(path: &std::path::Path, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded(path: &std::path::Path, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     std::fs::File::open(path)?

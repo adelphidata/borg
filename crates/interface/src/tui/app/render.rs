@@ -1820,6 +1820,7 @@ mod tests {
                 text: (*text).to_string(),
                 images: (0..*n_imgs)
                     .map(|_| crate::tui::composer::ImageAttachment {
+                        marker: String::new(),
                         data: vec![],
                         mime_type: "image/png".to_string(),
                     })

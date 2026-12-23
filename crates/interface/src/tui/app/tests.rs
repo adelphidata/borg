@@ -2260,7 +2260,69 @@ fn clipboard_text_pastes_into_the_composer() {
     let mut app = make_app();
     app.apply_clipboard_paste(ClipboardPaste::Text("hello from the clipboard".into()));
     assert_eq!(app.composer.text(), "hello from the clipboard");
-    assert!(app.composer.take_image_attachments().is_empty());
+    assert!(app
+        .composer
+        .take_image_attachments_in("[Image #1]")
+        .is_empty());
+}
+
+/// A terminal sends an empty paste when the clipboard holds an image. The
+/// idle composer attaches it; clipboard text is not pasted, and the clipboard
+/// is not read where an image cannot go.
+#[test]
+fn an_empty_paste_attaches_the_clipboard_image() {
+    let image = || Some(ClipboardPaste::Image(b"png".to_vec(), "image/png".into()));
+
+    let mut app = make_app();
+    app.handle_empty_paste(image);
+    assert_eq!(
+        app.composer.take_image_attachments_in("[Image #1]").len(),
+        1
+    );
+
+    app.handle_empty_paste(|| Some(ClipboardPaste::Text("not asked for".into())));
+    app.handle_empty_paste(|| None);
+    assert_eq!(app.composer.text(), "[Image #1]");
+    assert!(app
+        .composer
+        .take_image_attachments_in("[Image #1]")
+        .is_empty());
+
+    let not_read = || panic!("clipboard read while the composer does not have the keys");
+    app.state = AppState::PlanReview;
+    app.handle_empty_paste(not_read);
+
+    let mut app = make_app();
+    app.handle_paste("/mod".into());
+    assert!(app.command_popup.is_visible());
+    app.handle_empty_paste(not_read);
+
+    let mut app = make_app();
+    app.backtrack = BacktrackPhase::Selecting {
+        user_message_indices: vec![0],
+        cursor: 0,
+    };
+    app.handle_empty_paste(not_read);
+}
+
+/// Recalling an earlier prompt replaces the text and the image marker in it.
+/// The image must not go out with the recalled prompt.
+#[test]
+fn an_image_whose_marker_is_gone_is_not_sent() {
+    let mut app = make_app();
+    let image = || Some(ClipboardPaste::Image(b"png".to_vec(), "image/png".into()));
+    let sent = |app: &mut App, text: &str| match app.handle_submit(text).unwrap() {
+        AppAction::SendMessage { images, .. } => images.len(),
+        _ => panic!("expected a message to be sent"),
+    };
+
+    app.handle_empty_paste(image);
+    app.composer.set_text("an earlier prompt");
+    assert_eq!(sent(&mut app, "an earlier prompt"), 0);
+
+    let mut app = make_app();
+    app.handle_empty_paste(image);
+    assert_eq!(sent(&mut app, "what is [Image #1]"), 1);
 }
 
 /// Ctrl+L clears the screen, not the conversation: earlier exchanges stay in

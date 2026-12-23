@@ -1117,6 +1117,11 @@ async fn run_event_loop(
             maybe_event = event_stream.next() => {
                 match maybe_event {
                     Some(Ok(Event::Key(key))) => app.handle_key(key)?,
+                    // A terminal has only text to paste, so it sends an empty
+                    // paste when the clipboard holds an image.
+                    Some(Ok(Event::Paste(text))) if text.is_empty() => {
+                        app.handle_empty_paste(app::read_local_clipboard)
+                    }
                     Some(Ok(Event::Paste(text))) => app.handle_paste(text),
                     // Intentionally NO `Event::Mouse` arm. We never enable
                     // any mouse tracking mode (see `tui_lifecycle::set_modes`),

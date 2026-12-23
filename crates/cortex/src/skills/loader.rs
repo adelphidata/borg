@@ -69,6 +69,27 @@ pub(super) fn contained_path(root: &std::path::Path, path: &std::path::Path) -> 
     resolved.starts_with(root).then_some(resolved)
 }
 
+/// Read a skill's text file: a regular file of bounded size.
+///
+/// A project skill comes with a repository the user only cloned. A `SKILL.md`
+/// that is a link to `/dev/zero`, or a named pipe, would otherwise be read
+/// until memory runs out, or forever, before any security scan sees it.
+pub(super) fn read_skill_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let cap = crate::constants::MAX_SKILL_FILE_BYTES;
+    let bytes = crate::tool_handlers::filesystem::read_bounded(path, cap)?.ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than the {cap}-byte limit"),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
 /// A loaded skill plus where it came from, so a name collision can be
 /// reported by path rather than by name alone.
 pub(super) struct Candidate {
@@ -176,7 +197,7 @@ fn load_skills_from_dir(
     for skill_dir in paths {
         let skill_file = skill_dir.join("SKILL.md");
         if skill_file.exists() {
-            match std::fs::read_to_string(&skill_file) {
+            match read_skill_file(&skill_file) {
                 Ok(content) => {
                     let dir_name = skill_dir
                         .file_name()
@@ -242,11 +263,16 @@ fn load_skills_from_dir(
                             // security scan sees them too — an injection payload
                             // hides just as well in a reference file as in the body.
                             let mut references = Vec::new();
+                            let mut references_bytes = 0;
                             let refs_dir = skill_dir.join("references");
                             if refs_dir.is_dir() {
                                 if let Ok(ref_entries) = std::fs::read_dir(&refs_dir) {
-                                    for ref_entry in ref_entries.flatten() {
-                                        let ref_path = ref_entry.path();
+                                    // Path order, so every machine drops the
+                                    // same files when they do not all fit.
+                                    let mut ref_paths: Vec<PathBuf> =
+                                        ref_entries.flatten().map(|e| e.path()).collect();
+                                    ref_paths.sort();
+                                    for ref_path in ref_paths {
                                         if !ref_path.extension().is_some_and(|e| e == "md") {
                                             continue;
                                         }
@@ -260,14 +286,30 @@ fn load_skills_from_dir(
                                             );
                                             continue;
                                         };
-                                        if let Ok(ref_content) = std::fs::read_to_string(&ref_path)
-                                        {
-                                            let ref_name = ref_path
-                                                .file_name()
-                                                .unwrap_or_default()
-                                                .to_string_lossy()
-                                                .to_string();
-                                            references.push((ref_name, ref_content));
+                                        match read_skill_file(&ref_path) {
+                                            Ok(ref_content) => {
+                                                references_bytes += ref_content.len();
+                                                if references_bytes
+                                                    > crate::constants::MAX_SKILL_REFERENCES_BYTES
+                                                {
+                                                    warn!(
+                                                        "Skill '{name}': its references are \
+                                                         over the total size limit; the rest \
+                                                         are not loaded"
+                                                    );
+                                                    break;
+                                                }
+                                                let ref_name = ref_path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                                    .to_string();
+                                                references.push((ref_name, ref_content));
+                                            }
+                                            Err(e) => warn!(
+                                                "Skill '{name}': ignoring reference '{}': {e}",
+                                                ref_path.display()
+                                            ),
                                         }
                                     }
                                 }
@@ -347,7 +389,7 @@ fn load_skills_from_dir(
                     }
                 }
                 Err(e) => {
-                    debug!("Failed to read {}: {e}", skill_file.display());
+                    warn!("Skipping skill {}: {e}", skill_file.display());
                 }
             }
         }

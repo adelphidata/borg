@@ -104,6 +104,15 @@ fn within_highlight_limits(code: &str) -> bool {
     true
 }
 
+/// Whether a shell block holds a word long enough to make the shell grammar
+/// backtrack over it. Other grammars do not have this cost.
+fn has_slow_shell_token(syntax: &SyntaxReference, code: &str) -> bool {
+    syntax.scope.build_string().starts_with("source.shell")
+        && code
+            .split_ascii_whitespace()
+            .any(|token| token.len() > crate::tui::constants::HIGHLIGHT_MAX_SHELL_TOKEN_BYTES)
+}
+
 /// Highlight a multi-line code block. Returns one [`Line`] per source line.
 ///
 /// For unknown languages, oversized input, or when highlighting fails, falls
@@ -121,6 +130,9 @@ fn highlight_with_theme(code: &str, lang: &str, theme_ref: &Theme) -> Vec<Line<'
     let Some(syntax) = find_syntax(ss, lang) else {
         return fallback_lines(code);
     };
+    if has_slow_shell_token(syntax, code) {
+        return fallback_lines(code);
+    }
     let mut h = HighlightLines::new(syntax, theme_ref);
 
     let mut out = Vec::new();
@@ -161,7 +173,8 @@ fn fallback_lines(code: &str) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use crate::tui::constants::{
-        HIGHLIGHT_MAX_LINES, HIGHLIGHT_MAX_LINE_BYTES, HIGHLIGHT_MAX_TOTAL_BYTES,
+        HIGHLIGHT_MAX_LINES, HIGHLIGHT_MAX_LINE_BYTES, HIGHLIGHT_MAX_SHELL_TOKEN_BYTES,
+        HIGHLIGHT_MAX_TOTAL_BYTES,
     };
 
     /// A single very long line is the worst case for syntect's regex engine and
@@ -186,6 +199,27 @@ mod tests {
             long.as_str(),
             "text must be preserved byte-for-byte"
         );
+    }
+
+    /// One long word in a command is drawn plain, with its text intact. A long
+    /// command of short words, and a long word in another language, keep
+    /// their colors.
+    #[test]
+    fn a_long_shell_token_is_drawn_plain() {
+        let token = "QUJD".repeat(HIGHLIGHT_MAX_SHELL_TOKEN_BYTES / 4 + 1);
+        for lang in ["bash", "sh"] {
+            let code = format!("echo \"hi\" {token} --out=x");
+            let lines = highlight_code_block(&code, lang);
+            assert_eq!(lines.len(), 1, "{lang}");
+            assert_eq!(lines[0].spans.len(), 1, "{lang}: not drawn plain");
+            assert_eq!(lines[0].spans[0].content.as_ref(), code, "{lang}");
+        }
+
+        let short_words = format!("echo \"hi\" {}", "word ".repeat(400));
+        assert!(short_words.len() > HIGHLIGHT_MAX_SHELL_TOKEN_BYTES);
+        assert!(highlight_code_block(&short_words, "bash")[0].spans.len() > 1);
+        let rust = format!("let x = \"{token}\";");
+        assert!(highlight_code_block(&rust, "rust")[0].spans.len() > 1);
     }
 
     #[test]

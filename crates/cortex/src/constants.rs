@@ -322,6 +322,12 @@ pub const IMAGE_RETIRE_BATCH: usize = 8;
 /// a header not found within this window counts as unreadable.
 pub const IMAGE_HEADER_B64_PREFIX_CHARS: usize = 96_000;
 
+/// Largest `SKILL.md` or skill reference file that is loaded or saved.
+pub const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
+
+/// Most reference text one skill may load, over all its files.
+pub const MAX_SKILL_REFERENCES_BYTES: usize = 4 * 1024 * 1024;
+
 /// Max document file size for Markdown conversion (100 MB). Conversion reads
 /// the whole file into memory and expands it into a document model, so the
 /// ceiling guards peak RSS — it is not a correctness limit.
