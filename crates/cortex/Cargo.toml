@@ -137,7 +137,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 libc = { workspace = true }
 wiremock = "0.6"
 libsql = { workspace = true }
-wasm-encoder = "0.263"
+wasm-encoder = "0.264"
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 opentelemetry = { workspace = true, features = ["testing"] }
 # The wire-log ceiling test sends records the way `tungstenite` does: through
