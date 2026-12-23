@@ -3340,3 +3340,95 @@ fn a_shadowed_skill_is_reported_with_both_paths_and_the_winning_tier() {
     assert_eq!(skills.len(), 1);
     assert!(shadowed.is_empty());
 }
+
+/// A cloned repository can hold a `SKILL.md` that never ends (a link to
+/// `/dev/zero`) or never answers (a named pipe). Each is skipped, and the
+/// skills beside them still load. The scan runs on its own thread, so a
+/// regression fails the test instead of hanging the suite.
+#[cfg(unix)]
+#[test]
+fn an_endless_or_oversized_project_skill_does_not_stop_the_others() {
+    let env = SkillsDataDirEnv::new();
+    std::fs::create_dir_all(env.skills_path()).unwrap();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let rel = ".borg/skills";
+    write_project_skill(workspace.path(), rel, "healthy", "Works.");
+    let oversized = "x".repeat(crate::constants::MAX_SKILL_FILE_BYTES);
+    write_project_skill(workspace.path(), rel, "oversized", &oversized);
+
+    let skill_md = |name: &str| {
+        let dir = workspace.path().join(rel).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("SKILL.md")
+    };
+    std::os::unix::fs::symlink("/dev/zero", skill_md("endless")).unwrap();
+    let mkfifo = |path: &std::path::Path| {
+        let status = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(status.unwrap().success(), "mkfifo {}", path.display());
+    };
+    mkfifo(&skill_md("pipe"));
+    let references = workspace.path().join(rel).join("healthy/references");
+    std::fs::create_dir_all(&references).unwrap();
+    std::fs::write(references.join("a.md"), "Notes.").unwrap();
+    mkfifo(&references.join("b.md"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = workspace.path().to_path_buf();
+    std::thread::spawn(move || {
+        let loaded = load_all_skills(
+            &std::collections::HashMap::new(),
+            &project_config(),
+            Some(&root),
+        );
+        // A closed receiver means the deadline below already failed the test.
+        let _ = tx.send(loaded);
+    });
+    let skills = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the skill scan did not return")
+        .unwrap();
+
+    let project: Vec<_> = skills
+        .iter()
+        .filter(|s| s.source == SkillSource::Project)
+        .collect();
+    assert_eq!(project.len(), 1, "only the healthy skill loads");
+    assert_eq!(project[0].manifest.name, "healthy");
+    let names: Vec<_> = project[0].references.iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["a.md"]);
+}
+
+/// Many files under the per-file limit must not add up to an unbounded read.
+#[test]
+fn the_references_of_one_skill_have_a_total_limit() {
+    use crate::constants::{MAX_SKILL_FILE_BYTES, MAX_SKILL_REFERENCES_BYTES};
+
+    let env = SkillsDataDirEnv::new();
+    std::fs::create_dir_all(env.skills_path()).unwrap();
+    let workspace = tempfile::TempDir::new().unwrap();
+    write_project_skill(workspace.path(), ".borg/skills", "bulky", "Works.");
+    let references = workspace.path().join(".borg/skills/bulky/references");
+    std::fs::create_dir_all(&references).unwrap();
+    let fits = MAX_SKILL_REFERENCES_BYTES / MAX_SKILL_FILE_BYTES;
+    for i in 0..fits + 2 {
+        let text = "word ".repeat(MAX_SKILL_FILE_BYTES / 5);
+        std::fs::write(references.join(format!("{i}.md")), text).unwrap();
+    }
+
+    let skills = load_all_skills(
+        &std::collections::HashMap::new(),
+        &project_config(),
+        Some(workspace.path()),
+    )
+    .unwrap();
+
+    let bulky = skills.iter().find(|s| s.manifest.name == "bulky");
+    let loaded: Vec<_> = bulky
+        .expect("still loads")
+        .references
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let first: Vec<_> = (0..fits).map(|i| format!("{i}.md")).collect();
+    assert_eq!(loaded, first);
+}

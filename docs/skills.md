@@ -94,7 +94,7 @@ The skills folder has one door for the agent's patch tool: `apply_patch` with `t
 1. **Paths.** Plain relative paths under the skills folder, each inside a skill's folder; no built-in skill's folder.
 2. **Spelling.** Plain names joined by `/`: no empty, `.` or `..` part, no `\`, no name that ends in a dot or a space. ASCII names only. `SKILL.md` and `references` are spelled exactly so. A name that is on disk is spelled as the disk spells it, and one patch does not spell a name two ways. A name must mean one file on every filesystem, or the check below could judge one file while another is loaded.
 3. **Pin.** No file of a pinned skill. A pin is matched by the folder's exact name.
-4. **Result.** Borg works out what the skill would be after the patch (`SKILL.md` and `references/*.md`) and runs the loader's prompt-injection scan on that. A high-risk result is refused and nothing is written: the loader would never load it. A result that is only flagged is written, and loads inside a warning wrapper as before. If Borg cannot read the skill to judge it, nothing is written.
+4. **Result.** Borg works out what the skill would be after the patch (`SKILL.md` and `references/*.md`) and runs the loader's prompt-injection scan on that. A high-risk result is refused and nothing is written: the loader would never load it. A result that is only flagged is written, and loads inside a warning wrapper as before. A patch that writes a file over 1 MiB is refused too, because the loader skips such a file. If Borg cannot read the skill to judge it, nothing is written.
 
 Skill patches run one at a time, so two patches cannot each pass alone and together make a skill that would be refused.
 
@@ -121,6 +121,10 @@ smuggling) is excluded from the catalog, from `skill_list`, and from invocation.
 A flagged one loads wrapped in an injection warning. This matters more here than
 for user skills: a repo arrives with a `git pull`, not by your own hand, and its
 skills change every time you pull.
+
+**Size limits.** A `SKILL.md` or reference file over 1 MiB, or one that is not a
+regular file, is skipped with a warning, and one skill loads at most 4 MiB of
+references.
 
 Only a session that has a workspace loads them. `borgd`'s own working directory
 is not any session's workspace, so no workspace means no project skills rather

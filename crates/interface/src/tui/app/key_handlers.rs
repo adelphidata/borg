@@ -544,7 +544,7 @@ impl<'a> App<'a> {
                     // The message is shown only in the queue preview widget
                     // until the agent finishes; on drain it gets pushed
                     // to scrollback as a normal user cell.
-                    let images = self.composer.take_image_attachments();
+                    let images = self.composer.take_image_attachments_in(&text);
                     self.queued_messages
                         .push_back(QueuedMessage { text, images });
                 }

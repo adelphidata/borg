@@ -1208,6 +1208,7 @@ impl<'a> App<'a> {
         // BEFORE built-in dispatch so a custom command isn't rejected as
         // "unknown command", and so it can never shadow a built-in (the
         // popup already drops collisions; this is a second guard).
+        let typed = input;
         let expanded_owned = self.expand_custom_command(input.trim());
         let input: &str = match &expanded_owned {
             Some(s) => s.as_str(),
@@ -1233,7 +1234,9 @@ impl<'a> App<'a> {
         });
         self.cells.push(HistoryCell::assistant(String::new(), true));
 
-        let images = self.composer.take_image_attachments();
+        // Matched against what was typed: a command template may leave its
+        // arguments, and an image marker among them, out of the prompt.
+        let images = self.composer.take_image_attachments_in(typed);
 
         // Client-side `@path` expansion. Files get read (≤50 KB),
         // directories get listed (depth 1), blocked/missing paths
@@ -1355,6 +1358,29 @@ impl App<'_> {
 
     /// Apply a Ctrl+V clipboard read: attach an image, or paste text as the
     /// terminal would have.
+    /// Attach the clipboard's image when the terminal pasted nothing. Only an
+    /// idle composer that has the keys takes it: elsewhere the next key would
+    /// replace the text and the image's marker with it.
+    /// Text is left alone: the terminal had its chance to paste it.
+    pub(super) fn handle_empty_paste(
+        &mut self,
+        read: impl FnOnce() -> Option<ClipboardPaste>,
+    ) -> AppAction {
+        let composer_has_focus = matches!(self.state, AppState::Idle)
+            && !self.any_popup_visible()
+            && !self.command_popup.is_visible()
+            && !self.file_popup.is_visible()
+            && !self.composer.is_searching()
+            && matches!(self.backtrack, BacktrackPhase::Inactive)
+            && !self.bottom_pane.is_active();
+        if composer_has_focus {
+            if let Some(image @ ClipboardPaste::Image(..)) = read() {
+                return self.apply_clipboard_paste(image);
+            }
+        }
+        AppAction::Continue
+    }
+
     pub(super) fn apply_clipboard_paste(&mut self, paste: ClipboardPaste) -> AppAction {
         match paste {
             ClipboardPaste::Image(bytes, mime) => {
@@ -1422,6 +1448,16 @@ pub(super) fn read_clipboard() -> Option<ClipboardPaste> {
             .ok()
     };
     classify_clipboard(png, text)
+}
+
+/// [`read_clipboard`], unless the session is remote: a paste over SSH comes
+/// from the user's own machine, and this one's clipboard is not theirs.
+pub(super) fn read_local_clipboard() -> Option<ClipboardPaste> {
+    use crate::terminal_setup::{is_remote_shell_session, ProcessEnv};
+    if is_remote_shell_session(&ProcessEnv) {
+        return None;
+    }
+    read_clipboard()
 }
 
 /// Decide what a clipboard read pastes. An image wins; text that names an

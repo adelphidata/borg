@@ -12,6 +12,8 @@ use super::paste_burst::PasteBurst;
 use super::theme;
 
 pub struct ImageAttachment {
+    /// The `[Image #n]` text that stands for the image in the composer.
+    pub marker: String,
     pub data: Vec<u8>,
     pub mime_type: String,
 }
@@ -785,12 +787,21 @@ impl<'a> Composer<'a> {
         let n = self.image_attachments.len() + 1;
         let placeholder = format!("[Image #{n}]");
         self.textarea.insert_str(&placeholder);
-        self.image_attachments
-            .push(ImageAttachment { data, mime_type });
+        self.image_attachments.push(ImageAttachment {
+            marker: placeholder,
+            data,
+            mime_type,
+        });
     }
 
-    pub fn take_image_attachments(&mut self) -> Vec<ImageAttachment> {
-        std::mem::take(&mut self.image_attachments)
+    /// Take the attachments to send with `text`. One whose marker is no longer
+    /// in it is dropped: recalling a prompt, rewinding or deleting the marker
+    /// replaces the text only, and the user must not send an image they
+    /// cannot see.
+    pub fn take_image_attachments_in(&mut self, text: &str) -> Vec<ImageAttachment> {
+        let mut images = std::mem::take(&mut self.image_attachments);
+        images.retain(|image| text.contains(&image.marker));
+        images
     }
 
     pub fn set_image_attachments(&mut self, images: Vec<ImageAttachment>) {

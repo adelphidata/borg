@@ -64,6 +64,41 @@ fn strip_urls(text: &str) -> String {
         .collect()
 }
 
+/// How long to wait for the end of a body after its completion marker.
+const DRAIN_AFTER_MARKER: Duration = Duration::from_millis(100);
+
+/// Bytes read after the marker before giving up on a body that goes on.
+const DRAIN_AFTER_MARKER_MAX_BYTES: usize = 64;
+
+/// Read the end of a body whose completion marker was already seen.
+///
+/// An HTTP/1.1 connection goes back to the pool only after its body is read
+/// to the end, and the end of a chunked body can arrive after the marker.
+/// Dropping the body at the marker closes the connection, so the next request
+/// pays for a new TCP and TLS handshake. The response is complete, so a slow,
+/// broken or overlong tail is not an error: the connection is just not reused.
+async fn drain_after_marker<S, B, E>(stream: &mut S, cancel: &CancellationToken)
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    let to_end = async {
+        let mut read = 0;
+        while let Some(Ok(chunk)) = stream.next().await {
+            read += chunk.as_ref().len();
+            if read > DRAIN_AFTER_MARKER_MAX_BYTES {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = tokio::time::sleep(DRAIN_AFTER_MARKER) => {}
+        _ = to_end => {}
+    }
+}
+
 /// Process an SSE byte stream, dispatching each non-empty data line to `parse_line`.
 ///
 /// Handles: cancellation, per-chunk timeouts, buffer overflow, line splitting,
@@ -219,6 +254,7 @@ where
                             return Ok(StreamEnd::Stopped);
                         }
                     }
+                    drain_after_marker(&mut stream, cancel).await;
                     return Ok(StreamEnd::Marker);
                 }
                 SseAction::Error(e) => return Err(e),
@@ -638,5 +674,98 @@ mod tests {
             strip_urls("error sending request\n  url: https://x.test/v1\n  cause: reset"),
             "error sending request\n  url: <url>\n  cause: reset"
         );
+    }
+
+    fn done_on_marker(line: &str) -> SseAction {
+        match line {
+            "data: [DONE]" => SseAction::Done(vec![StreamEvent::Done]),
+            _ => SseAction::Continue,
+        }
+    }
+
+    /// The end of a chunked body can arrive after the completion marker. The
+    /// connection must still serve the next request.
+    #[tokio::test]
+    async fn a_connection_is_reused_when_the_body_ends_after_the_marker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while socket.read_exact(&mut byte).await.is_ok() {
+                        request.push(byte[0]);
+                        if !request.ends_with(b"\r\n\r\n") {
+                            continue;
+                        }
+                        request.clear();
+                        let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                                    e\r\ndata: [DONE]\n\n\r\n";
+                        if socket.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if socket.write_all(b"0\r\n\r\n").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = crate::llm::credentialed_http_client().unwrap();
+        for _ in 0..3 {
+            let (tx, _rx) = mpsc::channel(16);
+            let body = client.get(&url).send().await.unwrap().bytes_stream();
+            let end = process_sse_stream(
+                body,
+                &tx,
+                &CancellationToken::new(),
+                5,
+                1024 * 1024,
+                done_on_marker,
+            )
+            .await;
+            assert_eq!(end.expect("marker end"), StreamEnd::Marker);
+            // The pool takes the connection back on its own task.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "connection not reused");
+    }
+
+    /// A server that holds the body open, or keeps sending, after the marker
+    /// must not hold up a finished answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_does_not_end_after_the_marker_is_given_up() {
+        let marker =
+            || futures_util::stream::iter([Ok::<_, std::io::Error>(b"data: [DONE]\n".to_vec())]);
+        let silent = marker().chain(futures_util::stream::pending()).boxed();
+        let endless = marker()
+            .chain(futures_util::stream::repeat_with(|| Ok(vec![b'x'; 32])))
+            .boxed();
+        for (name, stream) in [("silent", silent), ("endless", endless)] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let started = tokio::time::Instant::now();
+            let end = process_sse_stream(
+                stream,
+                &tx,
+                &CancellationToken::new(),
+                60,
+                1024 * 1024,
+                done_on_marker,
+            )
+            .await;
+            assert_eq!(end.expect("marker end"), StreamEnd::Marker, "{name}");
+            assert!(started.elapsed() < Duration::from_secs(1), "{name}");
+            assert!(matches!(rx.recv().await, Some(StreamEvent::Done)), "{name}");
+        }
     }
 }

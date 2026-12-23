@@ -63,7 +63,7 @@ pub fn user_skill_dir(root: &Path, name: &str) -> Option<PathBuf> {
         .map(|entry| entry.path())
         .collect();
     let declares = |dir: &Path| {
-        std::fs::read_to_string(dir.join("SKILL.md"))
+        super::loader::read_skill_file(&dir.join("SKILL.md"))
             .ok()
             .and_then(|content| parse_skill_md(&content).ok())
             .is_some_and(|(manifest, _)| manifest.name == name)
@@ -104,7 +104,7 @@ pub fn skill_source(name: &str) -> Result<Option<String>> {
     let Some(dir) = user_skill_dir(&root, name) else {
         return Ok(None);
     };
-    let content = std::fs::read_to_string(dir.join("SKILL.md"))
+    let content = super::loader::read_skill_file(&dir.join("SKILL.md"))
         .with_context(|| format!("read {}", dir.join("SKILL.md").display()))?;
     Ok(Some(content))
 }
@@ -123,6 +123,14 @@ pub fn write_user_skill(name: &str, content: &str) -> Result<PathBuf> {
 /// [`write_user_skill`] against an explicit skills root.
 pub fn write_user_skill_in(root: &Path, name: &str, content: &str) -> Result<PathBuf> {
     validate_user_skill_name(name)?;
+    // The loader skips a larger file, so saving one would lose the skill.
+    let cap = crate::constants::MAX_SKILL_FILE_BYTES;
+    if content.len() > cap {
+        bail!(
+            "this skill is {} bytes and the limit is {cap}; move long reference text out of it",
+            content.len()
+        );
+    }
     let (manifest, _) = parse_skill_md(content)?;
     if manifest.name != name {
         bail!(
@@ -256,6 +264,22 @@ mod tests {
 
         let folds = tmp.path().join("TRIP-LOG").exists();
         assert_eq!(found, folds.then_some(dir));
+    }
+
+    /// The loader skips an oversized file, so a save that went through would
+    /// replace a working skill with one that is never loaded.
+    #[test]
+    fn an_oversized_save_is_refused_and_keeps_the_old_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = |body: &str| format!("---\nname: tide-log\ndescription: d\n---\n{body}");
+        let dir = write_user_skill_in(tmp.path(), "tide-log", &skill("works")).unwrap();
+
+        let big = skill(&"x".repeat(crate::constants::MAX_SKILL_FILE_BYTES));
+        let err = write_user_skill_in(tmp.path(), "tide-log", &big).unwrap_err();
+
+        assert!(err.to_string().contains("limit"), "{err}");
+        let kept = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert_eq!(kept, skill("works"));
     }
 
     #[test]

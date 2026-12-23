@@ -217,7 +217,7 @@ pub fn bundled_vs_user_skill(
     skills_dir: &std::path::Path,
 ) -> Option<(&'static str, String)> {
     let bundled = bundled_skill_content(name)?;
-    let user = std::fs::read_to_string(skills_dir.join(name).join("SKILL.md")).ok()?;
+    let user = loader::read_skill_file(&skills_dir.join(name).join("SKILL.md")).ok()?;
     Some((bundled, user))
 }
 
@@ -230,7 +230,7 @@ pub fn modified_bundled_skills(skills_dir: &std::path::Path) -> Vec<BundledSkill
     let mut out = Vec::new();
     for (name, bundled) in BUNDLED_SKILLS {
         let path = skills_dir.join(name).join("SKILL.md");
-        let Ok(user_content) = std::fs::read_to_string(&path) else {
+        let Ok(user_content) = loader::read_skill_file(&path) else {
             continue;
         };
         out.push(BundledSkillOverride {

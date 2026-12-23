@@ -50,6 +50,12 @@ pub const HIGHLIGHT_MAX_LINES: usize = 10_000;
 /// above while being the worst case for the regex engine.
 pub const HIGHLIGHT_MAX_LINE_BYTES: usize = 4 * 1024;
 
+/// Length of a single whitespace-separated token above which a *shell* block is
+/// not highlighted. The shell grammar rescans the rest of a word at each of its
+/// characters, so a base64 blob well under the line limit still costs time
+/// quadratic in its length, on every frame that redraws it.
+pub const HIGHLIGHT_MAX_SHELL_TOKEN_BYTES: usize = 512;
+
 // Live tool-output streaming retains raw lines in the ToolStreaming history
 // cell until the tool completes. Only the last few lines are ever rendered,
 // but without retention caps a long-running (or newline-free) stream grows
