@@ -642,6 +642,7 @@ impl Config {
         config.adopt_stored_api_key(&stored_keys);
         config.keep_stored_api_keys(&stored_keys);
         config.adopt_default_model();
+        config.security.keep_agent_login_files_blocked();
         config
     }
 

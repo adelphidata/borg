@@ -1172,7 +1172,9 @@ fn build_generic_webhook_router(config: &Config) -> Router {
     router(WebhookState {
         db_open: db_open_factory(),
         gate: build_ingress_gate(config),
-        sink: crate::generic_webhook::arc_sink(),
+        sink: crate::generic_webhook::arc_sink(Duration::from_millis(
+            config.gateway.request_timeout_ms,
+        )),
         replay: Arc::new(crate::generic_webhook::ReplayGuard::default()),
     })
 }

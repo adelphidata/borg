@@ -384,7 +384,9 @@ impl PlatformHome {
         // The platform attests the pod from this token itself, so it travels
         // as evidence in the body, never as a credential header a proxy or
         // log could take for a session token.
-        let response = cortex::http::shared()
+        // The `credentialed` client stops at a redirect to another origin,
+        // where a 307/308 would repeat this body.
+        let response = cortex::http::credentialed()
             .post(&url)
             .json(&CallBody {
                 token: token.trim(),

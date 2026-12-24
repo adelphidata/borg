@@ -106,12 +106,26 @@ pub const CREDENTIAL_HOME_PATHS: &[&str] = &[
     // Cluster and registry credentials (`config`, `config.json`).
     ".kube",
     ".docker",
-    // Login tokens of coding-agent CLIs. The exact files, not their
-    // directories: a project's own `.claude/` folder holds instructions and
-    // settings that must stay readable.
+    // Login tokens of coding-agent CLIs ([`AGENT_CLI_LOGIN_FILES`]).
     ".codex/auth.json",
     ".claude/.credentials.json",
 ];
+
+/// Login tokens of coding-agent CLIs, relative to `$HOME`. The exact files,
+/// not their directories: a project's own `.claude/` folder holds
+/// instructions and settings that must stay readable.
+///
+/// Two rules follow from the fact that these names are only credentials
+/// under the home directory:
+///
+/// * the effective `security.blocked_paths` always holds them, also when a
+///   stored list predates them (`security.allowed_paths` lifts one);
+/// * the sandbox denies them under `$HOME` only. A deny under a workspace
+///   root would also guard the project's `.claude/` directory against
+///   rename and removal, which breaks ordinary work in a repository.
+///
+/// Must stay a subset of [`CREDENTIAL_HOME_PATHS`].
+pub const AGENT_CLI_LOGIN_FILES: &[&str] = &[".codex/auth.json", ".claude/.credentials.json"];
 
 /// Sensitive subpaths under `$HOME` that the Seatbelt and Bubblewrap profiles
 /// deny reads to as a defense-in-depth backstop, even though `file-read*` is

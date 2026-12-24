@@ -40,7 +40,7 @@ pub type WorkFn = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Ensures work items targeting the same session key are processed in order,
 /// while different sessions can be processed concurrently (up to semaphore limit).
 pub struct SessionQueue {
-    senders: Arc<Mutex<HashMap<String, mpsc::Sender<WorkFn>>>>,
+    senders: Arc<Senders>,
     semaphore: Arc<Semaphore>,
     /// Most live consumers one sender may hold at once.
     max_sessions_per_sender: usize,
@@ -187,7 +187,7 @@ impl SessionQueue {
         senders.insert(session_key, tx);
 
         tokio::spawn(async move {
-            session_consumer(&key, rx, semaphore).await;
+            session_consumer(&key, rx, semaphore, &cleanup_senders, &tx_for_cleanup).await;
             // Only our own sender. An enqueue that saw the closed channel may
             // already have installed a replacement consumer; removing its
             // sender would let a third one start and run two turns for one
@@ -222,6 +222,9 @@ fn remove_if_same(
     }
 }
 
+/// The map of live consumers: session key → the sender of its queue.
+type Senders = Mutex<HashMap<String, mpsc::Sender<WorkFn>>>;
+
 /// Process work items for a single session sequentially.
 /// Acquires a semaphore permit before each work item to respect global concurrency limits.
 /// Exits after IDLE_TIMEOUT of inactivity.
@@ -229,36 +232,74 @@ async fn session_consumer(
     session_key: &str,
     mut rx: mpsc::Receiver<WorkFn>,
     semaphore: Arc<Semaphore>,
+    senders: &Senders,
+    own_tx: &mpsc::Sender<WorkFn>,
 ) {
     loop {
-        match tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await {
-            Ok(Some(first_work)) => {
-                // Coalesce: collect additional work items that arrive within the window.
-                // This handles rapid-fire messages (e.g. 10 Slack messages in 1 second).
-                let mut batch: Vec<WorkFn> = vec![first_work];
-                let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
-                while let Ok(Some(work)) = tokio::time::timeout_at(deadline, rx.recv()).await {
-                    batch.push(work);
-                }
-
-                // Acquire global concurrency permit
-                let _permit = match semaphore.acquire().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        warn!("Session queue semaphore closed for '{session_key}'");
-                        break;
-                    }
-                };
-
-                for work in batch {
-                    work.await;
-                }
-            }
+        let first_work = match tokio::time::timeout(IDLE_TIMEOUT, rx.recv()).await {
+            Ok(Some(work)) => work,
             Ok(None) => break,
+            Err(_) => match take_or_retire(session_key, &mut rx, senders, own_tx).await {
+                Some(work) => work,
+                None => break,
+            },
+        };
+
+        // Coalesce: collect additional work items that arrive within the window.
+        // This handles rapid-fire messages (e.g. 10 Slack messages in 1 second).
+        let mut batch: Vec<WorkFn> = vec![first_work];
+        let deadline = tokio::time::Instant::now() + COALESCE_WINDOW;
+        while let Ok(Some(work)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            batch.push(work);
+        }
+
+        // Acquire global concurrency permit
+        let _permit = match semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => {
+                warn!("Session queue semaphore closed for '{session_key}'");
+                break;
+            }
+        };
+
+        for work in batch {
+            work.await;
+        }
+    }
+    // Closed by `take_or_retire`, or never to be read again. A caller that
+    // took its handle before the consumer left the map can still have sent:
+    // that work was accepted, so it runs.
+    rx.close();
+    while let Ok(work) = rx.try_recv() {
+        match semaphore.acquire().await {
+            Ok(_permit) => work.await,
             Err(_) => break,
         }
     }
     info!("Session consumer for '{session_key}' exiting");
+}
+
+/// An idle consumer's exit, decided under the map lock: the work that
+/// arrived at the last moment, or `None` once the consumer has left the map
+/// and closed its queue.
+///
+/// A sender that got work in between the idle timer and the exit was told
+/// the work is queued. Without the lock that work would be dropped with the
+/// queue; with it, a caller either finds this consumer still taking work or
+/// finds none and starts a new one.
+async fn take_or_retire(
+    session_key: &str,
+    rx: &mut mpsc::Receiver<WorkFn>,
+    senders: &Senders,
+    own_tx: &mpsc::Sender<WorkFn>,
+) -> Option<WorkFn> {
+    let mut senders = senders.lock().await;
+    if let Ok(work) = rx.try_recv() {
+        return Some(work);
+    }
+    remove_if_same(&mut senders, session_key, own_tx);
+    rx.close();
+    None
 }
 
 #[cfg(test)]
@@ -532,6 +573,72 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // All 5 should have been processed (coalescing groups them but still runs each)
         assert_eq!(call_count.load(Ordering::SeqCst), 5);
+    }
+
+    /// Work that arrives as the idle timer fires was accepted, so it must
+    /// run: the consumer takes it and stays. With nothing waiting it leaves
+    /// the map and closes the queue, and a later sender is told so.
+    #[tokio::test]
+    async fn an_idle_consumer_takes_late_work_before_it_retires() {
+        let senders: Senders = Mutex::new(HashMap::new());
+        let (tx, mut rx) = mpsc::channel::<WorkFn>(4);
+        senders
+            .lock()
+            .await
+            .insert("chan:s".to_string(), tx.clone());
+        let ran = Arc::new(AtomicU32::new(0));
+        let counted = ran.clone();
+        tx.try_send(Box::pin(async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap_or_else(|_| panic!("queue has room"));
+
+        let late = take_or_retire("chan:s", &mut rx, &senders, &tx)
+            .await
+            .expect("late work must be taken, not dropped");
+        late.await;
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(
+            senders.lock().await.contains_key("chan:s"),
+            "a consumer with work stays in the map"
+        );
+
+        assert!(take_or_retire("chan:s", &mut rx, &senders, &tx)
+            .await
+            .is_none());
+        assert!(senders.lock().await.is_empty(), "retired: out of the map");
+        assert!(
+            matches!(
+                tx.try_send(Box::pin(async {})),
+                Err(mpsc::error::TrySendError::Closed(_))
+            ),
+            "a retired consumer's queue must refuse work, not accept and drop it"
+        );
+    }
+
+    /// End to end: work sent on a handle taken before the consumer retired
+    /// still runs, and work after an idle exit starts a new consumer.
+    #[tokio::test(start_paused = true)]
+    async fn work_after_an_idle_exit_still_runs() {
+        let queue = SessionQueue::new(4);
+        let ran = Arc::new(AtomicU32::new(0));
+        for _ in 0..2 {
+            let counted = ran.clone();
+            assert!(
+                queue
+                    .try_enqueue(
+                        "chan:s".to_string(),
+                        Box::pin(async move {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    )
+                    .await
+            );
+            // Past the idle timeout: the consumer retires in between.
+            tokio::time::sleep(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+            assert_eq!(queue.active_sessions().await, 0, "idle consumer left");
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
     }
 
     /// A consumer that exits after its replacement is installed must not

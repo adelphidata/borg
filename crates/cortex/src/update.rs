@@ -725,7 +725,10 @@ fn stage_binary(new_binary: &std::path::Path, staged: &std::path::Path) -> Resul
         let perms = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(staged, perms).context("Failed to set executable permissions")?;
     }
-    std::fs::File::open(staged)
+    // Opened for writing: Windows refuses to flush a read-only handle.
+    std::fs::File::options()
+        .write(true)
+        .open(staged)
         .and_then(|file| file.sync_all())
         .with_context(|| format!("Failed to flush {}", staged.display()))?;
     Ok(())

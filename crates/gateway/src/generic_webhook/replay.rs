@@ -103,9 +103,20 @@ impl ReplayGuard {
         Receipt::Fresh
     }
 
-    /// Drop a receipt whose request was not handed on after all, so the
-    /// upstream's retry of the same signed request is not taken for a replay.
-    pub fn forget(&self, key: &ReceiptKey) {
+    /// Hold a fresh receipt until the request is handed on. Unless
+    /// [`PendingReceipt::keep`] is called the receipt is dropped again, so
+    /// the upstream's retry of a request that went nowhere — refused by the
+    /// sink, or cut off when the caller hung up mid-request — is not taken
+    /// for a replay.
+    pub fn pending(&self, key: ReceiptKey) -> PendingReceipt<'_> {
+        PendingReceipt {
+            guard: self,
+            key,
+            keep: false,
+        }
+    }
+
+    fn forget(&self, key: &ReceiptKey) {
         self.lock().expires_at.remove(key);
     }
 
@@ -115,6 +126,29 @@ impl ReplayGuard {
         self.receipts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A recorded receipt whose request is not handed on yet. See
+/// [`ReplayGuard::pending`].
+pub struct PendingReceipt<'a> {
+    guard: &'a ReplayGuard,
+    key: ReceiptKey,
+    keep: bool,
+}
+
+impl PendingReceipt<'_> {
+    /// The request was handed on: its receipt stays until it expires.
+    pub fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PendingReceipt<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.guard.forget(&self.key);
+        }
     }
 }
 
@@ -164,12 +198,18 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_receipt_admits_the_retry() {
+    fn a_pending_receipt_is_dropped_unless_kept() {
         let guard = ReplayGuard::default();
         let key = receipt_key("alerts", NOW, b"{}");
         assert_eq!(guard.record(key, NOW, NOW), Receipt::Fresh);
-        guard.forget(&key);
-        assert_eq!(guard.record(key, NOW, NOW), Receipt::Fresh);
+        drop(guard.pending(key));
+        assert_eq!(
+            guard.record(key, NOW, NOW),
+            Receipt::Fresh,
+            "a request that went nowhere must admit its retry"
+        );
+        guard.pending(key).keep();
+        assert_eq!(guard.record(key, NOW, NOW), Receipt::Duplicate);
     }
 
     #[test]

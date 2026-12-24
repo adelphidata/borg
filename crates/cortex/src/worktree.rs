@@ -316,6 +316,7 @@ pub async fn add(repo_root: &Path, root: &Path, opts: &AddOptions) -> Result<Wor
     // The checkout runs every smudge filter the repository configures.
     run_git_neutralized(&argv, repo_root)
         .await
+        .map_err(explain_partial_clone)
         .with_context(|| format!("creating worktree '{}'", opts.name))?;
 
     // Re-read from git rather than synthesizing the entry: the checkout that
@@ -327,6 +328,21 @@ pub async fn add(repo_root: &Path, root: &Path, opts: &AddOptions) -> Result<Wor
         .into_iter()
         .find(|wt| wt.path == canonical || wt.branch.as_deref() == Some(branch.as_str()))
         .with_context(|| format!("worktree '{}' was created but is not listed", opts.name))
+}
+
+/// Name the cause when a checkout failed for files a partial clone has not
+/// downloaded. Borg's git calls never fetch (a fetch runs a program the
+/// repository's config names), so git's own "could not fetch … from promisor
+/// remote" would send the reader to look for a network fault.
+pub(crate) fn explain_partial_clone(err: anyhow::Error) -> anyhow::Error {
+    if format!("{err:#}").contains("promisor remote") {
+        return err.context(
+            "this repository is a partial clone and the files of that commit are not \
+             downloaded. Download them in the repository first (`git backfill`, or check \
+             that commit out there one time), then retry",
+        );
+    }
+    err
 }
 
 /// Find one worktree by name, path, or branch.

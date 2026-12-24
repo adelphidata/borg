@@ -199,13 +199,17 @@ async fn webhook_handler(
         }
     }
 
+    // Dropped without `keep` on every way out but success, including this
+    // handler being dropped at the await below when the caller hangs up.
+    let pending = state.replay.pending(receipt);
     if state.sink.handle(admitted).await.is_err() {
-        state.replay.forget(&receipt);
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "this webhook's queue is full; retry shortly",
         );
     }
+
+    pending.keep();
 
     (
         StatusCode::ACCEPTED,
@@ -410,6 +414,39 @@ mod tests {
         );
         assert_eq!(send().await.expect("call").status(), StatusCode::ACCEPTED);
         assert_eq!(busy.1.admitted.lock().expect("lock").len(), 1);
+    }
+
+    /// A caller that hangs up while the request waits on the sink drops
+    /// the handler. Nothing was handed on, so the retry must go through and
+    /// not be answered "duplicate".
+    #[tokio::test]
+    async fn a_request_dropped_before_the_sink_took_it_can_be_retried() {
+        struct StuckOnce(std::sync::atomic::AtomicBool, RecordingSink);
+        #[async_trait::async_trait]
+        impl AdmitSink for StuckOnce {
+            async fn handle(&self, admitted: AdmittedIngress) -> Result<(), SinkBusy> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                self.1.handle(admitted).await
+            }
+        }
+        let (mut state, _sink, created, _tmp) = make_state().await;
+        let stuck = Arc::new(StuckOnce(true.into(), RecordingSink::default()));
+        state.sink = Arc::clone(&stuck) as Arc<dyn AdmitSink>;
+        let secret = secret_hex(&created);
+        let body = r#"{"user":{"id":"u-42"},"text":"deploy started"}"#;
+        let now = chrono::Utc::now().timestamp();
+        let sig = sign(&secret, now, body.as_bytes());
+        let send = || {
+            router(state.clone()).oneshot(req("alerts", Some(&sig), Some(&now.to_string()), body))
+        };
+
+        let hung_up = tokio::time::timeout(std::time::Duration::from_millis(200), send()).await;
+        assert!(hung_up.is_err(), "the first request must still be waiting");
+
+        assert_eq!(send().await.expect("call").status(), StatusCode::ACCEPTED);
+        assert_eq!(stuck.1.admitted.lock().expect("lock").len(), 1);
     }
 
     #[tokio::test]

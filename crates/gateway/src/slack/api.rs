@@ -85,7 +85,38 @@ const SLACK_FILE_PATH_ROOTS: &[&str] = &["files-pri", "files-tmb"];
 /// segments. A list of forbidden routes cannot keep up with that, so only the
 /// file routes pass.
 fn is_slack_file_path(path: &str) -> bool {
-    let decoded = percent_decode_lossy(path);
+    // A router behind the first one can decode again, so the path must be a
+    // file route at every escape depth. A file name may hold a literal `%`;
+    // that decodes to itself and ends the loop.
+    let mut layer = path.to_string();
+    for _ in 0..MAX_ESCAPE_DEPTH {
+        let decoded = percent_decode_lossy(&layer);
+        if !is_plain_file_route(&decoded) {
+            return false;
+        }
+        if decoded == layer {
+            return true;
+        }
+        layer = decoded;
+    }
+    false
+}
+
+/// How many nested percent-escape layers a file path can have before it is
+/// refused as a route nobody can read with certainty.
+const MAX_ESCAPE_DEPTH: usize = 4;
+
+/// True when `decoded` is text that starts at a file route and holds no dot
+/// segment. A control byte or a byte sequence that is not UTF-8 (overlong
+/// dots, a NUL that cuts the path) reads one way here and another way in a
+/// router, so it never passes.
+fn is_plain_file_route(decoded: &str) -> bool {
+    if decoded
+        .chars()
+        .any(|c| c == char::REPLACEMENT_CHARACTER || c.is_control())
+    {
+        return false;
+    }
     let mut segments = decoded
         .split(['/', '\\'])
         .filter(|segment| !segment.is_empty())
@@ -97,7 +128,7 @@ fn is_slack_file_path(path: &str) -> bool {
 }
 
 /// `path` with each `%XX` escape decoded once. Bytes that are not UTF-8 become
-/// the replacement character, which matches no route name.
+/// the replacement character, which the caller refuses.
 fn percent_decode_lossy(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1807,6 +1838,29 @@ mod tests {
                     false,
                 ),
                 ("https://files.slack.com/files-pri/T1-F1/.;a/a.png", false),
+                // An escape inside an escape, for a router that decodes twice.
+                (
+                    "https://files.slack.com/files-pri/T1-F1/%252e%252e/%252e%252e/api/auth.test",
+                    false,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/%25252e%25252e/api/auth.test",
+                    false,
+                ),
+                // A NUL that cuts the path, and overlong-encoded dots.
+                (
+                    "https://files.slack.com/files-pri/T1-F1/..%00/api/auth.test",
+                    false,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/%c0%ae%c0%ae/api/auth.test",
+                    false,
+                ),
+                // A literal percent sign in a file name is still a file.
+                (
+                    "https://files.slack.com/files-pri/T1-F1/100%25%20done.png",
+                    true,
+                ),
                 ("https://files.slack.com/;x/files-pri/T1-F1/a.png", false),
                 ("https://files.slack.com/%66iles-pri/T1-F1/a.png", true),
             ];

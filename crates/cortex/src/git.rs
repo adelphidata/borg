@@ -30,8 +30,8 @@ const HOOKS_OVERRIDE: &str = "core.hooksPath=NUL";
 #[cfg(not(windows))]
 const HOOKS_OVERRIDE: &str = "core.hooksPath=/dev/null";
 
-/// Matches the config keys through which a repository names a program git
-/// runs by itself: content filter drivers and configured hooks.
+/// The config sections through which a repository names a program git runs
+/// by itself: content filter drivers and configured hooks.
 ///
 /// * `filter.<name>.clean`/`.smudge`/`.process` run during `git add` and
 ///   worktree checkout.
@@ -43,10 +43,9 @@ const HOOKS_OVERRIDE: &str = "core.hooksPath=/dev/null";
 ///   into a hook name, and the switch then disables only that one.
 ///
 /// Neither set can be enumerated ahead of time, so the names are discovered
-/// and each one is neutralized. `.*` also matches the empty subsection
-/// (`[hook ""]`, `[filter ""]`), which git accepts as a name.
-pub(crate) const EXECUTABLE_CONFIG_PATTERN: &str =
-    r"^(filter\..*\.(clean|smudge|process)|hook\..*\.(command|event))$";
+/// and each one is neutralized. Git accepts the empty subsection
+/// (`[hook ""]`, `[filter ""]`) as a name too.
+const EXECUTABLE_CONFIG_SECTIONS: [&[u8]; 2] = [b"filter.", b"hook."];
 
 /// Refuse to treat an *implicitly discovered* directory as a bare repository.
 /// A tracked subdirectory can be shaped to look like one, and git's discovery
@@ -271,8 +270,8 @@ async fn run_with_budget(
     }
 }
 
-/// Parse `git config --null --name-only --get-regexp` output (NUL-separated
-/// keys) into the set of filter driver prefixes, e.g. `filter.lfs.clean` →
+/// Parse the discovery output (NUL-separated keys) into the set of filter
+/// driver prefixes, e.g. `filter.lfs.clean` →
 /// `filter.lfs`.
 pub(crate) fn parse_filter_drivers(stdout: &str) -> Vec<String> {
     config_key_prefixes(stdout, "filter.", &[".clean", ".smudge", ".process"])
@@ -351,10 +350,7 @@ pub(crate) fn git_config_env(overrides: &[(String, String)]) -> Vec<(String, Str
 /// without overrides is exactly the case the overrides exist to prevent.
 async fn filter_neutralizing_env(cwd: &Path) -> Result<Vec<(String, String)>> {
     let (includes, filters) = tokio::join!(repo_conditional_include_probe(cwd), async {
-        config_probe_stdout(
-            "filter and hook",
-            run_config_probe(cwd, filter_discovery_argv()).await,
-        )
+        executable_config_keys(run_config_probe(cwd, filter_discovery_argv()).await)
     });
     neutralizing_env_from_probes(includes, filters)
 }
@@ -368,6 +364,10 @@ async fn run_config_probe(
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(argv).current_dir(cwd);
     harden_git_command(&mut cmd);
+    // Byte-wise matching: in a UTF-8 locale a `--get-regexp` pattern skips a
+    // key that holds a byte outside the locale, and the probe would report a
+    // repository clean that is not.
+    cmd.env("LC_ALL", "C");
     run_with_timeout(cmd).await.unwrap_or_else(|_| {
         Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -489,6 +489,46 @@ fn config_probe_stdout(
     )
 }
 
+/// The keys the filter-and-hook discovery listed, NUL-separated, or an error
+/// when the listing did not run to completion.
+///
+/// A filter or hook whose name is not valid UTF-8 is refused: the override
+/// that switches it off travels as text, and a name decoded with replacement
+/// characters would switch off some other name and leave this one armed.
+/// Other sections may carry such names (a branch, a remote) and are skipped,
+/// since no override is built from them.
+fn executable_config_keys(output: std::io::Result<std::process::Output>) -> Result<String> {
+    let output = output.context("git filter and hook discovery failed to run")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git filter and hook discovery failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let mut keys = String::new();
+    for key in output.stdout.split(|byte| *byte == 0) {
+        match std::str::from_utf8(key) {
+            Ok(key) => {
+                keys.push_str(key);
+                keys.push('\0');
+            }
+            Err(_)
+                if EXECUTABLE_CONFIG_SECTIONS
+                    .iter()
+                    .any(|s| key.starts_with(s)) =>
+            {
+                anyhow::bail!(
+                    "this repository's git config names a filter or hook that is not valid \
+                     UTF-8 ({}); remove it from the config",
+                    String::from_utf8_lossy(key)
+                )
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(keys)
+}
+
 /// Combine the two discovery probes into the neutralizing env, refusing a
 /// repository that carries its own conditional includes.
 ///
@@ -572,22 +612,19 @@ pub(crate) async fn run_git_neutralized_with_env(
     run_git_inner(args, cwd, &env).await
 }
 
-/// Argv (hardening prelude included) that lists a repository's configured
-/// filter drivers and hooks. Shared by the async and sync neutralization
-/// paths so the discovery command lives in exactly one place.
+/// Argv (hardening prelude included) for the filter-and-hook discovery.
+///
+/// It lists every key and the names are matched here, not by git: a
+/// `--get-regexp` pattern is matched in the process locale, where a name
+/// that holds a byte outside that locale matches nothing and would slip
+/// past the discovery while git still runs its program.
 pub(crate) fn filter_discovery_argv() -> Vec<&'static str> {
     let mut argv: Vec<&str> = hardened_prelude().to_vec();
-    argv.extend([
-        "config",
-        "--null",
-        "--name-only",
-        "--get-regexp",
-        EXECUTABLE_CONFIG_PATTERN,
-    ]);
+    argv.extend(["config", "--null", "--name-only", "--list"]);
     argv
 }
 
-/// Map `git config --get-regexp` discovery stdout to the `GIT_CONFIG_*` env
+/// Map the discovery stdout to the `GIT_CONFIG_*` env
 /// entries that neutralize every discovered filter driver and configured
 /// hook. Shared by the async and sync paths so the parse/encode chain isn't
 /// duplicated.
@@ -2114,12 +2151,30 @@ mod tests {
         );
     }
 
+    /// The listing keeps every text key, drops a non-text key of a section
+    /// that names no program, and refuses a non-text filter or hook name: a
+    /// lossy decode of it would build an override for a different name.
+    #[cfg(unix)]
     #[test]
-    fn discovery_pattern_lists_hook_and_filter_keys() {
-        let argv = filter_discovery_argv();
-        assert_eq!(argv.last(), Some(&EXECUTABLE_CONFIG_PATTERN));
-        assert!(EXECUTABLE_CONFIG_PATTERN.contains(r"hook\..*\.(command|event)"));
-        assert!(EXECUTABLE_CONFIG_PATTERN.contains(r"filter\..*\.(clean|smudge|process)"));
+    fn discovery_refuses_a_filter_or_hook_name_that_is_not_text() {
+        use std::os::unix::process::ExitStatusExt;
+        let listed = |stdout: &[u8]| {
+            executable_config_keys(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.to_vec(),
+                stderr: Vec::new(),
+            }))
+        };
+
+        let keys = listed(b"core.bare\0hook.lint.event\0branch.\xff.remote\0filter.f.clean\0")
+            .expect("text keys list");
+        assert_eq!(parse_configured_hooks(&keys), ["hook.lint"]);
+        assert_eq!(parse_filter_drivers(&keys), ["filter.f"]);
+
+        for armed in [&b"hook.\xff.command\0"[..], b"filter.\xff.clean\0"] {
+            let err = listed(armed).expect_err("a non-text program name must refuse");
+            assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        }
     }
 
     #[cfg(unix)]
@@ -2579,6 +2634,60 @@ mod tests {
     /// Git 2.54+ runs `hook.<name>.command` whatever `core.hooksPath` says. A
     /// guarded `worktree add` (it fires `post-checkout` and
     /// `reference-transaction`) must run none of them.
+    /// A hook or include whose name holds a byte that is not text cannot be
+    /// switched off by name, and a locale-bound pattern does not even list
+    /// it. The guarded command must refuse, not run with the hook armed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repo_config_name_that_is_not_text_refuses_the_guarded_command() {
+        use std::io::Write as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        for kind in ["hook", "include"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            init_repo_with_commit(&repo);
+            let sentinel = tmp.path().join("HOOKED");
+            let section: Vec<u8> = match kind {
+                "hook" => [
+                    b"[hook \"\xff\"]\n\tcommand = touch '".as_slice(),
+                    sentinel.as_os_str().as_bytes(),
+                    b"' #\n\tevent = post-checkout\n",
+                ]
+                .concat(),
+                _ => b"[includeIf \"onbranch:\xff\"]\n\tpath = other.config\n".to_vec(),
+            };
+            std::fs::File::options()
+                .append(true)
+                .open(repo.join(".git/config"))
+                .unwrap()
+                .write_all(&section)
+                .unwrap();
+
+            let guarded = tmp.path().join("guarded");
+            let result = run_git_neutralized(
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    guarded.to_str().unwrap(),
+                    "-b",
+                    "g",
+                ],
+                &repo,
+            )
+            .await;
+
+            assert!(
+                result.is_err(),
+                "a guarded command ran in a repository with {:?}",
+                String::from_utf8_lossy(&section)
+            );
+            assert!(!guarded.exists(), "the worktree must not be created");
+            assert!(!sentinel.exists(), "the hook ran");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_repo_configured_hook_does_not_run_under_guarded_git() {
@@ -2680,8 +2789,32 @@ mod tests {
             "hardened git ran the repository's upload-pack command"
         );
 
+        // A checkout of those files cannot work either, and the error has
+        // to say why: git's own text points at the remote.
+        let checkout = tmp.path().join("checkout");
+        let err = run_git_neutralized(
+            &[
+                "worktree",
+                "add",
+                "-q",
+                checkout.to_str().unwrap(),
+                "-b",
+                "old",
+                "HEAD~1",
+            ],
+            &partial,
+        )
+        .await
+        .expect_err("a checkout of missing files must fail");
+        let explained = format!("{:#}", crate::worktree::explain_partial_clone(err));
+        assert!(explained.contains("partial clone"), "{explained}");
+        assert!(
+            !sentinel.exists(),
+            "the checkout ran the upload-pack command"
+        );
+
         // Control: plain git does fetch through that command, so the
-        // assertion above tests something real.
+        // assertions above test something real.
         test_support::git(
             &partial,
             &["-c", "protocol.file.allow=always", "show", "HEAD~1:a.txt"],
