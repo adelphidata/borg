@@ -2,14 +2,17 @@
 //!
 //! Mirrors the table-driven `ACTION_HINTS` pattern in
 //! [`crate::error_format`]: a small ordered table of known failure shapes is
-//! scanned against the head of a command's combined output (plus its exit
-//! code), and at most one short `hint:` line is attached to the tool result.
+//! scanned against the head of each output stream (plus the exit code), and
+//! at most one short `hint:` line is attached to the tool result. A clean
+//! exit that the shell took from a pipe consumer is checked at the tail too,
+//! where a test runner prints its verdict.
 //! Pure function, no I/O — the goal is to save the model a diagnostic
 //! round-trip on the highest-frequency shell failures.
 
-/// How much of the combined output is scanned for failure shapes. Failure
+/// How much of each end of a stream is scanned for failure shapes. Failure
 /// banners (`command not found`, `ModuleNotFoundError`, `error[E…]`) appear
-/// early; scanning the whole buffer would just cost time on floods.
+/// early and a runner's summary (`test result: FAILED`) comes last; scanning
+/// the whole buffer would just cost time on floods.
 const SCAN_BYTES: usize = 4096;
 
 /// How a failure shape is recognized.
@@ -125,26 +128,30 @@ const CONTENT_HEADS: &[&str] = &[
 ];
 
 /// Return the hint for the first failure shape matching this command's
-/// outcome, or `None` for clean or unrecognized results. `output` is the
-/// combined stdout+stderr; only its first [`SCAN_BYTES`] are scanned.
+/// outcome, or `None` for clean or unrecognized results. `streams` are the
+/// output streams (stdout and stderr, or the one combined PTY stream); only
+/// the first [`SCAN_BYTES`] of each are scanned, so a long stdout cannot push
+/// the banner on stderr out of the window.
 ///
 /// Exit 0 earns a hint in exactly one case — see [`masked_success_hint`].
 pub(crate) fn shell_failure_hint(
     command: &str,
     exit_code: Option<i32>,
-    output: &str,
+    streams: &[&str],
 ) -> Option<std::borrow::Cow<'static, str>> {
     if exit_code == Some(0) {
         // A clean exit normally earns no hint, even if the output happens to
         // quote a failure-shaped string (`echo "Permission denied"`) — the
         // one exception is a status the shell never took from the real work.
-        return masked_success_hint(command, output).map(std::borrow::Cow::Owned);
+        return masked_success_hint(command, streams).map(std::borrow::Cow::Owned);
     }
-    let head = output_head(output);
     SHELL_HINTS
         .iter()
         .find(|row| match row.shape {
-            Shape::OutputAny(needles) => needles.iter().any(|n| head.contains(n)),
+            Shape::OutputAny(needles) => streams.iter().any(|stream| {
+                let head = output_head(stream);
+                needles.iter().any(|n| head.contains(n))
+            }),
             Shape::Exit(code) => exit_code == Some(code),
             Shape::GrepNoMatches => exit_code == Some(1) && last_segment_head_is_grep(command),
         })
@@ -159,13 +166,20 @@ pub(crate) fn shell_failure_hint(
 /// command shape must be able to mask a status *and* the output must carry a
 /// tool-specific failure banner. The exit code itself is never rewritten; this
 /// only tells the model not to trust it.
-fn masked_success_hint(command: &str, output: &str) -> Option<String> {
+///
+/// Both ends of each stream are read. A compile error is at the head; a test
+/// run prints thousands of passing lines first and its `test result: FAILED`
+/// last, far past the head window.
+fn masked_success_hint(command: &str, streams: &[&str]) -> Option<String> {
     let shape = crate::policy::masked_exit_shape(command)?;
     if first_head_is_content_producer(command) {
         return None;
     }
-    let head = output_head(output);
-    if !FAILURE_BANNERS.iter().any(|banner| head.contains(banner)) {
+    let carries_banner = |text: &str| FAILURE_BANNERS.iter().any(|banner| text.contains(banner));
+    if !streams
+        .iter()
+        .any(|stream| carries_banner(output_head(stream)) || carries_banner(output_tail(stream)))
+    {
         return None;
     }
     Some(format!(
@@ -186,8 +200,17 @@ fn first_head_is_content_producer(command: &str) -> bool {
 }
 
 /// First [`SCAN_BYTES`] of the output, cut back to a char boundary.
-pub(crate) fn output_head(output: &str) -> &str {
+fn output_head(output: &str) -> &str {
     &output[..crate::util::truncate::floor_char_boundary(output, SCAN_BYTES)]
+}
+
+/// Last [`SCAN_BYTES`] of the output, cut forward to a char boundary.
+fn output_tail(output: &str) -> &str {
+    let mut start = output.len().saturating_sub(SCAN_BYTES);
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    &output[start..]
 }
 
 /// Whether the *last* pipeline segment's head token is an rg/grep binary —
@@ -288,7 +311,7 @@ mod tests {
             ),
         ];
         for (command, exit, output, expected) in cases {
-            let hint = shell_failure_hint(command, *exit, output);
+            let hint = shell_failure_hint(command, *exit, &[output]);
             match expected {
                 None => assert_eq!(
                     hint, None,
@@ -313,7 +336,7 @@ mod tests {
     fn first_matching_row_wins() {
         // Both "command not found" (row 0) and error[E (later row) present.
         let out = "sh: cc: command not found\nerror[E9999]: fake\n";
-        let hint = shell_failure_hint("cc x.c", Some(127), out).expect("hint");
+        let hint = shell_failure_hint("cc x.c", Some(127), &[out]).expect("hint");
         assert!(hint.contains("PATH"), "earlier row must win: {hint}");
     }
 
@@ -350,7 +373,7 @@ mod tests {
             ("cat build.log | tail -50", CARGO_FAIL, false),
         ];
         for (command, output, want_hint) in cases {
-            let hint = shell_failure_hint(command, Some(0), output);
+            let hint = shell_failure_hint(command, Some(0), &[output]);
             assert_eq!(
                 hint.is_some(),
                 *want_hint,
@@ -367,7 +390,7 @@ mod tests {
         let hint = shell_failure_hint(
             "cargo test 2>&1 | tee /tmp/borg-test.log",
             Some(0),
-            "error: could not compile `cortex`\n",
+            &["error: could not compile `cortex`\n"],
         )
         .expect("masked exit 0 must earn a hint");
         assert!(hint.contains("tee"), "must name the consumer: {hint}");
@@ -382,7 +405,7 @@ mod tests {
         let hint = shell_failure_hint(
             "cargo build | tee log",
             Some(101),
-            "error[E0308]: mismatched types\n",
+            &["error[E0308]: mismatched types\n"],
         )
         .expect("hint");
         assert!(hint.contains("error[E"), "table hint expected: {hint}");
@@ -394,6 +417,51 @@ mod tests {
     fn scan_is_bounded_to_the_output_head() {
         let mut flood = "é".repeat(SCAN_BYTES); // 2 bytes each, > SCAN_BYTES
         flood.push_str("command not found");
-        assert_eq!(shell_failure_hint("x", Some(127), &flood), None);
+        assert_eq!(shell_failure_hint("x", Some(127), &[&flood]), None);
+    }
+
+    /// A test run prints its verdict last. With thousands of passing lines
+    /// before it, the verdict is far past the head window, and `| tee` turns
+    /// the exit code into 0: the run must still read as failed.
+    #[test]
+    fn a_masked_failure_at_the_end_of_a_long_run_is_seen() {
+        let passing: String = (0..400)
+            .map(|i| format!("test suite::case_{i:04} ... ok\n"))
+            .collect();
+        assert!(passing.len() > 2 * SCAN_BYTES);
+        let failed = format!(
+            "{passing}test suite::broken ... FAILED\n\ntest result: FAILED. 400 passed; 1 failed\n"
+        );
+        let command = "cargo test 2>&1 | tee /tmp/borg-test.log";
+        let hint = shell_failure_hint(command, Some(0), &[&failed, ""])
+            .expect("the verdict at the tail must be seen");
+        assert!(hint.contains("FAILED"), "{hint}");
+
+        // The same run with every test passing stays clean.
+        let passed = format!("{passing}\ntest result: ok. 400 passed; 0 failed\n");
+        assert_eq!(shell_failure_hint(command, Some(0), &[&passed, ""]), None);
+
+        // A banner in the middle of a flood is outside both windows. The scan
+        // stays bounded, also across a multibyte boundary.
+        let middle = format!(
+            "{}test result: FAILED\n{}",
+            "é".repeat(SCAN_BYTES),
+            "é".repeat(SCAN_BYTES)
+        );
+        assert_eq!(shell_failure_hint(command, Some(0), &[&middle]), None);
+    }
+
+    /// The banner that explains a failure is on stderr. A long stdout must
+    /// not push it out of the scan window.
+    #[test]
+    fn a_long_stdout_does_not_hide_the_banner_on_stderr() {
+        let stdout = "building...\n".repeat(1000);
+        let hint = shell_failure_hint(
+            "./build.sh",
+            Some(127),
+            &[&stdout, "sh: frobnicate: command not found\n"],
+        )
+        .expect("the stderr banner must be seen");
+        assert!(hint.contains("PATH"), "{hint}");
     }
 }

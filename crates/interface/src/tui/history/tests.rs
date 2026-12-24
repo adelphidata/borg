@@ -941,6 +941,15 @@ fn parse_ansi_line_strips_non_sgr_escapes() {
     assert!(joined.contains("hostile"));
 }
 
+/// A progress bar redraws one row with `\r`. The row must show its last
+/// frame; before, every frame was joined into one long line.
+#[test]
+fn parse_ansi_line_shows_the_last_redraw_of_a_progress_line() {
+    let line = parse_ansi_line("fetch  0%\rfetch 50%\rfetch 100%\r", theme::dim());
+    let all: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(all, "fetch 100%");
+}
+
 #[test]
 fn parse_ansi_line_no_escapes_uses_fallback() {
     let line = parse_ansi_line("plain output", theme::error_style());

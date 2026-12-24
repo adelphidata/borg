@@ -46,6 +46,38 @@ pub fn strip_ansi(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// The last redraw of one line: the text after its final carriage return.
+///
+/// A progress bar writes `10%\r20%\r30%` to redraw one terminal row. What a
+/// person sees is `30%`. A `\r` at the very end (the `\r` of a `\r\n`, or a
+/// bar that has not drawn its next frame) is not a redraw, so the frame
+/// before it is the answer.
+pub fn last_redraw(line: &str) -> &str {
+    let line = line.trim_end_matches('\r');
+    match line.rfind('\r') {
+        Some(at) => &line[at + 1..],
+        None => line,
+    }
+}
+
+/// Keep the last redraw of every line of `text` (see [`last_redraw`]).
+///
+/// `\r\n` line ends become `\n`. Returns a borrow when the text holds no
+/// carriage return, which is the common case.
+pub fn collapse_cr(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(last_redraw(line));
+    }
+    Cow::Owned(out)
+}
+
 /// Consume the remainder of an escape sequence whose introducing ESC has just
 /// been taken from `it`. Iterative (not recursive) so an adversarial
 /// `ESC ] ESC ] …` chain can't grow the stack: a bare ESC cutting an OSC
@@ -104,6 +136,35 @@ fn skip_escape_sequence(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A redrawn line reads as its last frame; ordinary text and line ends
+    /// stay as they are.
+    #[test]
+    fn a_redrawn_line_keeps_its_last_frame() {
+        let cases: &[(&str, &str)] = &[
+            ("plain\ntext\n", "plain\ntext\n"),
+            // Windows line ends are line ends, not redraws.
+            ("one\r\ntwo\r\n", "one\ntwo\n"),
+            // A progress bar, then the next real line.
+            (
+                "fetch  0%\rfetch 50%\rfetch 100%\ndone\n",
+                "fetch 100%\ndone\n",
+            ),
+            // A bar that ends its last frame with `\r`, and one cut off
+            // before the next frame was drawn.
+            ("10%\r20%\r\nnext", "20%\nnext"),
+            ("10%\r20%\r", "20%"),
+            // A leading `\r` (tqdm) and an erase sequence after it.
+            ("\r 3/9\r\u{1b}[K 9/9\n", "\u{1b}[K 9/9\n"),
+            // Multibyte frames.
+            ("下载 1%\r下载 2%", "下载 2%"),
+            ("", ""),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(collapse_cr(input), *expected, "input: {input:?}");
+        }
+        assert!(matches!(collapse_cr("no cr\n"), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn strips_escape_sequence_variants() {

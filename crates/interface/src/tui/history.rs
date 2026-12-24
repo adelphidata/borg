@@ -145,6 +145,9 @@ pub(super) fn sanitize_user_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// span and logs via `tracing::warn!` per the project error-handling
 /// invariant.
 fn parse_ansi_line(text: &str, fallback_style: Style) -> Line<'static> {
+    // A progress bar redraws its row with `\r`. Show the last frame, as a
+    // terminal does, not every frame joined into one line.
+    let text = cortex::util::ansi::last_redraw(text);
     match text.into_text() {
         Ok(parsed) => {
             // Callers split on `.lines()` so `\n` shouldn't reach us, but
