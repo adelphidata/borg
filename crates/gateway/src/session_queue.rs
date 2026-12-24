@@ -78,13 +78,37 @@ impl SessionQueue {
                 Ok(()) => return true,
                 Err(send_err) => {
                     // Channel closed — consumer exited, remove stale sender and fall through
-                    self.senders.lock().await.remove(&session_key);
+                    remove_if_same(&mut *self.senders.lock().await, &session_key, &tx);
                     return self.spawn_new_consumer(session_key, send_err.0).await;
                 }
             }
         }
 
         self.spawn_new_consumer(session_key, work).await
+    }
+
+    /// [`SessionQueue::enqueue`] for a caller that must not wait: a full
+    /// session queue returns `false` at once instead of parking the caller
+    /// until the consumer catches up. An HTTP handler uses it to answer "try
+    /// again later" while the request is still open.
+    pub async fn try_enqueue(&self, session_key: String, work: WorkFn) -> bool {
+        let mut senders = self.senders.lock().await;
+        let work = match senders.get(&session_key).cloned() {
+            Some(tx) => match tx.try_send(work) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    warn!("Session queue for '{session_key}' is full, refusing work");
+                    return false;
+                }
+                // Consumer exited: drop its sender and start a new one.
+                Err(mpsc::error::TrySendError::Closed(work)) => {
+                    remove_if_same(&mut senders, &session_key, &tx);
+                    work
+                }
+            },
+            None => work,
+        };
+        self.do_spawn(&mut senders, session_key, work).await
     }
 
     /// Validate capacity limits and spawn a new session consumer.
@@ -99,7 +123,14 @@ impl SessionQueue {
                 Err(send_err) => {
                     // Consumer exited between get and send — clean up and spawn fresh
                     let mut senders = self.senders.lock().await;
-                    senders.remove(&session_key);
+                    remove_if_same(&mut senders, &session_key, &tx);
+                    // Another enqueue may have installed a live consumer in
+                    // the meantime; a second one would run two turns for
+                    // this session at once.
+                    if let Some(live) = senders.get(&session_key).cloned() {
+                        drop(senders);
+                        return live.send(send_err.0).await.is_ok();
+                    }
                     return self.do_spawn(&mut senders, session_key, send_err.0).await;
                 }
             }
@@ -152,11 +183,16 @@ impl SessionQueue {
             return false;
         }
 
+        let tx_for_cleanup = tx.clone();
         senders.insert(session_key, tx);
 
         tokio::spawn(async move {
             session_consumer(&key, rx, semaphore).await;
-            cleanup_senders.lock().await.remove(&key);
+            // Only our own sender. An enqueue that saw the closed channel may
+            // already have installed a replacement consumer; removing its
+            // sender would let a third one start and run two turns for one
+            // session at once.
+            remove_if_same(&mut *cleanup_senders.lock().await, &key, &tx_for_cleanup);
             info!("Session queue for '{key}' cleaned up after idle timeout");
         });
 
@@ -168,6 +204,21 @@ impl SessionQueue {
     #[cfg(test)]
     pub(crate) async fn active_sessions(&self) -> usize {
         self.senders.lock().await.len()
+    }
+}
+
+/// Remove `session_key`'s sender only when it is `tx`'s channel, so a stale
+/// handle never removes the live consumer that replaced it.
+fn remove_if_same(
+    senders: &mut HashMap<String, mpsc::Sender<WorkFn>>,
+    session_key: &str,
+    tx: &mpsc::Sender<WorkFn>,
+) {
+    if senders
+        .get(session_key)
+        .is_some_and(|current| current.same_channel(tx))
+    {
+        senders.remove(session_key);
     }
 }
 
@@ -481,5 +532,70 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         // All 5 should have been processed (coalescing groups them but still runs each)
         assert_eq!(call_count.load(Ordering::SeqCst), 5);
+    }
+
+    /// A consumer that exits after its replacement is installed must not
+    /// remove the replacement's sender: the next enqueue would then start a
+    /// third consumer beside it.
+    #[tokio::test]
+    async fn a_stale_sender_does_not_remove_its_replacement() {
+        let mut senders: HashMap<String, mpsc::Sender<WorkFn>> = HashMap::new();
+        let (old_tx, _old_rx) = mpsc::channel::<WorkFn>(1);
+        let (new_tx, _new_rx) = mpsc::channel::<WorkFn>(1);
+        senders.insert("chan:sender".to_string(), new_tx.clone());
+
+        remove_if_same(&mut senders, "chan:sender", &old_tx);
+        assert!(
+            senders
+                .get("chan:sender")
+                .is_some_and(|tx| tx.same_channel(&new_tx)),
+            "the stale handle removed the live sender"
+        );
+
+        remove_if_same(&mut senders, "chan:sender", &new_tx);
+        assert!(senders.is_empty(), "a consumer removes its own sender");
+    }
+
+    #[tokio::test]
+    async fn try_enqueue_refuses_a_full_session_and_keeps_the_others_open() {
+        let queue = SessionQueue::new(10);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let ran = Arc::new(AtomicU32::new(0));
+        let blocked = |gate: Arc<tokio::sync::Notify>, ran: Arc<AtomicU32>| -> WorkFn {
+            Box::pin(async move {
+                gate.notified().await;
+                ran.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        // The first item is taken by the consumer and blocks it; the channel
+        // then holds QUEUE_CAPACITY more.
+        assert!(
+            queue
+                .try_enqueue("hook:a".into(), blocked(gate.clone(), ran.clone()))
+                .await
+        );
+        tokio::time::sleep(COALESCE_WINDOW + Duration::from_millis(100)).await;
+        let mut accepted = 0;
+        for _ in 0..QUEUE_CAPACITY + 8 {
+            if queue
+                .try_enqueue("hook:a".into(), blocked(gate.clone(), ran.clone()))
+                .await
+            {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, QUEUE_CAPACITY, "a full session refuses more work");
+        assert!(
+            queue.try_enqueue("hook:b".into(), Box::pin(async {})).await,
+            "another session is not affected"
+        );
+        assert_eq!(queue.active_sessions().await, 2);
+
+        // Release the blocked items so the consumer can finish.
+        for _ in 0..=QUEUE_CAPACITY {
+            gate.notify_one();
+            tokio::task::yield_now().await;
+        }
     }
 }

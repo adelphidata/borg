@@ -104,6 +104,20 @@ async fn generic_webhook_signed_post_dispatches_to_agent() {
         "valid signed payload must be accepted"
     );
 
+    // 2b. The same signed request again, inside the window → 200
+    //     "duplicate": it was admitted once and is not handed on again.
+    let resp = client
+        .post(harness.url("/v1/webhook/e2e-hook"))
+        .header("x-borg-signature", &sig)
+        .header("x-borg-timestamp", ts.to_string())
+        .body(body.clone())
+        .send()
+        .await
+        .expect("send replay");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let replay_body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(replay_body["status"], "duplicate");
+
     // 3. Replay outside the window → 401.
     let stale_ts = ts - 1_000_000;
     let stale_sig = sign(&secret, stale_ts, &body);

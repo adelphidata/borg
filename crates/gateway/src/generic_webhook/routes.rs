@@ -17,6 +17,7 @@ use cortex::util::hex::hex_encode;
 
 use super::definitions;
 use super::extract::{extract_string, extract_string_opt, verify_signature, HmacError};
+use super::replay::{receipt_key, Receipt, ReplayGuard};
 
 /// Maximum body size accepted by the webhook surface — 1 MiB.
 /// Bodies above this are 413'd before HMAC verification, which is a
@@ -34,16 +35,25 @@ pub struct WebhookState {
     /// Tests inject a recording sink; production wires it to the
     /// agent loop (mirrors the OpenAI-compat dispatcher pattern).
     pub sink: Arc<dyn AdmitSink>,
+    /// Receipts of the signed requests already admitted, so a replay inside
+    /// the signature window does not run the agent a second time.
+    pub replay: Arc<ReplayGuard>,
 }
+
+/// The sink has no room for the ingress right now. The route answers 503 so
+/// the upstream service retries, instead of a 202 for work that was dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SinkBusy;
 
 /// Hands an admitted webhook ingress to the agent loop. Trait so
 /// tests can record what was admitted without spinning a real agent.
 #[async_trait::async_trait]
 pub trait AdmitSink: Send + Sync + 'static {
-    /// Receive one admitted ingress. Errors are logged; the route
-    /// returns 202 Accepted regardless so upstream services don't
-    /// retry on transient agent-side issues.
-    async fn handle(&self, admitted: AdmittedIngress);
+    /// Receive one admitted ingress. `Ok` means the sink took it: an error
+    /// later, on the agent side, is logged, and the route still returns 202
+    /// so upstream services don't retry on transient agent-side issues.
+    /// [`SinkBusy`] means the sink did not take it.
+    async fn handle(&self, admitted: AdmittedIngress) -> Result<(), SinkBusy>;
 }
 
 /// Build the router for the generic webhook surface.
@@ -103,15 +113,20 @@ async fn webhook_handler(
         .get("x-borg-timestamp")
         .and_then(|v| v.to_str().ok());
 
-    if let Err(e) = verify_signature(&secret_for_hmac, &body, sig_header, ts_header, now) {
-        let status = match e {
-            HmacError::MissingHeader(_) | HmacError::MalformedHeader(_) => StatusCode::BAD_REQUEST,
-            HmacError::Replay { .. } | HmacError::Mismatch | HmacError::EmptySecret => {
-                StatusCode::UNAUTHORIZED
-            }
-        };
-        return error_response(status, &e.to_string());
-    }
+    let signed_at = match verify_signature(&secret_for_hmac, &body, sig_header, ts_header, now) {
+        Ok(ts) => ts,
+        Err(e) => {
+            let status = match e {
+                HmacError::MissingHeader(_) | HmacError::MalformedHeader(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                HmacError::Replay { .. } | HmacError::Mismatch | HmacError::EmptySecret => {
+                    StatusCode::UNAUTHORIZED
+                }
+            };
+            return error_response(status, &e.to_string());
+        }
+    };
 
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -161,7 +176,36 @@ async fn webhook_handler(
         }
     };
 
-    state.sink.handle(admitted).await;
+    // The receipt is taken last, once nothing but the sink can still refuse
+    // the request: a request answered 400 or 429 above was not handed on, and
+    // its retry must not be taken for a replay.
+    let receipt = receipt_key(&definition.name, signed_at, &body);
+    match state.replay.record(receipt, signed_at, now) {
+        Receipt::Fresh => {}
+        // The upstream's own retry of a request that already went through.
+        // 200, not an error, so it stops retrying.
+        Receipt::Duplicate => {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"status": "duplicate"})),
+            )
+                .into_response();
+        }
+        Receipt::Full => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many webhook requests in flight; retry shortly",
+            );
+        }
+    }
+
+    if state.sink.handle(admitted).await.is_err() {
+        state.replay.forget(&receipt);
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this webhook's queue is full; retry shortly",
+        );
+    }
 
     (
         StatusCode::ACCEPTED,
@@ -194,11 +238,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AdmitSink for RecordingSink {
-        async fn handle(&self, admitted: AdmittedIngress) {
+        async fn handle(&self, admitted: AdmittedIngress) -> Result<(), SinkBusy> {
             self.admitted
                 .lock()
                 .expect("test mutex unpoisoned")
                 .push(admitted);
+            Ok(())
         }
     }
 
@@ -236,6 +281,7 @@ mod tests {
             db_open,
             gate,
             sink: Arc::clone(&sink) as Arc<dyn AdmitSink>,
+            replay: Arc::new(ReplayGuard::default()),
         };
         (state, sink, created, tmp)
     }
@@ -297,6 +343,73 @@ mod tests {
         assert_eq!(a.message.thread_id.as_deref(), Some("t-7"));
         assert_eq!(a.message.body.text, "deploy started");
         assert_eq!(a.session_key, "u-42:t-7");
+    }
+
+    /// A signed request stays valid for the whole replay window. Sent again
+    /// inside it — a captured request, or the upstream's own retry — it must
+    /// not run the agent a second time.
+    #[tokio::test]
+    async fn a_replayed_request_is_admitted_once() {
+        let (state, sink, created, _tmp) = make_state().await;
+        let secret = secret_hex(&created);
+        let body = r#"{"user":{"id":"u-42"},"text":"deploy started"}"#;
+        let now = chrono::Utc::now().timestamp();
+        let sig = sign(&secret, now, body.as_bytes());
+        let send = |ts: String, sig: String| {
+            router(state.clone()).oneshot(req("alerts", Some(&sig), Some(&ts), body))
+        };
+
+        let first = send(now.to_string(), sig.clone()).await.expect("call");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let replay = send(now.to_string(), sig.clone()).await.expect("call");
+        assert_eq!(replay.status(), StatusCode::OK, "a replay is not an error");
+        // Other spellings of the same signed request verify too, and are the
+        // same request.
+        let padded = send(format!("0{now}"), sig.clone()).await.expect("call");
+        assert_eq!(padded.status(), StatusCode::OK);
+        let shouted = format!("v1={}", sig.trim_start_matches("v1=").to_uppercase());
+        let shouted = send(now.to_string(), shouted).await.expect("call");
+        assert_eq!(shouted.status(), StatusCode::OK);
+        assert_eq!(sink.admitted.lock().expect("lock").len(), 1);
+
+        // The same body signed at another second is a new request.
+        let later = sign(&secret, now + 1, body.as_bytes());
+        let fresh = send((now + 1).to_string(), later).await.expect("call");
+        assert_eq!(fresh.status(), StatusCode::ACCEPTED);
+        assert_eq!(sink.admitted.lock().expect("lock").len(), 2);
+    }
+
+    /// A request the sink refused was not handed on, so the upstream's
+    /// retry of it must go through.
+    #[tokio::test]
+    async fn a_request_the_sink_refused_can_be_retried() {
+        struct BusyOnce(std::sync::atomic::AtomicBool, RecordingSink);
+        #[async_trait::async_trait]
+        impl AdmitSink for BusyOnce {
+            async fn handle(&self, admitted: AdmittedIngress) -> Result<(), SinkBusy> {
+                if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(SinkBusy);
+                }
+                self.1.handle(admitted).await
+            }
+        }
+        let (mut state, _sink, created, _tmp) = make_state().await;
+        let busy = Arc::new(BusyOnce(true.into(), RecordingSink::default()));
+        state.sink = Arc::clone(&busy) as Arc<dyn AdmitSink>;
+        let secret = secret_hex(&created);
+        let body = r#"{"user":{"id":"u-42"},"text":"deploy started"}"#;
+        let now = chrono::Utc::now().timestamp();
+        let sig = sign(&secret, now, body.as_bytes());
+        let send = || {
+            router(state.clone()).oneshot(req("alerts", Some(&sig), Some(&now.to_string()), body))
+        };
+
+        assert_eq!(
+            send().await.expect("call").status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(send().await.expect("call").status(), StatusCode::ACCEPTED);
+        assert_eq!(busy.1.admitted.lock().expect("lock").len(), 1);
     }
 
     #[tokio::test]

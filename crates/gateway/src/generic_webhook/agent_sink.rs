@@ -3,11 +3,15 @@
 //! drains the resulting agent events to completion in the background.
 //!
 //! Generic webhooks are fire-and-forget: the route returns 202 to the
-//! upstream service before the agent finishes. The sink therefore
-//! spawns a detached task per ingress and logs progress/errors via
-//! `tracing` rather than returning them to the HTTP caller. Output
-//! delivery (if any) is the agent's own responsibility — e.g. the
-//! `schedule` tool may post replies to a configured channel.
+//! upstream service before the agent finishes. The sink therefore queues
+//! each ingress and logs progress/errors via `tracing` rather than
+//! returning them to the HTTP caller. Output delivery (if any) is the
+//! agent's own responsibility — e.g. the `schedule` tool may post replies
+//! to a configured channel.
+//!
+//! Events for one session run one after the other. A user turn cancels the
+//! turn in flight on its session, so two alerts with the same sender and
+//! thread, started side by side, would abort the first after its 202.
 
 use std::sync::Arc;
 
@@ -15,21 +19,42 @@ use async_trait::async_trait;
 use cortex::agent::AgentEvent;
 use cortex::ingress::AdmittedIngress;
 
-use super::routes::AdmitSink;
+use super::routes::{AdmitSink, SinkBusy};
 use crate::session_executor::{self, InboundTurn};
+use crate::session_queue::SessionQueue;
+
+/// Most webhook turns that run at the same time, over all sessions.
+const MAX_CONCURRENT_WEBHOOK_TURNS: usize = 16;
 
 /// Production sink backed by the daemon session executor. See
 /// [`crate::openai_compat::AgentDispatcher`] for the analogous resolution
 /// rules (explicit handle wins over the process-global one).
-#[derive(Default)]
 pub struct AgentSink {
     explicit: Option<session_executor::SessionExecutorHandle>,
+    /// One ordered queue per session key.
+    queue: SessionQueue,
+}
+
+impl Default for AgentSink {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgentSink {
     /// Build a sink that always uses the process-global executor handle.
     pub fn new() -> Self {
-        Self { explicit: None }
+        Self {
+            explicit: None,
+            // The queue's per-sender cap reads the second field of a
+            // `channel:sender` key. A webhook key is `sender[:thread]`, so
+            // that field is the thread, and the cap would limit how many
+            // senders may post in one thread. Only the total applies here.
+            queue: SessionQueue::with_sender_limit(
+                MAX_CONCURRENT_WEBHOOK_TURNS,
+                cortex::constants::MAX_ACTIVE_SESSIONS,
+            ),
+        }
     }
 
     /// Build a sink pinned to the supplied handle. Tests use this to
@@ -37,6 +62,7 @@ impl AgentSink {
     pub fn with_executor(handle: session_executor::SessionExecutorHandle) -> Self {
         Self {
             explicit: Some(handle),
+            ..Self::new()
         }
     }
 
@@ -49,14 +75,16 @@ impl AgentSink {
 
 #[async_trait]
 impl AdmitSink for AgentSink {
-    async fn handle(&self, admitted: AdmittedIngress) {
+    async fn handle(&self, admitted: AdmittedIngress) -> Result<(), SinkBusy> {
         let Some(executor) = self.executor() else {
+            // The daemon has not installed its executor yet (startup). The
+            // upstream service retries on the 503 this becomes.
             tracing::warn!(
                 source = %admitted.message.source.audit_label(),
                 session_key = %admitted.session_key,
-                "generic webhook admitted but no session executor installed; dropping"
+                "generic webhook admitted but no session executor installed; refusing"
             );
-            return;
+            return Err(SinkBusy);
         };
 
         let turn = InboundTurn {
@@ -68,17 +96,33 @@ impl AdmitSink for AgentSink {
         let session_key = admitted.session_key.clone();
         let source = admitted.message.source.audit_label();
 
-        match executor.start_turn(turn).await {
-            Ok((rx, _cancel)) => {
-                tokio::spawn(drain_to_log(rx, session_key, source));
+        // The work holds its place in the session's queue until the turn is
+        // over, so the next event for this session starts after it.
+        let work = Box::pin(async move {
+            match executor.start_turn(turn).await {
+                Ok((rx, _cancel)) => drain_to_log(rx, session_key, source).await,
+                Err(e) => {
+                    tracing::warn!(
+                        %session_key,
+                        %source,
+                        "generic webhook start_turn failed: {e:#}"
+                    );
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    %session_key,
-                    %source,
-                    "generic webhook start_turn failed: {e:#}"
-                );
-            }
+        });
+        if self
+            .queue
+            .try_enqueue(admitted.session_key.clone(), work)
+            .await
+        {
+            Ok(())
+        } else {
+            tracing::warn!(
+                session_key = %admitted.session_key,
+                source = %admitted.message.source.audit_label(),
+                "generic webhook queue is full; refusing"
+            );
+            Err(SinkBusy)
         }
     }
 }
@@ -185,12 +229,11 @@ mod tests {
         });
         let sink = AgentSink::with_executor(stub.clone());
         sink.handle(admit("hello", "user-1", Some("thread-7")))
-            .await;
-        // `turns` and `last` are set synchronously inside `start_turn`
-        // *before* the spawn — assertions here are safe today. A short
-        // retry loop hardens against a future refactor that defers the
-        // recording or moves it into the spawned drain.
-        for _ in 0..50 {
+            .await
+            .expect("queued");
+        // The turn starts from the session's queue, after its coalesce
+        // window, so wait for it.
+        for _ in 0..500 {
             if stub.turns.load(Ordering::SeqCst) == 1 {
                 break;
             }
@@ -274,23 +317,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_executor_logs_and_returns_without_panic() {
+    async fn no_executor_refuses_the_ingress() {
         // Real failure mode: dispatch before the daemon has installed
-        // its global executor (startup race) must not panic — the route
-        // already returned 202 to the upstream service, so a panic here
-        // would only crash the worker task.
+        // its global executor (startup race). The event cannot run, so the
+        // sink must say so: a 202 here would lose it without a trace.
         let sink = AgentSink::new();
-        sink.handle(admit("x", "user-2", None)).await;
-        // No assertions beyond not panicking; drained via tracing.
+        assert_eq!(sink.handle(admit("x", "user-2", None)).await, Err(SinkBusy));
+    }
+
+    /// Executor whose turns take a moment, and that records how many were
+    /// in flight at once.
+    struct SlowExecutor {
+        turns: AtomicU32,
+        in_flight: Arc<AtomicU32>,
+        most_in_flight: Arc<AtomicU32>,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SessionExecutor for SlowExecutor {
+        async fn start_turn(
+            &self,
+            turn: InboundTurn,
+        ) -> anyhow::Result<(mpsc::Receiver<AgentEvent>, CancellationToken)> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            self.order.lock().expect("lock").push(turn.text);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(4);
+            let in_flight = self.in_flight.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(AgentEvent::TurnComplete).await;
+            });
+            Ok((rx, CancellationToken::new()))
+        }
+        async fn cancel(&self, _key: &str) -> bool {
+            false
+        }
+        async fn cancel_all(&self) -> usize {
+            0
+        }
+        async fn active_turns(&self) -> usize {
+            0
+        }
+    }
+
+    /// Two events for one session: the second turn starts only after the
+    /// first is over, and in arrival order. Started side by side, the second
+    /// (a user turn) cancels the first.
+    #[tokio::test]
+    async fn events_for_one_session_run_one_after_the_other() {
+        let exec = Arc::new(SlowExecutor {
+            turns: AtomicU32::new(0),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            most_in_flight: Arc::new(AtomicU32::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sink = AgentSink::with_executor(exec.clone());
+        for text in ["first", "second", "third"] {
+            sink.handle(admit(text, "user-1", Some("thread-7")))
+                .await
+                .expect("queued");
+        }
+        for _ in 0..500 {
+            if exec.turns.load(Ordering::SeqCst) == 3 && exec.in_flight.load(Ordering::SeqCst) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(exec.turns.load(Ordering::SeqCst), 3, "every event runs");
+        assert_eq!(
+            exec.most_in_flight.load(Ordering::SeqCst),
+            1,
+            "two turns of one session ran at the same time"
+        );
+        assert_eq!(
+            *exec.order.lock().expect("lock"),
+            vec!["first", "second", "third"]
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_do_not_wait_for_each_other() {
+        let exec = Arc::new(SlowExecutor {
+            turns: AtomicU32::new(0),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            most_in_flight: Arc::new(AtomicU32::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sink = AgentSink::with_executor(exec.clone());
+        sink.handle(admit("a", "user-1", None))
+            .await
+            .expect("queued");
+        sink.handle(admit("b", "user-2", None))
+            .await
+            .expect("queued");
+        for _ in 0..500 {
+            if exec.turns.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(exec.most_in_flight.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn start_turn_failure_is_logged_not_propagated() {
-        // Real failure mode: a regression that propagated the error
-        // would bubble through `AdmitSink::handle`'s `()` return — but
-        // the trait signature forbids that, so the only correct behavior
-        // is to log and move on. Assert the call returns cleanly even
-        // when the executor errors.
+        // Real failure mode: the turn starts from the queue, after the
+        // route answered 202, so a failure there has no caller left to
+        // tell. The only correct behavior is to log and move on. Assert
+        // the call returns cleanly even when the executor errors.
         struct ErroringExecutor;
         #[async_trait]
         impl SessionExecutor for ErroringExecutor {
@@ -311,6 +450,6 @@ mod tests {
             }
         }
         let sink = AgentSink::with_executor(Arc::new(ErroringExecutor));
-        sink.handle(admit("x", "user-3", None)).await;
+        assert_eq!(sink.handle(admit("x", "user-3", None)).await, Ok(()));
     }
 }

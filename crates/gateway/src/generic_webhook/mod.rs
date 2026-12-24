@@ -4,7 +4,8 @@
 //! definition (name + HMAC secret + JSON dot-paths for sender/thread/
 //! body), then arbitrary upstream services post signed payloads.
 //! Signatures are HMAC-SHA256 over `{timestamp}.{body}`, with a 5-min
-//! replay window. Bodies above 1 MiB are rejected.
+//! replay window; inside it a request is admitted once ([`ReplayGuard`]).
+//! Bodies above 1 MiB are rejected.
 //!
 //! v1 supports JSON dot-path extraction (`$.user.id`, `$.payload.text`).
 //! Full JSONPath (filters, slices, recursive descent) is deferred to
@@ -13,7 +14,9 @@
 mod agent_sink;
 pub mod definitions;
 pub mod extract;
+pub mod replay;
 pub mod routes;
 
 pub use agent_sink::{arc_sink, AgentSink};
-pub use routes::{router, AdmitSink, WebhookState};
+pub use replay::ReplayGuard;
+pub use routes::{router, AdmitSink, SinkBusy, WebhookState};
