@@ -503,19 +503,109 @@ pub async fn send_response(
                     // conversion when the sniff says we have something
                     // else.
                     let (final_bytes, _converted) = ensure_opus_for_telegram(audio_bytes).await;
-                    if let Err(e) = client
+                    match client
                         .send_voice(chat_id, &final_bytes, None, thread_id, None)
                         .await
                     {
-                        warn!("Failed to send TTS voice message: {e}");
+                        Ok(()) => voice_failures().reply_worked(chat_id),
+                        Err(e) => {
+                            warn!("Failed to send TTS voice message: {e}");
+                            tell_voice_failure(
+                                client,
+                                chat_id,
+                                thread_id,
+                                VOICE_REFUSED_BY_TELEGRAM,
+                            )
+                            .await;
+                        }
                     }
                 }
-                Err(e) => warn!("TTS synthesis failed: {e}"),
+                Err(e) => {
+                    warn!("TTS synthesis failed: {e}");
+                    tell_voice_failure(client, chat_id, thread_id, voice_failure_reason(&e)).await;
+                }
             }
         }
     }
 
     Ok(())
+}
+
+const VOICE_REFUSED_BY_TELEGRAM: &str = "Telegram did not accept the audio";
+
+/// Why no voice reply could be made, from a fixed set of words. The
+/// provider's own error text stays in the log: it can hold a URL, a host
+/// name or part of a key, and a chat is not the place for those.
+fn voice_failure_reason(err: &anyhow::Error) -> &'static str {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    if text.contains("(0 attempted)") {
+        "no speech provider is ready"
+    } else if text.contains("too long") {
+        "the reply is too long to speak"
+    } else {
+        "the speech provider returned an error"
+    }
+}
+
+/// How many chats the failure record holds before it starts again. A lost
+/// record costs one more notice, nothing else.
+const VOICE_FAILURE_CHATS_MAX: usize = 4096;
+
+/// The chats whose last voice reply failed.
+///
+/// A person who asked for voice replies and gets text only cannot tell a
+/// broken speech provider from a setting that did not take. They are told
+/// one time per row of failures; a voice reply that works arms the notice
+/// again.
+#[derive(Default)]
+struct VoiceFailures {
+    told: std::sync::Mutex<std::collections::HashSet<i64>>,
+}
+
+impl VoiceFailures {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i64>> {
+        self.told.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a failed voice reply. True when this chat has not been told
+    /// about the present row of failures.
+    fn needs_notice(&self, chat_id: i64) -> bool {
+        let mut told = self.lock();
+        if told.len() >= VOICE_FAILURE_CHATS_MAX && !told.contains(&chat_id) {
+            told.clear();
+        }
+        told.insert(chat_id)
+    }
+
+    fn reply_worked(&self, chat_id: i64) {
+        self.lock().remove(&chat_id);
+    }
+}
+
+fn voice_failures() -> &'static VoiceFailures {
+    static FAILURES: std::sync::OnceLock<VoiceFailures> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(VoiceFailures::default)
+}
+
+/// Tell the chat that the voice reply failed, the first time in a row of
+/// failures. The text reply is already there, so a notice that cannot be
+/// sent is logged and nothing more.
+async fn tell_voice_failure(
+    client: &TelegramClient,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    reason: &str,
+) {
+    if !voice_failures().needs_notice(chat_id) {
+        return;
+    }
+    let notice = format!("Voice reply failed: {reason}. The text above is the full reply.");
+    if let Err(e) = client
+        .send_message(chat_id, &notice, None, thread_id, None)
+        .await
+    {
+        warn!("Failed to send the voice failure notice: {e}");
+    }
 }
 
 /// Pure decision: should the Telegram delivery path attempt a TTS voice
@@ -600,6 +690,143 @@ fn plan_render_chunks(response_text: &str) -> Vec<(String, String)> {
         out.push((chunk, html));
     }
     out
+}
+
+#[cfg(test)]
+mod voice_failure_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A synthesizer whose one provider is a local command.
+    fn command_synth(command: &str) -> cortex::media::tts::TtsSynthesizer {
+        let mut config = cortex::config::Config::default();
+        config.tts.enabled = true;
+        config.tts.models = vec![cortex::config::TtsModelConfig {
+            provider: "custom".to_string(),
+            command: Some(command.to_string()),
+            ..Default::default()
+        }];
+        cortex::media::tts::TtsSynthesizer::from_config(&config).expect("synthesizer")
+    }
+
+    async fn notices(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("Voice reply failed"))
+            .count()
+    }
+
+    /// A chat with voice replies on, and a speech provider that is down.
+    /// Before, the person got text and silence with no reason. Now the chat
+    /// is told one time, not on every message, and again only after a voice
+    /// reply worked in between.
+    #[tokio::test]
+    async fn a_failed_voice_reply_is_told_once_per_row_of_failures() {
+        let server = MockServer::start().await;
+        for method_name in ["sendMessage", "sendVoice"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/bot123:ABC/{method_name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "result": {}
+                })))
+                .mount(&server)
+                .await;
+        }
+        let client =
+            super::super::api::TelegramClient::with_base("123:ABC", &server.uri()).expect("client");
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+        // A chat id of this test's own: the record is one for the process.
+        let chat = 990_017;
+        let broken =
+            command_synth("echo 'key sk-live-12345 refused by speech.example.com' >&2; exit 3");
+        // Writes a file that already is OGG, so no ffmpeg is needed.
+        let working = command_synth("printf 'OggS-test-audio' > {out_path}");
+
+        let send = |synth| {
+            let (client, health) = (&client, &health);
+            async move {
+                send_response(
+                    client,
+                    chat,
+                    "Here is the answer you asked for.",
+                    None,
+                    None,
+                    true,
+                    Some(VoiceReplyMode::All),
+                    health,
+                    Some(synth),
+                )
+                .await
+                .expect("the text reply is sent in every case");
+            }
+        };
+
+        send(&broken).await;
+        send(&broken).await;
+        send(&broken).await;
+        assert_eq!(
+            notices(&server).await,
+            1,
+            "one notice for three failures in a row"
+        );
+
+        send(&working).await;
+        assert_eq!(
+            notices(&server).await,
+            1,
+            "a voice reply that works is no failure"
+        );
+
+        send(&broken).await;
+        assert_eq!(
+            notices(&server).await,
+            2,
+            "a new row of failures is told again"
+        );
+
+        // The provider's own words never reach the chat.
+        let requests = server.received_requests().await.expect("recorded");
+        let all: String = requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(
+            all.contains("the speech provider returned an error"),
+            "{all}"
+        );
+        assert!(!all.contains("sk-live"), "{all}");
+        assert!(!all.contains("speech.example.com"), "{all}");
+        // Every one of the five replies went out as text.
+        let texts = requests
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("Here is the answer"))
+            .count();
+        assert_eq!(texts, 5);
+    }
+
+    /// The record is bounded, and a full record costs at most one more
+    /// notice.
+    #[test]
+    fn the_failure_record_is_bounded() {
+        let failures = VoiceFailures::default();
+        for chat in 0..VOICE_FAILURE_CHATS_MAX as i64 {
+            assert!(failures.needs_notice(chat));
+        }
+        assert!(
+            !failures.needs_notice(7),
+            "a chat in the record is not told again"
+        );
+        assert!(
+            failures.needs_notice(-1),
+            "a new chat is told when the record is full"
+        );
+        assert!(failures.lock().len() <= VOICE_FAILURE_CHATS_MAX);
+    }
 }
 
 #[cfg(test)]

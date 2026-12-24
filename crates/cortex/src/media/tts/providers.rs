@@ -111,14 +111,23 @@ impl TtsProvider for OpenAiTtsProvider {
 
 // ── ElevenLabs TTS Provider ──
 
-/// Map AudioFormat to ElevenLabs output_format query parameter.
-fn elevenlabs_format(fmt: AudioFormat) -> &'static str {
+/// Map AudioFormat to the ElevenLabs `output_format` query parameter.
+///
+/// Only names from the provider's published list. A name it does not know is
+/// a 4xx for every request, and `pcm_*` is headerless samples that no player
+/// reads as a WAV file. WAV stays at 24 kHz: the 44.1 kHz WAV and PCM formats
+/// need a paid plan that most keys do not have. AAC and FLAC are not offered
+/// at all, so the request is refused here and the next provider in the chain
+/// gets it.
+fn elevenlabs_format(fmt: AudioFormat) -> Result<&'static str> {
     match fmt {
-        AudioFormat::Mp3 => "mp3_44100_128",
-        AudioFormat::Opus => "opus_16000",
-        AudioFormat::Aac => "aac_44100",
-        AudioFormat::Flac => "flac_44100",
-        AudioFormat::Wav => "pcm_44100",
+        AudioFormat::Mp3 => Ok("mp3_44100_128"),
+        AudioFormat::Opus => Ok("opus_48000_64"),
+        AudioFormat::Wav => Ok("wav_24000"),
+        AudioFormat::Aac | AudioFormat::Flac => anyhow::bail!(
+            "ElevenLabs does not make {} audio; use mp3, opus or wav",
+            fmt.extension()
+        ),
     }
 }
 
@@ -135,6 +144,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
     async fn synthesize(&self, req: &SynthesisRequest<'_>) -> Result<Vec<u8>> {
         let model = req.model.as_deref().unwrap_or(&self.default_model);
         validate_voice_id(&req.voice).context("ElevenLabs voice id")?;
+        let output_format = elevenlabs_format(req.format)?;
         let url = format!(
             "{}/v1/text-to-speech/{}",
             self.base_url.trim_end_matches('/'),
@@ -154,7 +164,7 @@ impl TtsProvider for ElevenLabsTtsProvider {
             .client
             .post(&url)
             .header("xi-api-key", &self.api_key)
-            .query(&[("output_format", elevenlabs_format(req.format))])
+            .query(&[("output_format", output_format)])
             .json(&body)
             .timeout(req.timeout)
             .send()
@@ -1142,11 +1152,59 @@ mod tests {
     use super::*;
     #[test]
     fn elevenlabs_format_mapping() {
-        assert_eq!(elevenlabs_format(AudioFormat::Mp3), "mp3_44100_128");
-        assert_eq!(elevenlabs_format(AudioFormat::Opus), "opus_16000");
-        assert_eq!(elevenlabs_format(AudioFormat::Aac), "aac_44100");
-        assert_eq!(elevenlabs_format(AudioFormat::Flac), "flac_44100");
-        assert_eq!(elevenlabs_format(AudioFormat::Wav), "pcm_44100");
+        // The provider's published `output_format` values (checked against
+        // its API reference, 2026-12). A name outside this list is refused
+        // for every request.
+        const PUBLISHED: &[&str] = &[
+            "alaw_8000",
+            "mp3_22050_32",
+            "mp3_24000_48",
+            "mp3_44100_128",
+            "mp3_44100_192",
+            "mp3_44100_32",
+            "mp3_44100_64",
+            "mp3_44100_96",
+            "opus_48000_128",
+            "opus_48000_192",
+            "opus_48000_32",
+            "opus_48000_64",
+            "opus_48000_96",
+            "pcm_16000",
+            "pcm_22050",
+            "pcm_24000",
+            "pcm_32000",
+            "pcm_44100",
+            "pcm_48000",
+            "pcm_8000",
+            "ulaw_8000",
+            "wav_16000",
+            "wav_22050",
+            "wav_24000",
+            "wav_32000",
+            "wav_44100",
+            "wav_48000",
+            "wav_8000",
+        ];
+        for (format, family) in [
+            (AudioFormat::Mp3, "mp3_"),
+            (AudioFormat::Opus, "opus_"),
+            // A real WAV file, not `pcm_*` samples with no header.
+            (AudioFormat::Wav, "wav_"),
+        ] {
+            let name = elevenlabs_format(format).expect("a format the provider makes");
+            assert!(
+                PUBLISHED.contains(&name),
+                "{name} is not a published format"
+            );
+            assert!(
+                name.starts_with(family),
+                "{format:?} must not come back as {name}"
+            );
+        }
+        // Not offered: the request must fail here so the chain moves on.
+        for format in [AudioFormat::Aac, AudioFormat::Flac] {
+            assert!(elevenlabs_format(format).is_err(), "{format:?}");
+        }
     }
 
     #[test]

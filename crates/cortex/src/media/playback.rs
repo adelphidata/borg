@@ -113,6 +113,71 @@ pub async fn play_audio_file(file: &Path) -> Result<()> {
 
 /// Synchronous variant — used by `play_audio_file` and tests.
 pub fn play_audio_file_with(file: &Path, resolver: &dyn PlayerResolver) -> Result<()> {
+    play_unless_stopped(file, resolver, &|| false)
+}
+
+/// One spoken reply, played as a row of audio chunks.
+///
+/// [`stop_playback`] alone ends only the chunk that plays now: the task that
+/// feeds the chunks starts the next one, and the reply talks on after the
+/// person turned it off. A reply that is stopped plays nothing more, also a
+/// chunk whose player was about to start.
+#[derive(Debug, Clone, Default)]
+pub struct SpokenReply {
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl SpokenReply {
+    /// A reply that is not stopped.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// End this reply: the chunk that plays now and every later one.
+    pub fn stop(&self) {
+        self.stop.cancel();
+        stop_playback();
+    }
+
+    /// True after [`Self::stop`].
+    pub fn is_stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    /// Resolves when the reply is stopped.
+    pub async fn stopped(&self) {
+        self.stop.cancelled().await;
+    }
+
+    /// Play one chunk of this reply through the system player. Returns at
+    /// once, with no sound, when the reply is stopped.
+    pub async fn play(&self, file: &Path) -> Result<()> {
+        self.play_with(file, std::sync::Arc::new(DefaultPlayerResolver))
+            .await
+    }
+
+    /// [`Self::play`] with the player lookup supplied by the caller.
+    pub async fn play_with(
+        &self,
+        file: &Path,
+        resolver: std::sync::Arc<dyn PlayerResolver>,
+    ) -> Result<()> {
+        let path = file.to_path_buf();
+        let stop = self.stop.clone();
+        tokio::task::spawn_blocking(move || {
+            play_unless_stopped(&path, resolver.as_ref(), &|| stop.is_cancelled())
+        })
+        .await
+        .context("playback task panicked")?
+    }
+}
+
+/// Play `file`, and give up without an error as soon as `stopped` says so.
+fn play_unless_stopped(
+    file: &Path,
+    resolver: &dyn PlayerResolver,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     if !file.exists() {
         return Err(anyhow!("audio file does not exist: {}", file.display()));
     }
@@ -124,7 +189,12 @@ pub fn play_audio_file_with(file: &Path, resolver: &dyn PlayerResolver) -> Resul
     }
     let mut last_err: Option<anyhow::Error> = None;
     for invocation in candidates {
-        match spawn_and_wait(&invocation) {
+        // A player that was stopped did not fail: the next candidate must
+        // not get the file.
+        if stopped() {
+            return Ok(());
+        }
+        match spawn_and_wait(&invocation, stopped) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::debug!(player = %invocation.program, error = %e, "player failed; trying next");
@@ -135,7 +205,7 @@ pub fn play_audio_file_with(file: &Path, resolver: &dyn PlayerResolver) -> Resul
     Err(last_err.unwrap_or_else(|| anyhow!("playback failed with no error reported")))
 }
 
-fn spawn_and_wait(invocation: &PlayerInvocation) -> Result<()> {
+fn spawn_and_wait(invocation: &PlayerInvocation, stopped: &dyn Fn() -> bool) -> Result<()> {
     let mut cmd = Command::new(&invocation.program);
     cmd.args(&invocation.args)
         // Players such as `mpv` treat stdin as their keyboard control channel,
@@ -153,6 +223,13 @@ fn spawn_and_wait(invocation: &PlayerInvocation) -> Result<()> {
     }
     let start = std::time::Instant::now();
     loop {
+        // The stop can arrive between the caller's check and the moment the
+        // child got into the slot, where `stop_playback` found nothing to
+        // kill. This check ends that child too.
+        if stopped() {
+            stop_playback();
+            return Ok(());
+        }
         // Hold the slot's lock briefly per poll so stop_playback can
         // race in and kill the child without blocking forever.
         let exit = {
@@ -409,6 +486,10 @@ async fn play_beep_file(file: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// One player slot for the whole process: tests that start a player run
+    /// one at a time, or one test's `stop` kills the other's player.
+    static SLOT_TESTS: Mutex<()> = Mutex::new(());
+
     struct StubResolver(Vec<PlayerInvocation>);
     impl PlayerResolver for StubResolver {
         fn candidates(&self, _file: &Path) -> Vec<PlayerInvocation> {
@@ -453,6 +534,7 @@ mod tests {
 
     #[test]
     fn falls_through_when_first_player_fails() -> Result<()> {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::NamedTempFile::new()?;
         // `true` is in /bin on Linux and /usr/bin on macOS — resolve
         // via which() so the test works on every CI host.
@@ -553,8 +635,77 @@ mod tests {
         assert!(b.stop_path.get().is_none());
     }
 
+    /// A player that runs for a while and leaves a file to show it started.
+    fn marking_player(marker: &Path) -> std::sync::Arc<dyn PlayerResolver> {
+        std::sync::Arc::new(StubResolver(vec![PlayerInvocation {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("touch '{}'; sleep 5", marker.display()),
+            ],
+        }]))
+    }
+
+    /// `/voice off` during a reply of several sentences. The sentence that
+    /// plays must end, and the next sentence must not start: before, only
+    /// the current player was killed and the reply talked on.
+    // The guard keeps the one player slot for this test across its awaits.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_reply_ends_its_chunk_and_plays_no_later_chunk() -> Result<()> {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir()?;
+        let audio = dir.path().join("chunk.wav");
+        std::fs::write(&audio, b"not real audio")?;
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+
+        let reply = SpokenReply::new();
+        let playing = {
+            let (reply, audio, player) = (reply.clone(), audio.clone(), marking_player(&first));
+            tokio::spawn(async move { reply.play_with(&audio, player).await })
+        };
+        // Wait until the first chunk really plays.
+        let started = std::time::Instant::now();
+        while !first.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "player did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let stopped_at = std::time::Instant::now();
+        reply.stop();
+        playing.await??;
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(2),
+            "the chunk must end at once, took {:?}",
+            stopped_at.elapsed()
+        );
+
+        // The task that feeds the chunks now offers the next one.
+        reply.play_with(&audio, marking_player(&second)).await?;
+        assert!(
+            !second.exists(),
+            "a stopped reply must not start another player"
+        );
+        assert!(reply.is_stopped());
+
+        // Another reply is not affected.
+        let next = SpokenReply::new();
+        let quick: std::sync::Arc<dyn PlayerResolver> =
+            std::sync::Arc::new(StubResolver(vec![PlayerInvocation {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("touch '{}'", second.display())],
+            }]));
+        next.play_with(&audio, quick).await?;
+        assert!(second.exists(), "a new reply plays");
+        Ok(())
+    }
+
     #[test]
     fn stop_playback_terminates_active_child() -> Result<()> {
+        let _serial = SLOT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::NamedTempFile::new()?;
         let sleep_bin =
             which::which("sleep").expect("`sleep` binary must be on PATH for this test");

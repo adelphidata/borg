@@ -1140,10 +1140,20 @@ impl<'a> App<'a> {
                 });
             });
         }
-        cortex::media::playback::stop_playback();
+        self.stop_spoken_reply();
         self.voice_rx = None;
         self.voice_status = None;
         self.voice_single_shot = false;
+    }
+
+    /// End the reply that is spoken now: the sentence that plays and every
+    /// sentence still in the queue. Also stops a sound that is not part of a
+    /// reply.
+    pub(crate) fn stop_spoken_reply(&mut self) {
+        match self.spoken_reply.take() {
+            Some(reply) => reply.stop(),
+            None => cortex::media::playback::stop_playback(),
+        }
     }
 
     /// Auto-TTS hook called after every turn completes. Speaks the
@@ -1178,6 +1188,11 @@ impl<'a> App<'a> {
         if chunks.is_empty() {
             return;
         }
+        // One reply speaks at a time. The reply before this one stops here,
+        // or its queued sentences would play over the new ones.
+        self.stop_spoken_reply();
+        let reply = cortex::media::playback::SpokenReply::new();
+        self.spoken_reply = Some(reply.clone());
         tokio::spawn(async move {
             // Fan out the synth calls in order — Vec<JoinHandle<...>> keeps
             // playback order intact even when later chunks finish first.
@@ -1193,8 +1208,16 @@ impl<'a> App<'a> {
             if let Some(vl) = &voice_loop {
                 vl.notify_tts_started().await;
             }
-            for (i, handle) in pending.into_iter().enumerate() {
-                let result = match handle.await {
+            let mut pending = pending.into_iter().enumerate();
+            for (i, mut handle) in pending.by_ref() {
+                let result = tokio::select! {
+                    _ = reply.stopped() => {
+                        handle.abort();
+                        break;
+                    }
+                    joined = &mut handle => joined,
+                };
+                let result = match result {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!(chunk = i, error = %e, "voice auto-tts: synth task panicked");
@@ -1215,11 +1238,24 @@ impl<'a> App<'a> {
                         continue;
                     }
                 };
-                if let Err(e) = cortex::media::playback::play_audio_file(&path).await {
+                if let Err(e) = reply.play(&path).await {
                     tracing::warn!(chunk = i, error = %e, "voice auto-tts playback failed");
                 }
                 // Playback is done with the temp chunk; a leftover file in tmp is harmless.
                 let _ = tokio::fs::remove_file(&path).await;
+                if reply.is_stopped() {
+                    break;
+                }
+            }
+            // A stopped reply leaves no synthesis running (and billed) for
+            // sentences that nobody will hear.
+            for (_, handle) in pending {
+                handle.abort();
+            }
+            // A stopped reply does not open the microphone again: voice mode
+            // went off, or the next reply now holds the pause.
+            if reply.is_stopped() {
+                return;
             }
             if let Some(vl) = &voice_loop {
                 vl.notify_tts_finished().await;

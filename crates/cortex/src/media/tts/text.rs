@@ -96,6 +96,8 @@ pub fn prepare_for_tts(text: &str, max_bytes: usize) -> String {
 /// Rules:
 /// - Split on `. ` / `? ` / `! ` / `\n` (single newline is enough — a
 ///   line break inside markdown is usually a paragraph terminator).
+/// - Split after `。` / `！` / `？` with or without a space: text that uses
+///   them puts no space between sentences.
 /// - Coalesce too-short chunks (< `min_chars`) into the next one so the
 ///   TTS provider isn't asked to synthesize `"Yes."` as its own request.
 /// - The last chunk is emitted as-is regardless of length (end of stream).
@@ -111,40 +113,39 @@ pub fn chunk_for_streaming_tts(text: &str, min_chars: usize) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
 
-    // Walk the bytes; on a sentence terminator followed by whitespace OR a
-    // newline, decide whether to flush.
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    // Walk the characters, never the bytes: a byte of a multi-byte character
+    // read as a character of its own turns "é" into two wrong letters, and
+    // the provider then speaks the wrong text.
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         current.push(c);
-        let next = bytes.get(i + 1).map(|&b| b as char);
-        let is_terminator =
-            matches!(c, '.' | '!' | '?') && matches!(next, Some(' ') | Some('\n') | None);
-        let is_newline = c == '\n';
-        if is_terminator || is_newline {
-            // Skip trailing whitespace so the next chunk doesn't start with a space.
-            if let Some(ws) = next {
-                if ws == ' ' || ws == '\n' {
-                    i += 1;
-                }
-            }
-            let trimmed = current.trim().to_string();
-            if !trimmed.is_empty() {
-                if trimmed.len() < min_chars {
-                    // Too short — keep accumulating into `current` instead of flushing.
-                    // Reset current to the trimmed value plus a separating space so the
-                    // following text reads naturally when prepended.
-                    current = trimmed;
-                    current.push(' ');
-                    i += 1;
-                    continue;
-                }
-                chunks.push(trimmed);
-                current.clear();
-            }
+        let next = chars.peek().copied();
+        // An ASCII terminator ends a sentence only before whitespace or the
+        // end ("3.5" and "example.com" are not two sentences).
+        let is_terminator = (matches!(c, '.' | '!' | '?')
+            && matches!(next, Some(' ') | Some('\n') | None))
+            || matches!(c, '。' | '！' | '？');
+        if !(is_terminator || c == '\n') {
+            continue;
         }
-        i += 1;
+        // Skip one trailing whitespace so the next chunk doesn't start with a space.
+        if matches!(next, Some(' ') | Some('\n')) {
+            chars.next();
+        }
+        let trimmed = current.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() < min_chars {
+            // Too short — keep accumulating into `current` instead of
+            // flushing, with a separating space so the following text reads
+            // naturally when appended.
+            current = trimmed;
+            current.push(' ');
+            continue;
+        }
+        chunks.push(trimmed);
+        current.clear();
     }
     let trailing = current.trim().to_string();
     if !trailing.is_empty() {
@@ -268,6 +269,43 @@ mod tests {
         let chunks = chunk_for_streaming_tts("Long first sentence here. Tiny", 20);
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].ends_with("Tiny"));
+    }
+
+    /// The chunks are what the provider speaks. Every character of the
+    /// reply must come through as written: accents, CJK, emoji.
+    #[test]
+    fn chunk_for_streaming_tts_keeps_non_ascii_text_as_written() {
+        for text in [
+            "Voilà, c'est prêt à l'emploi. Ça marche très bien maintenant ! Ein schöner Tag für Übungen.",
+            "Спасибо за вопрос. Вот подробный ответ на него.",
+            "Done 🎉 and it works well today. The naïve café résumé is ready.",
+        ] {
+            let chunks = chunk_for_streaming_tts(text, 20);
+            assert!(chunks.len() >= 2, "{chunks:?}");
+            assert_eq!(chunks.join(" "), text, "the text must come through unchanged");
+        }
+    }
+
+    /// Chinese and Japanese put no space after a sentence. Without their
+    /// terminators a whole reply is one chunk and nothing plays until all of
+    /// it is made.
+    #[test]
+    fn chunk_for_streaming_tts_splits_on_full_width_terminators() {
+        let chunks = chunk_for_streaming_tts(
+            "今天的天气非常好，我们一起去公园散步吧。你觉得这个主意怎么样？太好了，我们现在就出发！",
+            20,
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                "今天的天气非常好，我们一起去公园散步吧。",
+                "你觉得这个主意怎么样？",
+                "太好了，我们现在就出发！",
+            ]
+        );
+        // A decimal point and a host name are not sentence ends.
+        let chunks = chunk_for_streaming_tts("Version 3.5 is at example.com today, as planned.", 5);
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
     }
 
     #[test]

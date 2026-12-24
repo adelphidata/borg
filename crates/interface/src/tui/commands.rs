@@ -1797,7 +1797,7 @@ impl App<'_> {
         };
         // Stop the audio playback first so a TTS reply that's still
         // talking doesn't keep going after the user hit "off".
-        cortex::media::playback::stop_playback();
+        self.stop_spoken_reply();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 vl.stop().await;
