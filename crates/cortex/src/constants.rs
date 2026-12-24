@@ -47,6 +47,12 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 4000;
 /// headroom for the next LLM response. Value is a fraction (0.0–1.0).
 pub const COMPACTION_SAFETY_MARGIN: f64 = 0.85;
 
+/// Where a compaction pass aims, as a fraction of the history budget that
+/// triggers it. A pass that only got back under the trigger keeps a tail as
+/// large as the budget, so the next turn is over it again: each turn would
+/// then pay for a new summary of a sliver and break the prompt cache.
+pub const COMPACTION_TARGET_FRACTION: f64 = 0.6;
+
 /// Max body size for gateway webhook requests (2 MB).
 pub const GATEWAY_MAX_BODY_SIZE: usize = 2 * 1024 * 1024;
 

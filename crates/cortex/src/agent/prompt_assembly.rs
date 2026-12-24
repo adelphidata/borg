@@ -70,6 +70,12 @@ pub(crate) const COMPACTION_OUTAGE_RETRY_TURNS: u32 = 10;
 /// [`CompactionStrikes::has_ineffective_strike`]); the first pass always runs.
 pub(crate) const COMPACTION_FEASIBILITY_MIDDLE_DIVISOR: usize = 10;
 
+/// The history size a compaction pass aims for when the budget is
+/// `max_hist`: below the trigger, so the pass buys room for several turns.
+pub(super) fn compaction_target(max_hist: usize) -> usize {
+    (max_hist as f64 * crate::constants::COMPACTION_TARGET_FRACTION) as usize
+}
+
 /// Ceiling on the escalated cooldown. Without a cap the ladder would eventually
 /// stop probing altogether within any realistic session; 90 turns keeps a
 /// restored credential recoverable without a restart while making a
@@ -1008,8 +1014,11 @@ goals, or habits the conversation does not state. When unsure, leave it out.
             // deliberate cost optimization, not a summarizer failure. Manual
             // compaction goes through `Agent::compact` directly and never
             // reaches this gate, so an explicit user request always runs.
+            // The pass aims below the trigger; every estimate of what it
+            // will fold uses the same target.
+            let target = compaction_target(max_hist);
             if self.compaction_strikes.has_ineffective_strike() {
-                let middle_tokens = crate::conversation::plan_compaction(&self.history, max_hist)
+                let middle_tokens = crate::conversation::plan_compaction(&self.history, target)
                     .map_or(0, |keep_from| history_tokens(&self.history[..keep_from]));
                 if middle_tokens.saturating_mul(COMPACTION_FEASIBILITY_MIDDLE_DIVISOR) < max_hist {
                     let skips = self.compaction_strikes.record_feasibility_skip();
@@ -1030,8 +1039,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
 
             // Pre-compaction memory flush: save important info before messages are dropped
             if self.config.memory.flush_before_compaction {
-                if let Some(keep_from) =
-                    crate::conversation::plan_compaction(&self.history, max_hist)
+                if let Some(keep_from) = crate::conversation::plan_compaction(&self.history, target)
                 {
                     let dropped = &self.history[..keep_from];
                     let dropped_tokens: usize = dropped
@@ -1055,7 +1063,7 @@ goals, or habits the conversation does not state. When unsure, leave it out.
             let iterative = extract_last_compaction_summary(&self.history).is_some();
 
             let (dropped_count, failure) = self
-                .run_compaction_with_fallback(max_hist, Some(event_tx))
+                .run_compaction_with_fallback(target, Some(event_tx))
                 .await?;
 
             self.record_compaction_outcome(dropped_count, failure, Some(event_tx))

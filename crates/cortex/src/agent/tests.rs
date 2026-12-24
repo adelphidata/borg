@@ -449,6 +449,76 @@ async fn compaction_retries_with_primary_model_when_override_fails() {
     );
 }
 
+/// A compaction pass must buy room for the turns that follow. One that only
+/// gets back under the trigger keeps a tail as large as the budget, so the
+/// next message is over it again and every turn pays for a new summary.
+#[tokio::test]
+async fn a_compaction_pass_leaves_room_for_the_next_turns() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _mirror = super::prompt_assembly::lock_compaction_outage_mirror().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"summary of earlier work\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    std::env::set_var("BORG_COMPACTION_HEADROOM_TEST_KEY", "headroom-test-key");
+    let mut config = Config::default();
+    config.llm.provider = Some("openai".into());
+    config.llm.model = "summarizer-model".into();
+    config.llm.base_url = Some(format!("{}/v1/chat/completions", server.uri()));
+    config.llm.api_key_env = "BORG_COMPACTION_HEADROOM_TEST_KEY".into();
+    config.llm.max_retries = 0;
+    config.conversation.max_history_tokens = 2000;
+    config.memory.flush_before_compaction = false;
+
+    let mut agent = minimal_test_agent(config);
+    let filler = |i: usize| {
+        crate::types::Message::user(format!(
+            "message {i}: {}",
+            "long filler text about ongoing work ".repeat(10)
+        ))
+    };
+    let budget = agent.effective_history_budget();
+    let mut i = 0;
+    while crate::conversation::history_tokens(&agent.history) <= budget {
+        agent.history.push(filler(i));
+        i += 1;
+    }
+
+    let (tx, _rx) = mpsc::channel(64);
+    agent
+        .compact_history_if_needed(&tx)
+        .await
+        .expect("compaction");
+    let after = crate::conversation::history_tokens(&agent.history);
+    assert!(
+        after <= budget * 7 / 10,
+        "a pass must end well below the trigger: {after} of {budget} tokens"
+    );
+
+    // The next few turns fit; none of them pays for another summary.
+    for _ in 0..3 {
+        agent.history.push(filler(i));
+        i += 1;
+        agent
+            .compact_history_if_needed(&tx)
+            .await
+            .expect("no second pass");
+    }
+    let calls = server.received_requests().await.expect("recorded").len();
+    assert_eq!(calls, 1, "the turns after a pass must not summarize again");
+}
+
 /// Mount a dead `[compaction]` override model and a live primary model on
 /// one mock endpoint, keyed on the model name in the request body.
 async fn mount_dead_override_live_primary(server: &wiremock::MockServer) {

@@ -2385,7 +2385,7 @@ impl Agent {
         normalize_history(&mut self.history);
 
         let max_hist = self.effective_history_budget();
-        let target = (max_hist as f64 * 0.6) as usize;
+        let target = prompt_assembly::compaction_target(max_hist);
         let before_tokens = history_tokens(&self.history);
         let pre_len = self.history.len();
 
