@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::types::{ContentPart, MediaData, ToolOutput};
+use crate::util::lossy_lines::LossyLines;
 
 /// The action discriminator. New variants land in this enum first so the
 /// `serde` rejection happens at parse time, not deep in the handler.
@@ -310,7 +311,7 @@ fn driver_child_env(
 #[async_trait]
 impl Driver for CuaDriver {
     async fn call(&self, method: &str, params: Value) -> Result<DriverResponse> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::BufReader;
         use tokio::process::Command;
 
         let mut child = Command::new(&self.binary)
@@ -327,7 +328,7 @@ impl Driver for CuaDriver {
         let mut stdin = child.stdin.take().context("driver stdin missing")?;
         let stdout = child.stdout.take().context("driver stdout missing")?;
         let stderr = child.stderr.take().context("driver stderr missing")?;
-        let mut reader = BufReader::new(stdout).lines();
+        let mut reader = LossyLines::new(BufReader::new(stdout));
         // Drain stderr concurrently into a capped tail. A chatty driver can
         // fill the ~64KB OS pipe buffer and block *before* answering the
         // handshake, which would read as a bogus "wedged" timeout here; and
@@ -514,7 +515,7 @@ pub(crate) fn spawn_stderr_drain(mut stderr: tokio::process::ChildStderr) -> Std
 /// "driver exited" error (with the stderr tail) instead of a bare broken pipe
 /// downstream.
 async fn read_reply(
-    reader: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    reader: &mut LossyLines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     id: u64,
     timeout: Duration,
     phase: &str,

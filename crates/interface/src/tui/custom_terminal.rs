@@ -3,6 +3,8 @@
 
 use std::io;
 use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
 
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
@@ -153,6 +155,9 @@ where
     current: usize,
     /// Whether the cursor is currently hidden
     pub hidden_cursor: bool,
+    /// Whether the backend writes to this process's stdout. Only then can the
+    /// size be read from the stdout descriptor (see [`Self::size`]).
+    pub uses_stdout: bool,
     /// Area of the viewport
     pub viewport_area: Rect,
     /// Last known size of the terminal. Used to detect if the internal buffers have to be resized.
@@ -202,6 +207,7 @@ where
             buffers: [Buffer::empty(Rect::ZERO), Buffer::empty(Rect::ZERO)],
             current: 0,
             hidden_cursor: false,
+            uses_stdout: false,
             viewport_area: Rect::new(0, cursor_pos.y, 0, 0),
             last_known_screen_size: screen_size,
             last_known_cursor_pos: cursor_pos,
@@ -495,10 +501,47 @@ where
         self.current = 1 - self.current;
     }
 
-    /// Queries the real size of the backend.
+    /// Queries the real size of the terminal.
+    ///
+    /// The backend opens the controlling terminal for each query, and this
+    /// runs on every frame. On macOS that open can stall, so the live TUI
+    /// asks the stdout descriptor it already holds and uses the backend only
+    /// when that gives no answer.
     pub fn size(&self) -> io::Result<Size> {
+        if self.uses_stdout {
+            if let Some(size) = stdout_size() {
+                return Ok(size);
+            }
+        }
         self.backend.size()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn stdout_size() -> Option<Size> {
+    tty_size(&io::stdout())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stdout_size() -> Option<Size> {
+    None
+}
+
+/// The window size of the terminal behind `fd`. `None` when `fd` is not a
+/// terminal or reports a zero dimension (a pty nobody sized yet).
+#[cfg(target_os = "macos")]
+fn tty_size(fd: &impl AsRawFd) -> Option<Size> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `fd` stays open for the call, and TIOCGWINSZ writes one
+    // `winsize` through the pointer.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) };
+    (result == 0 && size.ws_col != 0 && size.ws_row != 0)
+        .then(|| Size::new(size.ws_col, size.ws_row))
 }
 
 /// Realign an inline viewport so its top sits at `cursor_row`, preserving width
@@ -728,6 +771,52 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ratatui::layout::Rect;
     use ratatui::style::Style;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tty_size_follows_pty_resizes_and_gives_none_for_a_file() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let mut master = -1;
+        let mut slave = -1;
+        let mut size = libc::winsize {
+            ws_row: 31,
+            ws_col: 101,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty fills both descriptors and reads the given size.
+        let result = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert_eq!(result, 0, "openpty: {}", io::Error::last_os_error());
+        // SAFETY: a successful openpty returned two descriptors we now own.
+        let (_master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+
+        assert_eq!(tty_size(&slave), Some(Size::new(101, 31)));
+
+        size.ws_col = 72;
+        // SAFETY: the slave is open and TIOCSWINSZ reads one `winsize`.
+        let set = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+        assert_eq!(set, 0, "TIOCSWINSZ: {}", io::Error::last_os_error());
+        assert_eq!(tty_size(&slave), Some(Size::new(72, 31)));
+
+        // A zero dimension is no answer: the caller must ask the backend.
+        size.ws_col = 0;
+        // SAFETY: as above.
+        unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+        assert_eq!(tty_size(&slave), None);
+
+        let file = tempfile::tempfile().expect("tempfile");
+        assert_eq!(tty_size(&file), None, "a regular file has no window size");
+    }
 
     #[test]
     fn diff_buffers_does_not_emit_clear_to_end_for_full_width_row() {

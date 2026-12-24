@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Commands allowed in `SecretRef::Exec`. Only well-known credential helpers
 /// are permitted to prevent arbitrary command execution via config compromise.
@@ -210,13 +210,21 @@ pub fn provider_api_key_secret_ref(provider_id: &str) -> SecretRef {
     }
 }
 
-/// Check that a command succeeded and return its stdout as a trimmed string.
+/// Check that a keychain lookup succeeded and return its stdout as a trimmed
+/// string. The lookup tool's stderr goes into the error; that is safe only
+/// because the tool is one Borg chose (see [`SecretRef::Exec`] for a command
+/// the user chose).
 fn extract_secret(output: std::process::Output, fail_context: &str) -> Result<String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("{fail_context}: {}", humanize_keychain_error(&stderr));
     }
-    String::from_utf8(output.stdout)
+    secret_from_stdout(output.stdout)
+}
+
+/// A command's stdout as the secret, without surrounding whitespace.
+fn secret_from_stdout(stdout: Vec<u8>) -> Result<String> {
+    String::from_utf8(stdout)
         .map(|s| s.trim().to_string())
         .context("Command output is not valid UTF-8")
 }
@@ -273,16 +281,26 @@ impl SecretRef {
             SecretRef::Exec { command, args } => {
                 validate_exec_command(command, args)?;
 
+                // A credential helper can print secret material on stderr
+                // (a token in a debug line, a URL with a key in it), and this
+                // error travels to logs and chat surfaces. The pipe is closed
+                // at the source so the text is never held, and the error
+                // carries the exit status alone.
                 let output = Command::new(command)
                     .args(args)
+                    .stderr(Stdio::null())
                     .output()
                     .with_context(|| format!("Failed to execute: {command}"))?;
 
-                let exit_code = output.status.code().unwrap_or(-1);
-                extract_secret(
-                    output,
-                    &format!("Secret command `{command}` failed (exit {exit_code})"),
-                )
+                if !output.status.success() {
+                    bail!(
+                        "Secret command `{command}` failed ({}). Its error output is not \
+                         shown because it can hold credentials; run the command yourself \
+                         to see it.",
+                        output.status
+                    );
+                }
+                secret_from_stdout(output.stdout)
             }
 
             SecretRef::Keychain { service, account } => {
@@ -583,6 +601,62 @@ mod tests {
         };
         let err = sr.resolve().unwrap_err();
         assert!(err.to_string().contains("not in the exec allowlist"));
+    }
+
+    /// A helper that fails can say anything on stderr, a credential
+    /// included. None of it may reach the error, which is logged and shown.
+    #[cfg(unix)]
+    #[test]
+    fn exec_failure_reports_the_status_and_none_of_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The allowlist goes by basename, so a script named `pass` stands in
+        // for the real helper.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = dir.path().join("pass");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\necho 'token=sk-LEAKED-ON-STDERR' >&2\necho partial-stdout\nexit 7\n",
+        )
+        .expect("write helper");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod helper");
+
+        let sr = SecretRef::Exec {
+            command: helper.to_string_lossy().into_owned(),
+            args: vec![],
+        };
+        let err = format!("{:#}", sr.resolve().unwrap_err());
+
+        assert!(!err.contains("LEAKED"), "stderr reached the error: {err}");
+        assert!(
+            !err.contains("partial-stdout"),
+            "stdout of a failed helper reached the error: {err}"
+        );
+        assert!(err.contains("exit status: 7"), "status missing: {err}");
+    }
+
+    /// The stderr of a helper that succeeds is not part of the secret.
+    #[cfg(unix)]
+    #[test]
+    fn exec_success_returns_stdout_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = dir.path().join("pass");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\necho 'a warning' >&2\necho ' the-secret '\n",
+        )
+        .expect("write helper");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod helper");
+
+        let sr = SecretRef::Exec {
+            command: helper.to_string_lossy().into_owned(),
+            args: vec![],
+        };
+        assert_eq!(sr.resolve().expect("helper succeeds"), "the-secret");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! a shell command with `{host}` and `{port}` placeholders.
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::AsyncBufReadExt;
+use cortex::util::lossy_lines::LossyLines;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration, Instant};
 
@@ -125,7 +125,7 @@ impl Tunnel for CustomTunnel {
             .take()
             .ok_or_else(|| anyhow!("Failed to capture custom-tunnel stdout"))?;
         let stderr = child.stderr.take();
-        let mut reader = tokio::io::BufReader::new(stdout).lines();
+        let mut reader = LossyLines::new(tokio::io::BufReader::new(stdout));
         let mut public_url = String::new();
 
         if let Some(pattern) = &self.url_pattern {
@@ -182,7 +182,7 @@ impl Tunnel for CustomTunnel {
         // pipe buffer and wedge the child after some uptime if we don't.
         if let Some(stderr) = stderr {
             tokio::spawn(async move {
-                let mut err_reader = tokio::io::BufReader::new(stderr).lines();
+                let mut err_reader = LossyLines::new(tokio::io::BufReader::new(stderr));
                 while let Ok(Some(line)) = err_reader.next_line().await {
                     tracing::trace!("custom-tunnel[stderr]: {line}");
                 }
@@ -314,6 +314,46 @@ mod tests {
             !tunnel.health_check().await,
             "stopped tunnel must report unhealthy"
         );
+    }
+
+    /// A line that is not UTF-8 before the URL line must not fail `start()`:
+    /// the operator command's log format is not ours to control.
+    #[tokio::test]
+    async fn start_reads_past_a_line_that_is_not_utf8() {
+        let cmd = r#"sh -c "printf 'noise \377 byte\n'; echo 'tunnel ready at https://custom.example.com now'; exec sleep 30""#;
+        let tunnel = CustomTunnel::new(cmd.into(), None, Some("tunnel ready".into())).unwrap();
+        let url = tunnel
+            .start("127.0.0.1", 18086)
+            .await
+            .expect("a non-UTF-8 line must not end the URL scan");
+        assert_eq!(url, "https://custom.example.com");
+        tunnel.stop().await.expect("stop succeeds");
+    }
+
+    /// The background drain must outlive a non-UTF-8 log line. A drain that
+    /// stops there closes the pipe, and the child dies of SIGPIPE on its
+    /// next write.
+    #[tokio::test]
+    async fn a_log_line_that_is_not_utf8_does_not_kill_the_tunnel() {
+        let cmd = r#"sh -c "echo 'tunnel ready at https://custom.example.com now'; printf 'bad \377 byte\n'; while :; do echo tick; sleep 0.05; done""#;
+        let tunnel = CustomTunnel::new(cmd.into(), None, Some("tunnel ready".into())).unwrap();
+        tunnel
+            .start("127.0.0.1", 18087)
+            .await
+            .expect("pattern line must yield a URL");
+
+        // Long enough for several writes after the bad line.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let exited = {
+            let mut guard = tunnel.proc.lock().await;
+            let process = guard.as_mut().expect("process slot is filled");
+            process.child.try_wait().expect("try_wait")
+        };
+        assert!(
+            exited.is_none(),
+            "the child must still be writing, but it exited: {exited:?}"
+        );
+        tunnel.stop().await.expect("stop succeeds");
     }
 
     /// With a `health_url` configured, `health_check()` must gate on BOTH

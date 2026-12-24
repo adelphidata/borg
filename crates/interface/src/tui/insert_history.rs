@@ -79,7 +79,7 @@ pub fn insert_history_lines_with_mode<B>(
 where
     B: Backend + Write,
 {
-    let screen_size = terminal.backend().size().unwrap_or(Size::new(0, 0));
+    let screen_size = terminal.size().unwrap_or(Size::new(0, 0));
 
     let mut area = terminal.viewport_area;
     let mut should_update_area = false;
