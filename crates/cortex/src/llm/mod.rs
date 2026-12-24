@@ -847,6 +847,36 @@ fn backoff_config_for(reason: FailoverReason, initial_delay: Duration) -> Backof
     }
 }
 
+/// True when a request that could not open a connection should wait for the
+/// network: the long reconnect schedule and the "waiting for network" notice,
+/// in place of the configured schedule that is spent in about a second.
+///
+/// A remote endpoint that cannot be reached at all (no route, no DNS, a
+/// refused connect) most often means this machine is between networks, and
+/// that takes longer than a second to pass. Two cases keep the fast answer:
+///
+/// - A loopback endpoint. A local server that is not running refuses at once
+///   and does not start by itself; the person must hear that now.
+/// - A client with another provider slot. The next slot can be on a route
+///   that works, so the chain must move at its usual speed.
+fn connect_failure_waits_for_network(url: &str, has_other_slot: bool) -> bool {
+    if has_other_slot {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(name)) => {
+            name.eq_ignore_ascii_case("localhost") || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => true,
+    };
+    !loopback
+}
+
 pub struct LlmClient {
     client: Client,
     llm_config: LlmConfig,
@@ -3321,9 +3351,22 @@ impl LlmClient {
                         } else {
                             String::new()
                         };
-                        return Err(classify_network_error(
-                            anyhow::anyhow!("Failed to connect to {}: {e}{hint}", self.provider)
-                        ));
+                        let source =
+                            anyhow::anyhow!("Failed to connect to {}: {e}{hint}", self.provider);
+                        if is_connect_failure
+                            && connect_failure_waits_for_network(
+                                url,
+                                !self.provider_slots.is_empty(),
+                            )
+                        {
+                            return Err(LlmError::Retryable {
+                                source,
+                                retry_after: None,
+                                reason: FailoverReason::ConnectionLost,
+                                status: None,
+                            });
+                        }
+                        return Err(classify_network_error(source));
                     }
                     Err(_) => {
                         return Err(LlmError::Retryable {

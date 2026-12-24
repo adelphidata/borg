@@ -41,7 +41,49 @@ const OVERFLOW_NEEDLES: &[&str] = &[
     // The same code as several compatible gateways spell it, often beside a
     // generic message ("request was rejected by the upstream gateway").
     "context_window_exceeded",
+    // "requested input length 135000 exceeds maximum input length 131072".
+    "exceeds maximum input length",
+    // Text-generation servers that count `inputs` (plural, so no "input
+    // token" needle matches): "`inputs` tokens + `max_new_tokens` must be
+    // <= 4096" and "`inputs` must have less than 512 tokens".
+    "`inputs` tokens + `max_new_tokens`",
+    "`inputs` must have less than",
+    // "Range of input length should be [1, 129024]". Named on input length:
+    // "Range of top_p should be" is a parameter error, not an overflow.
+    "range of input length should be",
+    // "length of prompt_tokens (51353) must be less than max_seq_len (32768)".
+    "must be less than max_seq_len",
 ];
+
+/// The two overflow wordings a text-generation server sends with a 422, the
+/// status its router uses for every validation error. Only these two: its
+/// other 422s (temperature, top_p, stop) are parameter errors.
+const UNPROCESSABLE_OVERFLOW_NEEDLES: &[&str] = &[
+    "`inputs` tokens + `max_new_tokens`",
+    "`inputs` must have less than",
+];
+
+/// True when a 422 body is an over-long input, not a bad parameter.
+pub(super) fn body_indicates_unprocessable_overflow(body: &str) -> bool {
+    matches_any(&body.to_ascii_lowercase(), UNPROCESSABLE_OVERFLOW_NEEDLES)
+}
+
+/// Wordings for a key the provider does not know, as sent with a 400 in
+/// place of a 401: "Incorrect API key provided" under a generic
+/// invalid-argument code, Google's "API key not valid" and its
+/// machine-readable `API_KEY_INVALID` reason (the message beside it can be a
+/// bare "Bad Request"), and a proxy's "No api key passed in".
+const INVALID_KEY_NEEDLES: &[&str] = &[
+    "incorrect api key provided",
+    "api key not valid",
+    "api_key_invalid",
+    "no api key passed in",
+];
+
+/// True when a 400 body says the API key itself is wrong.
+pub(super) fn body_indicates_invalid_key(body: &str) -> bool {
+    matches_any(&body.to_ascii_lowercase(), INVALID_KEY_NEEDLES)
+}
 
 const AUTH_PERMANENT_NEEDLES: &[&str] = &[
     " 403 ",
@@ -67,6 +109,9 @@ const AUTH_NEEDLES: &[&str] = &[
     "authentication failed",
     "authentication_error",
     "auth error",
+    "incorrect api key",
+    "api key not valid",
+    "api_key_invalid",
 ];
 
 const BILLING_NEEDLES: &[&str] = &[
@@ -416,6 +461,28 @@ pub(super) fn body_indicates_cloudflare_block(body: &str) -> bool {
         && (lower.contains("you have been blocked") || lower.contains("attention required"))
 }
 
+/// Wordings a provider uses when it refuses a request by region or territory:
+/// OpenAI's `unsupported_country_region_territory` code and its message,
+/// Gemini's "User location is not supported for the API use", and the forms
+/// aggregators pass on. Each names a place, which is what separates these
+/// from a plain permission refusal.
+const REGION_REFUSAL_NEEDLES: &[&str] = &[
+    "unsupported_country_region_territory",
+    "country, region, or territory not supported",
+    "not available in your country",
+    "not available in your region",
+    "not supported in your country",
+    "not supported in your region",
+    "user location is not supported",
+];
+
+/// True when the provider itself refused the request because of the region it
+/// came from. The request reached the provider and the key was accepted, so
+/// neither key rotation nor a retry applies; another provider may serve.
+pub(super) fn body_indicates_region_refusal(body: &str) -> bool {
+    matches_any(&body.to_ascii_lowercase(), REGION_REFUSAL_NEEDLES)
+}
+
 /// Phrases that mean "the image you sent is bad", not "this model is blind".
 /// A malformed, oversized, or undownloadable image can carry both an image
 /// needle and a rejection needle ("unsupported mimetype for image_url"), and
@@ -508,6 +575,11 @@ pub fn classify_error_text(msg: &str) -> Option<FailoverReason> {
     }
     if lower.contains("(image input unsupported)") || body_indicates_image_unsupported(lower) {
         return Some(FailoverReason::ImageUnsupported);
+    }
+    // Ahead of the auth needles: these errors ride on a 403, and "403" or
+    // "forbidden" in the same text would otherwise blame the key.
+    if lower.contains("(access blocked") || body_indicates_region_refusal(lower) {
+        return Some(FailoverReason::AccessBlocked);
     }
     if lower.contains("(auth permanent)") {
         return Some(FailoverReason::AuthPermanent);

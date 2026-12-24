@@ -1921,6 +1921,7 @@ fn stream_error(source: anyhow::Error, reason: FailoverReason) -> LlmError {
     match reason {
         FailoverReason::Auth
         | FailoverReason::AuthPermanent
+        | FailoverReason::AccessBlocked
         | FailoverReason::Billing
         | FailoverReason::ModelNotFound
         | FailoverReason::PayloadTooLarge

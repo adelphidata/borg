@@ -463,6 +463,59 @@ async fn a_refused_connection_does_not_blackhole_the_endpoint() {
         !crate::llm::blackhole::is_blackholed(refused_url, std::time::Instant::now()),
         "a refusal must not suppress the next attempt's real error"
     );
+    assert_eq!(
+        err.reason(),
+        FailoverReason::Timeout,
+        "a local server that is down must fail at once, not wait for a network"
+    );
+}
+
+/// A remote endpoint that cannot be reached at all is most often this
+/// machine between networks. The turn waits on the long reconnect schedule
+/// instead of spending its retries in a second. `.invalid` never resolves
+/// (RFC 6761), so the connect fails with or without a network.
+#[tokio::test]
+async fn an_unreachable_remote_endpoint_waits_for_the_network() {
+    let mut config = Config::default();
+    config.llm.provider = Some("ollama".to_string());
+    config.llm.base_url = Some("http://llm.borg-test.invalid/v1".to_string());
+    let client = LlmClient::new(&config).await.unwrap();
+
+    let err = client
+        .send_request(
+            "http://llm.borg-test.invalid/v1/chat/completions",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("the host does not resolve");
+    assert_eq!(err.reason(), FailoverReason::ConnectionLost, "{err}");
+    assert!(err.is_retryable());
+}
+
+/// Which failed connects wait for the network. A wrong `true` makes a stopped
+/// local server look like a hang; a wrong `false` ends a turn in a second
+/// while Wi-Fi changes over.
+#[test]
+fn only_a_remote_endpoint_with_no_other_slot_waits_for_the_network() {
+    for (url, has_other_slot, waits) in [
+        ("https://api.example.com/v1/chat/completions", false, true),
+        ("http://192.168.1.20:11434/v1/chat/completions", false, true),
+        // The next slot can be on a route that works.
+        ("https://api.example.com/v1/chat/completions", true, false),
+        ("http://127.0.0.1:11434/v1/chat/completions", false, false),
+        ("http://localhost:11434/v1/chat/completions", false, false),
+        ("http://LOCALHOST:8080/v1", false, false),
+        ("http://[::1]:8080/v1", false, false),
+        ("http://0.0.0.0:8080/v1", false, false),
+        ("not a url", false, false),
+    ] {
+        assert_eq!(
+            connect_failure_waits_for_network(url, has_other_slot),
+            waits,
+            "{url} other_slot={has_other_slot}"
+        );
+    }
 }
 
 /// A bare model id on a prefix-routed provider 404s, and the raw

@@ -151,9 +151,10 @@ pub enum SummarizeFailure {
 fn classify_summarize_failure(err: &anyhow::Error) -> SummarizeFailure {
     let category = classify_error(&err.to_string());
     match category {
-        ErrorCategory::Auth | ErrorCategory::Billing | ErrorCategory::ContentPolicy => {
-            SummarizeFailure::Persistent(category)
-        }
+        ErrorCategory::Auth
+        | ErrorCategory::Billing
+        | ErrorCategory::ContentPolicy
+        | ErrorCategory::AccessBlocked => SummarizeFailure::Persistent(category),
         _ => SummarizeFailure::Transient,
     }
 }
@@ -1270,6 +1271,12 @@ mod failure_classification_tests {
                 "Your request was rejected as a result of our safety system. \
                  content_policy_violation",
                 ErrorCategory::ContentPolicy,
+            ),
+            // The region does not change between two turns either.
+            (
+                "openai returned 403 (access blocked: the provider does not serve \
+                 requests from this region; the API key is not the cause): {}",
+                ErrorCategory::AccessBlocked,
             ),
         ];
         for (msg, expected) in cases {

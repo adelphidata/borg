@@ -110,6 +110,10 @@ pub(super) fn summarizer_rejection(
             "the provider refused to summarize this conversation",
             "Start a new conversation, or choose a different compaction model in settings",
         ),
+        crate::error_format::ErrorCategory::AccessBlocked => (
+            "the provider does not accept requests from this network or region",
+            "Use another network, or choose a different compaction model in settings",
+        ),
         _ => (
             "the summarizer could not reach the model provider",
             "Check your API key or billing",
@@ -1914,6 +1918,7 @@ mod tests {
             (ErrorCategory::Auth, "API key", "new conversation"),
             (ErrorCategory::Billing, "billing", "new conversation"),
             (ErrorCategory::ContentPolicy, "new conversation", "API key"),
+            (ErrorCategory::AccessBlocked, "network or region", "API key"),
         ] {
             let text = compaction_paused_notice(category);
             assert!(text.contains(says), "{category}: {text}");

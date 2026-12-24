@@ -161,12 +161,14 @@ fn parse_google_retry_delay(v: &serde_json::Value) -> Option<f64> {
 /// Fallback extraction for free-form provider retry hints when the structured
 /// `retry_after` field is absent. Recognizes:
 ///
-/// - JSON `reset_at` / `resets_at` / `retry_until` (top-level OR nested under
-///   `error.metadata.raw` — OpenRouter wraps upstream errors there).
+/// - JSON `reset_at` / `resets_at` / `retry_until` (top-level, inside the
+///   `error` object, OR nested under `error.metadata.raw` — OpenRouter wraps
+///   upstream errors there). These are instants, never durations.
 /// - Epoch seconds and epoch milliseconds (autodetected via magnitude).
 /// - ISO-8601 timestamps.
+/// - JSON `resets_in_seconds` in the same places: a duration.
 /// - Free-form patterns in error messages: `quotaResetDelay: 2500ms` (Google),
-///   `try again in 5 minutes`, `retry after 45 seconds`.
+///   `try again in 5 minutes`, `retry after 45 seconds`, `reset after 2m`.
 ///
 /// Clamps the result to `[1s, 24h]` — defends against absurd hints like
 /// `retry_after: 999999999`.
@@ -224,6 +226,10 @@ pub fn parse_retry_hint_from_body(body: &str) -> Option<Duration> {
         if let Some(d) = try_value(&parsed[key]) {
             return Some(d);
         }
+        // Beside the error's own type and message (usage-limit bodies).
+        if let Some(d) = try_value(&parsed["error"][key]) {
+            return Some(d);
+        }
         // Nested at error.metadata.raw (OpenRouter wraps upstream errors).
         if let Some(d) = try_value(&parsed["error"]["metadata"]["raw"][key]) {
             return Some(d);
@@ -241,6 +247,17 @@ pub fn parse_retry_hint_from_body(body: &str) -> Option<Duration> {
         }
     }
 
+    // The same window as a duration. After the instants: a body that names
+    // both is exact about the instant and rounds the duration.
+    let duration_places = [
+        &parsed["resets_in_seconds"],
+        &parsed["error"]["resets_in_seconds"],
+        &parsed["error"]["metadata"]["raw"]["resets_in_seconds"],
+    ];
+    if let Some(d) = duration_places.into_iter().find_map(seconds_field) {
+        return Some(d);
+    }
+
     // Free-form patterns in `error.message` or root.
     let msg_haystack = [
         parsed["error"]["message"].as_str().unwrap_or(""),
@@ -254,11 +271,34 @@ pub fn parse_retry_hint_from_body(body: &str) -> Option<Duration> {
     if let Some(d) = parse_unit_value(&lower, &["quotaresetdelay"]) {
         return Some(clamp_retry(d));
     }
-    // "try again in N units" / "retry after N units"
-    if let Some(d) = parse_unit_value(&lower, &["try again in", "retry after", "retry in"]) {
+    // "try again in N units" / "retry after N units" / "resets in N units"
+    if let Some(d) = parse_unit_value(&lower, RESET_WINDOW_MARKERS) {
         return Some(clamp_retry(d));
     }
     None
+}
+
+/// Lead-ins for a wait written as prose, in lowercase.
+const RESET_WINDOW_MARKERS: &[&str] = &[
+    "try again in",
+    "retry after",
+    "retry in",
+    "resets in",
+    "reset in",
+    "resets after",
+    "reset after",
+];
+
+/// A JSON field that holds a wait in seconds, as a number or a numeric
+/// string. Zero, negative and non-finite values are no hint at all.
+fn seconds_field(v: &serde_json::Value) -> Option<Duration> {
+    let secs = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite() && *n > 0.0)?;
+    Some(clamp_retry(Duration::from_secs_f64(
+        secs.min(MAX_RETRY_SECS as f64),
+    )))
 }
 
 fn clamp_retry(d: Duration) -> Duration {
@@ -266,17 +306,41 @@ fn clamp_retry(d: Duration) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Scan `text` for any of `markers` and parse a duration following the marker.
-/// Accepts `ms`, `s`/`sec`/`seconds`, `m`/`min`/`minutes`, `h`/`hours`.
+/// What may stand between a marker and its number: spacing, the punctuation
+/// of a JSON field (`quotaResetDelay":"2500ms"`), and "about".
+fn is_marker_gap(c: char) -> bool {
+    c.is_ascii_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '\\' | '~')
+}
+
+/// The text from the number on, when a number follows the marker directly.
+///
+/// A number further away belongs to something else: "retry after you update
+/// billing (request 81234)" names no wait, and reading one out of it would
+/// turn a refusal into a rate limit.
+fn number_after_marker(rest: &str) -> Option<&str> {
+    let mut rest = rest.trim_start_matches(is_marker_gap);
+    for word in ["approximately", "about"] {
+        if let Some(after) = rest.strip_prefix(word) {
+            rest = after.trim_start_matches(is_marker_gap);
+            break;
+        }
+    }
+    rest.starts_with(|c: char| c.is_ascii_digit())
+        .then_some(rest)
+}
+
+/// Scan `text` for any of `markers` and parse the duration that follows one
+/// directly. Accepts `ms`, `s`/`sec`/`seconds`, `m`/`min`/`minutes`,
+/// `h`/`hours`.
 fn parse_unit_value(text: &str, markers: &[&str]) -> Option<Duration> {
     for marker in markers {
-        let Some(start) = text.find(marker) else {
+        // Every occurrence: the first may be prose and a later one the hint.
+        let Some(after) = text
+            .match_indices(marker)
+            .find_map(|(start, _)| number_after_marker(&text[start + marker.len()..]))
+        else {
             continue;
         };
-        let rest = &text[start + marker.len()..];
-        // Skip non-digit chars (colons, spaces, quotes).
-        let digits_start = rest.find(|c: char| c.is_ascii_digit())?;
-        let after = &rest[digits_start..];
         let mut num = String::new();
         for ch in after.chars() {
             if ch.is_ascii_digit() || ch == '.' {
@@ -285,10 +349,9 @@ fn parse_unit_value(text: &str, markers: &[&str]) -> Option<Duration> {
                 break;
             }
         }
-        if num.is_empty() {
+        let Ok(n) = num.parse::<f64>() else {
             continue;
-        }
-        let n: f64 = num.parse().ok()?;
+        };
         let tail = &after[num.len()..].trim_start();
         let mult_ms: f64 = if tail.starts_with("ms") {
             1.0
