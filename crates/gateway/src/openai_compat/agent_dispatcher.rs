@@ -10,6 +10,7 @@ use cortex::agent::AgentEvent;
 use cortex::ingress::AdmittedIngress;
 use futures::stream::{self, BoxStream};
 use futures::StreamExt;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::dispatcher::{AgentEventChunk, ChatDispatcher};
 use crate::session_executor::{self, InboundTurn};
@@ -69,8 +70,8 @@ impl ChatDispatcher for AgentDispatcher {
             kind: session_executor::TurnKind::User,
         };
 
-        let receiver = match executor.start_turn(turn).await {
-            Ok((rx, _cancel)) => rx,
+        let (receiver, cancel) = match executor.start_turn(turn).await {
+            Ok(started) => started,
             Err(e) => {
                 return stream::iter(vec![AgentEventChunk::Error(format!(
                     "start_turn failed: {e}"
@@ -79,7 +80,7 @@ impl ChatDispatcher for AgentDispatcher {
             }
         };
 
-        translate_events(receiver).boxed()
+        translate_events(receiver, cancel).boxed()
     }
 }
 
@@ -87,10 +88,16 @@ impl ChatDispatcher for AgentDispatcher {
 /// [`AgentEventChunk`] and ensuring the stream terminates with `Done`
 /// or `Error` (the OpenAI route relies on a terminal chunk to close
 /// the SSE response).
+///
+/// The stream owns the turn's cancellation: a client that goes away drops
+/// the stream, and a turn nobody can read must not keep running and
+/// spending. A turn that reached its own end is left alone.
 fn translate_events(
     mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    cancel: CancellationToken,
 ) -> impl futures::Stream<Item = AgentEventChunk> {
     async_stream::stream! {
+        let mut abandoned = Some(cancel.drop_guard());
         let mut tool_seq: u32 = 0;
         let mut terminated = false;
         while let Some(event) = rx.recv().await {
@@ -126,11 +133,13 @@ fn translate_events(
                 }
                 AgentEvent::TurnComplete => {
                     terminated = true;
+                    disarm(&mut abandoned);
                     yield AgentEventChunk::Done;
                     break;
                 }
                 AgentEvent::Error(e) => {
                     terminated = true;
+                    disarm(&mut abandoned);
                     yield AgentEventChunk::Error(e);
                     break;
                 }
@@ -142,6 +151,13 @@ fn translate_events(
             // a synthetic terminal chunk so the SSE response closes.
             yield AgentEventChunk::Error("agent stream closed unexpectedly".into());
         }
+    }
+}
+
+/// The turn ended by itself: release its token without a cancel.
+fn disarm(guard: &mut Option<DropGuard>) {
+    if let Some(guard) = guard.take() {
+        guard.disarm();
     }
 }
 
@@ -159,12 +175,96 @@ mod tests {
     use cortex::ingress::{IngressMessage, IngressSource, MessageBody, PrincipalId};
     use std::sync::Mutex;
     use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
 
     /// Stub executor that scripts a fixed event sequence.
     struct StubExecutor {
         events: Mutex<Option<Vec<AgentEvent>>>,
         last_turn: Mutex<Option<InboundTurn>>,
+    }
+
+    /// Executor whose turn never ends by itself: it sends one delta, then
+    /// holds the channel open until its token is cancelled.
+    struct HangingExecutor {
+        cancel: CancellationToken,
+        end_with: Option<fn() -> AgentEvent>,
+    }
+
+    #[async_trait]
+    impl SessionExecutor for HangingExecutor {
+        async fn start_turn(
+            &self,
+            _turn: InboundTurn,
+        ) -> anyhow::Result<(mpsc::Receiver<AgentEvent>, CancellationToken)> {
+            let (tx, rx) = mpsc::channel(16);
+            let cancel = self.cancel.clone();
+            let end_with = self.end_with;
+            tokio::spawn(async move {
+                let _ = tx.send(AgentEvent::TextDelta("partial".into())).await;
+                if let Some(event) = end_with {
+                    let _ = tx.send(event()).await;
+                }
+                cancel.cancelled().await;
+            });
+            Ok((rx, self.cancel.clone()))
+        }
+        async fn cancel(&self, _key: &str) -> bool {
+            false
+        }
+        async fn cancel_all(&self) -> usize {
+            0
+        }
+        async fn active_turns(&self) -> usize {
+            0
+        }
+    }
+
+    /// A client that disconnects mid-reply drops the stream; the turn must
+    /// stop with it instead of running on with no reader.
+    #[tokio::test]
+    async fn dropping_the_stream_mid_turn_cancels_the_turn() {
+        let cancel = CancellationToken::new();
+        let dispatcher = AgentDispatcher::with_executor(Arc::new(HangingExecutor {
+            cancel: cancel.clone(),
+            end_with: None,
+        }));
+        let mut stream = dispatcher.dispatch(admit("hi", "alice")).await;
+        assert_eq!(
+            stream.next().await,
+            Some(AgentEventChunk::Text("partial".into()))
+        );
+        assert!(!cancel.is_cancelled(), "a live reader must not cancel");
+
+        drop(stream);
+
+        assert!(cancel.is_cancelled(), "an abandoned turn must be cancelled");
+    }
+
+    /// A turn that reached its own end keeps its token untouched: the same
+    /// token can belong to the session, and a late cancel would hit the
+    /// next turn.
+    #[tokio::test]
+    async fn a_finished_turn_is_not_cancelled_when_the_stream_is_dropped() {
+        let ends: [fn() -> AgentEvent; 2] = [
+            || AgentEvent::TurnComplete,
+            || AgentEvent::Error("boom".into()),
+        ];
+        for end in ends {
+            let cancel = CancellationToken::new();
+            let dispatcher = AgentDispatcher::with_executor(Arc::new(HangingExecutor {
+                cancel: cancel.clone(),
+                end_with: Some(end),
+            }));
+            let chunks: Vec<AgentEventChunk> = dispatcher
+                .dispatch(admit("hi", "alice"))
+                .await
+                .collect()
+                .await;
+            assert_eq!(chunks.len(), 2, "delta + terminal chunk: {chunks:?}");
+            assert!(
+                !cancel.is_cancelled(),
+                "a finished turn must not be cancelled"
+            );
+        }
     }
 
     #[async_trait]
