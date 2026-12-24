@@ -2648,10 +2648,18 @@ pub(super) fn format_reload_response(
         } else {
             String::new()
         };
+        let failed = if resp.skills_failures.is_empty() {
+            String::new()
+        } else {
+            format!(", {} not loaded", resp.skills_failures.len())
+        };
         lines.push(format!(
-            "Skills reloaded: {} total ({} user{missing}{disabled}); next turn picks up changes",
+            "Skills reloaded: {} total ({} user{missing}{disabled}{failed}); next turn picks up changes",
             resp.skills_total, resp.skills_user,
         ));
+        for f in &resp.skills_failures {
+            lines.push(format!("  • {}: {}", f.path, f.reason));
+        }
     }
     lines.join("\n")
 }
@@ -3586,6 +3594,7 @@ mod tests {
             skills_user: 0,
             skills_user_unavailable: 0,
             skills_disabled: 0,
+            skills_failures: vec![],
         };
         let out = format_reload_response(2 /* TARGET_MCP */, &resp);
         assert!(out.contains("+1 (new-server)"), "added diff: {out:?}");
@@ -3621,8 +3630,17 @@ mod tests {
             skills_user: 3,
             skills_user_unavailable: 1,
             skills_disabled: 2,
+            skills_failures: vec![protocols::admin::SkillReloadFailure {
+                path: "/home/u/.borg/skills/notes".into(),
+                reason: "SKILL.md does not parse: missing name".into(),
+            }],
         };
         let out = format_reload_response(3 /* TARGET_SKILLS */, &resp);
+        assert!(out.contains("1 not loaded"), "failure count: {out:?}");
+        assert!(
+            out.contains("/home/u/.borg/skills/notes: SKILL.md does not parse: missing name"),
+            "a skill that did not load must be named with its reason: {out:?}"
+        );
         assert!(out.contains("25 total"), "total count: {out:?}");
         assert!(out.contains("3 user"), "user count: {out:?}");
         assert!(

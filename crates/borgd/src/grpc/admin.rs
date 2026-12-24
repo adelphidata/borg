@@ -40,8 +40,8 @@ use protocols::admin::{
     SessionSummary, SessionTitleMutation, SetCredentialPriorityRequest,
     SetCredentialPriorityResponse, SetCredentialStrategyRequest, SetSubprocessPinnedRequest,
     SettingEntry, SettingKey, SettingMutation, SettingsSnapshot, SkillEntry as PbSkillEntry,
-    SkillList as PbSkillList, SubprocessSnapshot, TriggerHeartbeatRequest, TunnelStatusReply,
-    WarningList, WebhookRef,
+    SkillList as PbSkillList, SkillReloadFailure, SubprocessSnapshot, TriggerHeartbeatRequest,
+    TunnelStatusReply, WarningList, WebhookRef,
 };
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1863,6 +1863,14 @@ impl Admin for AdminSvc {
             resp.skills_user = report.user as u32;
             resp.skills_user_unavailable = report.user_unavailable as u32;
             resp.skills_disabled = report.disabled as u32;
+            resp.skills_failures = report
+                .rejected
+                .into_iter()
+                .map(|skill| SkillReloadFailure {
+                    path: skill.path.display().to_string(),
+                    reason: skill.reason,
+                })
+                .collect();
         }
 
         // Only kick the config watcher when skills changed — the watcher

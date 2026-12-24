@@ -164,11 +164,20 @@ export interface ReloadResponse {
   skillsUser: number;
   skillsUserUnavailable: number;
   skillsDisabled: number;
+  /** User skills found on disk and not loaded. Empty when target=MCP. */
+  skillsFailures: SkillReloadFailure[];
 }
 
 export interface McpReloadFailure {
   server: string;
   error: string;
+}
+
+export interface SkillReloadFailure {
+  /** The skill's directory. */
+  path: string;
+  /** Why it was not loaded. */
+  reason: string;
 }
 
 export interface BrowserManageRequest {
@@ -3002,6 +3011,7 @@ function createBaseReloadResponse(): ReloadResponse {
     skillsUser: 0,
     skillsUserUnavailable: 0,
     skillsDisabled: 0,
+    skillsFailures: [],
   };
 }
 
@@ -3033,6 +3043,9 @@ export const ReloadResponse: MessageFns<ReloadResponse> = {
     }
     if (message.skillsDisabled !== 0) {
       writer.uint32(72).uint32(message.skillsDisabled);
+    }
+    for (const v of message.skillsFailures) {
+      SkillReloadFailure.encode(v!, writer.uint32(82).fork()).join();
     }
     return writer;
   },
@@ -3122,6 +3135,14 @@ export const ReloadResponse: MessageFns<ReloadResponse> = {
             message.skillsDisabled = reader.uint32();
             continue;
           }
+          case 10: {
+            if (tag !== 82) {
+              break;
+            }
+
+            message.skillsFailures.push(SkillReloadFailure.decode(reader, reader.uint32()));
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -3181,6 +3202,11 @@ export const ReloadResponse: MessageFns<ReloadResponse> = {
         : isSet(object.skills_disabled)
         ? globalThis.Number(object.skills_disabled)
         : 0,
+      skillsFailures: globalThis.Array.isArray(object?.skillsFailures)
+        ? object.skillsFailures.map((e: any) => SkillReloadFailure.fromJSON(e))
+        : globalThis.Array.isArray(object?.skills_failures)
+        ? object.skills_failures.map((e: any) => SkillReloadFailure.fromJSON(e))
+        : [],
     };
   },
 
@@ -3213,6 +3239,9 @@ export const ReloadResponse: MessageFns<ReloadResponse> = {
     if (message.skillsDisabled !== 0) {
       obj.skillsDisabled = Math.round(message.skillsDisabled);
     }
+    if (message.skillsFailures?.length) {
+      obj.skillsFailures = message.skillsFailures.map((e) => SkillReloadFailure.toJSON(e));
+    }
     return obj;
   },
 
@@ -3230,6 +3259,7 @@ export const ReloadResponse: MessageFns<ReloadResponse> = {
     message.skillsUser = object.skillsUser ?? 0;
     message.skillsUserUnavailable = object.skillsUserUnavailable ?? 0;
     message.skillsDisabled = object.skillsDisabled ?? 0;
+    message.skillsFailures = object.skillsFailures?.map((e) => SkillReloadFailure.fromPartial(e)) || [];
     return message;
   },
 };
@@ -3315,6 +3345,91 @@ export const McpReloadFailure: MessageFns<McpReloadFailure> = {
     const message = createBaseMcpReloadFailure();
     message.server = object.server ?? "";
     message.error = object.error ?? "";
+    return message;
+  },
+};
+
+function createBaseSkillReloadFailure(): SkillReloadFailure {
+  return { path: "", reason: "" };
+}
+
+export const SkillReloadFailure: MessageFns<SkillReloadFailure> = {
+  encode(message: SkillReloadFailure, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.path !== "") {
+      writer.uint32(10).string(message.path);
+    }
+    if (message.reason !== "") {
+      writer.uint32(18).string(message.reason);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SkillReloadFailure {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseSkillReloadFailure();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.path = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.reason = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): SkillReloadFailure {
+    return {
+      path: isSet(object.path) ? globalThis.String(object.path) : "",
+      reason: isSet(object.reason) ? globalThis.String(object.reason) : "",
+    };
+  },
+
+  toJSON(message: SkillReloadFailure): unknown {
+    const obj: any = {};
+    if (message.path !== "") {
+      obj.path = message.path;
+    }
+    if (message.reason !== "") {
+      obj.reason = message.reason;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<SkillReloadFailure>, I>>(base?: I): SkillReloadFailure {
+    return SkillReloadFailure.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<SkillReloadFailure>, I>>(object: I): SkillReloadFailure {
+    const message = createBaseSkillReloadFailure();
+    message.path = object.path ?? "";
+    message.reason = object.reason ?? "";
     return message;
   },
 };

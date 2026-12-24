@@ -1381,6 +1381,48 @@ body
     );
 }
 
+/// A skill the author dropped in and that does not load must come back in
+/// the reload report with its directory and a reason. Without it the reload
+/// says "ok" and the skill is just absent, with the cause only in a log.
+#[test]
+fn reload_reports_each_skill_that_did_not_load_with_its_reason() {
+    let env = SkillsDataDirEnv::new();
+    let cfg = SkillsConfig::default();
+    let creds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    let broken = env.skills_path().join("broken-yaml");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(
+        broken.join("SKILL.md"),
+        "---\nname: broken-yaml\ndescription: the closing line is missing\n\nbody\n",
+    )
+    .unwrap();
+    write_user_skill(&env, "alpha-twin", "twin");
+    write_user_skill(&env, "beta-twin", "twin");
+    write_user_skill(&env, "solo", "solo");
+
+    let report = reload_user_skills(&creds, &cfg).expect("reload");
+
+    assert_eq!(report.user, 1, "only `solo` loads: {report:?}");
+    let reason_for = |dir: &str| {
+        report
+            .rejected
+            .iter()
+            .find(|r| r.path.file_name().is_some_and(|n| n == dir))
+            .map(|r| r.reason.as_str())
+            .unwrap_or_else(|| panic!("{dir} missing from {:?}", report.rejected))
+    };
+    assert!(
+        reason_for("broken-yaml").contains("does not parse"),
+        "{:?}",
+        report.rejected
+    );
+    for twin in ["alpha-twin", "beta-twin"] {
+        assert!(reason_for(twin).contains("'twin'"), "{:?}", report.rejected);
+    }
+    assert_eq!(report.rejected.len(), 3, "`solo` is not a failure");
+}
+
 #[test]
 fn upgraded_bundled_skill_copy_on_disk_is_skipped_silently() {
     let env = SkillsDataDirEnv::new();
