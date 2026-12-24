@@ -452,8 +452,58 @@ pub fn parse_checksum(checksums_content: &str, asset_name: &str) -> Option<Strin
     None
 }
 
+/// Name of the lock file in the data dir that one update holds at a time.
+const UPDATE_LOCK_FILE: &str = "update.lock";
+
+/// Exclusive hold on the update, for as long as the value lives.
+///
+/// `borg update`, the startup prompt and `/update` in a second window can all
+/// start an update. Two at once race on the same backup and staging names
+/// beside the binary, and each can delete the file the other is about to
+/// rename. The kernel releases the lock when the process ends, so a crashed
+/// update leaves nothing to clear.
+#[derive(Debug)]
+struct UpdateLock {
+    /// Never read: the open handle is the lock.
+    _file: std::fs::File,
+}
+
+impl UpdateLock {
+    /// Take the lock at `path`, or say that another update holds it.
+    fn try_acquire(path: &std::path::Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("Failed to open the update lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("Another Borg update is in progress. Try again when it completes.")
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("Failed to lock the update lock {}", path.display()))
+            }
+        }
+    }
+
+    /// The lock for this install: one per data dir.
+    fn for_this_install() -> Result<Self> {
+        let dir = crate::config::Config::data_dir()
+            .context("Failed to find the data directory for the update lock")?;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        Self::try_acquire(&dir.join(UPDATE_LOCK_FILE))
+    }
+}
+
 /// Download, verify, and install the latest release.
 pub async fn perform_update(dev: bool) -> Result<UpdateResult> {
+    // Held to the end of the function: the download, the checks and both
+    // installs are one update.
+    let _lock = UpdateLock::for_this_install()?;
     let current = current_version().to_string();
     let release = fetch_latest_release(dev).await?;
     let latest = release
@@ -476,9 +526,10 @@ pub async fn perform_update(dev: bool) -> Result<UpdateResult> {
     let asset_name = platform_asset_name()?;
     let asset_url = select_asset_url(&release, &asset_name)?;
 
-    let checksums_url = select_asset(&release, "checksums.txt")
-        .ok()
-        .map(|a| download_url(a, github_token().is_some()).to_string());
+    // Looked up before the archive download, so a release that cannot be
+    // verified costs no transfer. Every release carries `checksums.txt`: one
+    // without it is incomplete or was altered, and its archive is not run.
+    let checksums_url = required_checksums_url(&release, github_token().is_some())?;
 
     // Release archives are tens of megabytes, so this is the long profile —
     // the ordinary 30s cap would abort a healthy download on a slow link.
@@ -490,34 +541,16 @@ pub async fn perform_update(dev: bool) -> Result<UpdateResult> {
     let bytes = download_asset(client, asset_url, "release").await?;
     std::fs::write(&archive_path, &bytes).context("Failed to write archive")?;
 
-    // Verify checksum if available
-    if let Some(checksums_url) = checksums_url {
-        let checksums_text = String::from_utf8(
-            download_asset(client, &checksums_url, "checksums")
-                .await?
-                .to_vec(),
-        )
-        .context("checksums.txt is not UTF-8")?;
-
-        let expected = parse_checksum(&checksums_text, &asset_name)
-            .with_context(|| format!("Asset {asset_name} not found in checksums.txt"))?;
-        let mut file = std::fs::File::open(&archive_path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 8192];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let actual = crate::util::hex::hex_encode(&hasher.finalize());
-        if actual != expected {
-            bail!("Checksum verification failed:\n  expected: {expected}\n  got:      {actual}");
-        }
-    } else {
-        tracing::warn!("No checksums.txt in release — skipping integrity verification");
-    }
+    // Verify the archive against the published checksum.
+    let checksums_text = String::from_utf8(
+        download_asset(client, &checksums_url, "checksums")
+            .await?
+            .to_vec(),
+    )
+    .context("checksums.txt is not UTF-8")?;
+    let expected = parse_checksum(&checksums_text, &asset_name)
+        .with_context(|| format!("Asset {asset_name} not found in checksums.txt"))?;
+    verify_sha256(&archive_path, &expected)?;
 
     // Extract the archive. `tar xf` sniffs the format, so the same call opens
     // the gzipped tar on macOS/Linux and the zip on Windows (bsdtar ships
@@ -599,39 +632,102 @@ fn daemon_install_target(borg_exe: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// Swap `target` for `new_binary`: the old file is renamed aside (a running
-/// executable can be renamed but not overwritten, on every platform), the new
-/// one is copied into place, and the backup is removed. A failed copy restores
-/// the backup so the user is never left without a binary.
+/// The URL of the release's `checksums.txt`, or an error that stops the
+/// update: an archive with no published checksum is never installed.
+fn required_checksums_url(release: &ReleaseInfo, authenticated: bool) -> Result<String> {
+    select_asset(release, "checksums.txt")
+        .map(|asset| download_url(asset, authenticated).to_string())
+        .context(
+            "This release has no checksums.txt, so its archive cannot be verified. \
+             Nothing was installed",
+        )
+}
+
+/// Fail unless the file at `path` has the SHA-256 `expected` (hex).
+fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = crate::util::hex::hex_encode(&hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("Checksum verification failed:\n  expected: {expected}\n  got:      {actual}");
+    }
+    Ok(())
+}
+
+/// Swap `target` for `new_binary` without ever leaving a partial file at
+/// `target`.
+///
+/// The new binary is first copied in full to a staging name beside the
+/// target, made executable and flushed to disk. Only then does it take the
+/// target's name, with a rename: a crash or a full disk during the copy
+/// leaves the installed binary as it was.
+///
+/// On Windows the running executable cannot be replaced by a rename, only
+/// renamed aside, so there the old file moves to a backup name first and
+/// comes back if the swap fails.
 fn install_binary(new_binary: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    let staged = target.with_extension("new");
+    if let Err(e) = stage_binary(new_binary, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| format!("Failed to install {}", target.display()));
+    }
+
     let backup = target.with_extension("old");
     // A previous update on Windows cannot delete the file it is running from,
     // so the backup it left behind is cleared now, before the rename needs
     // the name.
     let _ = std::fs::remove_file(&backup);
 
+    #[cfg(windows)]
     if target.exists() {
-        std::fs::rename(target, &backup)
-            .with_context(|| format!("Failed to rename current binary to {}", backup.display()))?;
+        if let Err(e) = std::fs::rename(target, &backup) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e).with_context(|| {
+                format!("Failed to rename current binary to {}", backup.display())
+            });
+        }
     }
 
-    if let Err(e) = std::fs::copy(new_binary, target) {
+    if let Err(e) = std::fs::rename(&staged, target) {
         // Best-effort rollback: if restore also fails the operator's binary is
-        // already at `backup` — surface the original copy error so they can recover.
+        // already at `backup` — surface the original error so they can recover.
+        #[cfg(windows)]
         let _ = std::fs::rename(&backup, target);
+        let _ = std::fs::remove_file(&staged);
         return Err(e).with_context(|| format!("Failed to install {}", target.display()));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(target, perms).context("Failed to set executable permissions")?;
     }
 
     // Clean up backup. Fails on Windows while the old binary is still the
     // running one; the next install clears it.
     let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Copy `new_binary` to `staged` in full: content, executable bit, and a
+/// flush to disk, so the rename that follows never publishes a file the
+/// kernel still holds only in memory.
+fn stage_binary(new_binary: &std::path::Path, staged: &std::path::Path) -> Result<()> {
+    // A staging file left by an update that died is not a binary to trust.
+    let _ = std::fs::remove_file(staged);
+    std::fs::copy(new_binary, staged)
+        .with_context(|| format!("Failed to write {}", staged.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(staged, perms).context("Failed to set executable permissions")?;
+    }
+    std::fs::File::open(staged)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("Failed to flush {}", staged.display()))?;
     Ok(())
 }
 
@@ -1012,6 +1108,111 @@ fedcba987654  checksums.txt
         assert!(format!("{err:#}").contains("Failed to install"));
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         assert!(!dir.path().join("borg.old").exists());
+        assert!(!dir.path().join("borg.new").exists());
+    }
+
+    /// The copy goes to a staging name, never onto the target: a copy that
+    /// fails part-way must leave the installed binary whole. A directory in
+    /// place of the source makes the copy fail after staging has started.
+    #[test]
+    fn install_binary_never_writes_a_partial_file_at_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("borg");
+        std::fs::write(&target, b"old").unwrap();
+        // Left by an update that died: must not be taken for the new binary.
+        std::fs::write(dir.path().join("borg.new"), b"half a binary").unwrap();
+        let not_a_file = dir.path().join("fresh");
+        std::fs::create_dir(&not_a_file).unwrap();
+
+        install_binary(&not_a_file, &target).unwrap_err();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!dir.path().join("borg.new").exists());
+    }
+
+    #[test]
+    fn install_binary_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("borg");
+        let fresh = dir.path().join("fresh");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(dir.path().join("borg.new"), b"half a binary").unwrap();
+        std::fs::write(&fresh, b"new").unwrap();
+
+        install_binary(&fresh, &target).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!dir.path().join("borg.new").exists());
+    }
+
+    /// A running binary keeps its old content: the swap is a rename, so the
+    /// open file is untouched. A copy onto the target would rewrite it.
+    #[cfg(unix)]
+    #[test]
+    fn install_binary_swaps_by_rename_and_keeps_the_open_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("borg");
+        let fresh = dir.path().join("fresh");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&fresh, b"new").unwrap();
+        let mut running = std::fs::File::open(&target).unwrap();
+
+        install_binary(&fresh, &target).unwrap();
+
+        let mut seen = String::new();
+        running.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old", "the open file was rewritten in place");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    /// A release with no `checksums.txt` is incomplete or was altered. The
+    /// update must stop there, not install an archive nothing vouches for.
+    #[test]
+    fn a_release_without_checksums_is_not_installed() {
+        let unverifiable = release_with(
+            "borg-darwin-arm64.tar.gz",
+            "https://example.com/borg-darwin-arm64.tar.gz",
+        );
+        let err = required_checksums_url(&unverifiable, false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Nothing was installed"),
+            "{err:#}"
+        );
+
+        let verifiable = release_with("checksums.txt", "https://example.com/checksums.txt");
+        assert_eq!(
+            required_checksums_url(&verifiable, false).unwrap(),
+            "https://example.com/checksums.txt"
+        );
+    }
+
+    #[test]
+    fn a_second_update_is_refused_while_the_first_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UPDATE_LOCK_FILE);
+
+        let first = UpdateLock::try_acquire(&path).unwrap();
+        let err = UpdateLock::try_acquire(&path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Another Borg update is in progress"),
+            "{err:#}"
+        );
+
+        drop(first);
+        UpdateLock::try_acquire(&path).expect("the lock is free after the first update ends");
+    }
+
+    #[test]
+    fn verify_sha256_accepts_the_right_hash_and_names_a_wrong_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive");
+        std::fs::write(&file, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        verify_sha256(&file, abc).unwrap();
+        verify_sha256(&file, &abc.to_uppercase()).unwrap();
+        let err = verify_sha256(&file, &abc.replace('b', "c")).unwrap_err();
+        assert!(format!("{err:#}").contains("Checksum verification failed"));
     }
 
     #[test]
