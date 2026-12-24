@@ -1,7 +1,7 @@
 //! ngrok tunnel via the `ngrok` binary.
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::AsyncBufReadExt;
+use cortex::util::lossy_lines::LossyLines;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration, Instant};
 
@@ -102,7 +102,7 @@ impl Tunnel for NgrokTunnel {
             .take()
             .ok_or_else(|| anyhow!("Failed to capture ngrok stdout"))?;
         let stderr = child.stderr.take();
-        let mut reader = tokio::io::BufReader::new(stdout).lines();
+        let mut reader = LossyLines::new(tokio::io::BufReader::new(stdout));
         let mut public_url = String::new();
 
         let deadline = Instant::now() + URL_DEADLINE;
@@ -144,7 +144,7 @@ impl Tunnel for NgrokTunnel {
 
         if let Some(stderr) = stderr {
             tokio::spawn(async move {
-                let mut err_reader = tokio::io::BufReader::new(stderr).lines();
+                let mut err_reader = LossyLines::new(tokio::io::BufReader::new(stderr));
                 // ngrok emits operational info on stderr (rate-limit
                 // warnings, edge reconnects). Surface at trace so a
                 // RUST_LOG=trace session has the data without spamming
@@ -185,7 +185,7 @@ async fn drain_error_tail(stderr: Option<tokio::process::ChildStderr>) -> String
     let Some(stderr) = stderr else {
         return String::new();
     };
-    let mut reader = tokio::io::BufReader::new(stderr).lines();
+    let mut reader = LossyLines::new(tokio::io::BufReader::new(stderr));
     let mut lines = Vec::new();
     while lines.len() < ERROR_TAIL_MAX_LINES {
         match timeout(ERROR_TAIL_TIMEOUT, reader.next_line()).await {

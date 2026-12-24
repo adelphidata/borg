@@ -1,7 +1,7 @@
 //! Cloudflare tunnel via the `cloudflared` binary.
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::AsyncBufReadExt;
+use cortex::util::lossy_lines::LossyLines;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration, Instant};
 
@@ -101,7 +101,7 @@ impl Tunnel for CloudflareTunnel {
             .take()
             .ok_or_else(|| anyhow!("Failed to capture cloudflared stderr"))?;
 
-        let mut reader = tokio::io::BufReader::new(stderr).lines();
+        let mut reader = LossyLines::new(tokio::io::BufReader::new(stderr));
         let mut public_url = String::new();
 
         let deadline = Instant::now() + URL_DEADLINE;
@@ -146,7 +146,7 @@ impl Tunnel for CloudflareTunnel {
 
         if let Some(stdout) = stdout {
             tokio::spawn(async move {
-                let mut out_reader = tokio::io::BufReader::new(stdout).lines();
+                let mut out_reader = LossyLines::new(tokio::io::BufReader::new(stdout));
                 while let Ok(Some(_)) = out_reader.next_line().await {}
             });
         }
@@ -181,7 +181,7 @@ async fn drain_error_tail(stdout: Option<tokio::process::ChildStdout>) -> String
     let Some(stdout) = stdout else {
         return String::new();
     };
-    let mut reader = tokio::io::BufReader::new(stdout).lines();
+    let mut reader = LossyLines::new(tokio::io::BufReader::new(stdout));
     let mut lines = Vec::new();
     while lines.len() < ERROR_TAIL_MAX_LINES {
         match timeout(ERROR_TAIL_TIMEOUT, reader.next_line()).await {

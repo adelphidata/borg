@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -25,6 +25,7 @@ use super::protocol::{
     encode_error_response, encode_notification, encode_request, encode_response, parse_frame,
     InboundFrame, RequestId, RpcError, METHOD_INITIALIZE, METHOD_INITIALIZED,
 };
+use crate::util::lossy_lines::LossyLines;
 
 /// Minimum app-server CLI version the wire-protocol fields below parse.
 pub const MIN_CODEX_VERSION: (u32, u32, u32) = (0, 125, 0);
@@ -546,7 +547,7 @@ async fn read_stdout_loop(
     stderr_tail: Arc<Mutex<Vec<String>>>,
     reader_done: Arc<AtomicBool>,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = LossyLines::new(BufReader::new(stdout));
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => match parse_frame(&line) {
@@ -649,7 +650,7 @@ async fn read_stdout_loop(
 }
 
 async fn read_stderr_loop(stderr: tokio::process::ChildStderr, tail: Arc<Mutex<Vec<String>>>) {
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = LossyLines::new(BufReader::new(stderr));
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => push_stderr_line(&tail, line),
@@ -697,6 +698,30 @@ mod tests {
         assert_eq!(
             parse_codex_version("codex-cli 1.2.3-beta+meta\n"),
             Some((1, 2, 3))
+        );
+    }
+
+    /// One stray byte must not end the diagnostics: the lines after it are
+    /// usually the ones that say why the subprocess failed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_tail_keeps_the_lines_after_one_that_is_not_utf8() {
+        let mut child = Command::new("sh")
+            .args(["-c", r"printf 'before\nbad \377 byte\nafter\n' >&2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let tail = Arc::new(Mutex::new(Vec::new()));
+
+        read_stderr_loop(stderr, Arc::clone(&tail)).await;
+        child.wait().await.expect("wait");
+
+        assert_eq!(
+            *lock_recover(&tail),
+            vec!["before", "bad \u{fffd} byte", "after"]
         );
     }
 

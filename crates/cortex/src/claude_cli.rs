@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,7 @@ use crate::llm::llm_error::{FailoverReason, LlmError};
 use crate::llm::StreamEvent;
 use crate::tool::computer_use::spawn_stderr_drain;
 use crate::types::{Message, MessageContent, Role, ToolDefinition};
+use crate::util::lossy_lines::LossyLines;
 
 /// Find the `claude` CLI binary on the system.
 ///
@@ -723,7 +724,7 @@ pub async fn stream_claude_cli(
         status: None,
     })?;
 
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = LossyLines::new(BufReader::new(stdout));
     // Whether the message under way arrived as deltas. The complete
     // `assistant` line that closes each message repeats what they carried, so
     // it is only read when there were none, and the flag starts over for the

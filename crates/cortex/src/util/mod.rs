@@ -11,6 +11,8 @@ pub mod hex;
 /// Invisible and bidi-override Unicode detection shared by the shell policy
 /// and the memory injection scanner.
 pub mod invisible;
+/// Line reader for child-process pipes that survives non-UTF-8 bytes.
+pub mod lossy_lines;
 /// Shared helpers for panic-isolated supervised loops.
 pub mod panic_utils;
 /// Process-group spawn/kill helpers so abandoned children don't orphan trees.

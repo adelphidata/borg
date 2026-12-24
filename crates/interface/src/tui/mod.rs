@@ -599,7 +599,8 @@ pub async fn run(
     }));
 
     let backend = CrosstermBackend::new(stdout());
-    let custom_terminal = custom_terminal::Terminal::with_options(backend)?;
+    let mut custom_terminal = custom_terminal::Terminal::with_options(backend)?;
+    custom_terminal.uses_stdout = true;
     let mut tui = tui_lifecycle::Tui::new(custom_terminal)?;
 
     let app_client = Arc::new(Mutex::new(client.clone()));
