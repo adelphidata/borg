@@ -1,5 +1,7 @@
 /// Signal REST API client for sending messages.
 pub mod api;
+/// `NativeChannel` implementation: reply delivery for Signal.
+pub mod channel;
 /// Message deduplication by timestamp.
 pub mod dedup;
 /// Markdown-to-Signal text formatting with style ranges.

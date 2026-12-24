@@ -42,6 +42,26 @@ pub struct TelegramChannel {
     pub tts_synthesizer: Option<Arc<cortex::media::tts::TtsSynthesizer>>,
 }
 
+impl TelegramChannel {
+    /// The response context for a reply into `chat_id`. The long-poll loop
+    /// builds it for the same delivery path the webhook uses; the voice
+    /// reply mode is filled in by `prepare_response_context`.
+    pub(crate) fn response_context(
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        input_was_voice: bool,
+    ) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(TelegramResponseContext {
+            chat_id,
+            thread_id,
+            reply_to,
+            input_was_voice,
+            voice_reply_mode: None,
+        })?)
+    }
+}
+
 #[async_trait]
 impl NativeChannel for TelegramChannel {
     fn names(&self) -> Vec<&str> {
@@ -99,13 +119,12 @@ impl NativeChannel for TelegramChannel {
         let session_key =
             inbound.session_key("telegram", inbound.thread_id.as_deref().unwrap_or(""));
 
-        let response_context = serde_json::to_value(TelegramResponseContext {
+        let response_context = Self::response_context(
             chat_id,
             thread_id,
             reply_to,
-            input_was_voice: matches!(parsed.input_kind, super::parse::TelegramInputKind::Voice),
-            voice_reply_mode: None,
-        })?;
+            matches!(parsed.input_kind, super::parse::TelegramInputKind::Voice),
+        )?;
 
         Ok(WebhookOutcome::Message {
             inbound,

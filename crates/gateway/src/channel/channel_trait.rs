@@ -1,8 +1,9 @@
 //! Unified trait for native channel implementations.
 //!
-//! All native channels (Telegram, Slack, Discord, Twilio, Teams, Google Chat)
-//! implement `NativeChannel` so the webhook dispatcher can do a single registry
-//! lookup instead of a hardcoded if-chain.
+//! All native channels (Telegram, Slack, Discord, Twilio, Teams, Google Chat,
+//! Signal) implement `NativeChannel` so the webhook dispatcher can do a single
+//! registry lookup instead of a hardcoded if-chain, and so every reply lane
+//! ends in the one delivery path ([`deliver_reply`]).
 
 use std::sync::Arc;
 
@@ -98,6 +99,13 @@ pub trait NativeChannel: Send + Sync {
     ) -> Result<()> {
         let _ = (response_context, db, config);
         Ok(())
+    }
+
+    /// Whether messages reach this channel through `/webhook/<name>`. False
+    /// for a channel that reads its messages from a stream it opens itself;
+    /// such a channel is registered for reply delivery only.
+    fn takes_webhooks(&self) -> bool {
+        true
     }
 
     /// Whether this channel can attach local files to replies via
@@ -384,7 +392,6 @@ pub async fn dispatch_webhook(
                 .enqueue(
                     session_key,
                     Box::pin(async move {
-                        let mut response_context = response_context;
                         let bot_mention = channel.bot_mention();
                         let channel_name = channel.names()[0].to_string();
                         let typing = if handler::typing_wanted(
@@ -438,156 +445,15 @@ pub async fn dispatch_webhook(
                             }
                         };
 
-                        if response_text.trim().is_empty() {
-                            tracing::debug!(
-                                "{channel_name} response empty after trim, skipping delivery"
-                            );
-                            return;
-                        }
-
-                        // Output-redaction chokepoint. Strip any detected
-                        // secrets from agent output before it enters the
-                        // delivery queue (so a queued retry can't replay a
-                        // secret) and before live `send_response`. Shares the
-                        // single `redact_channel_output` helper with the
-                        // synchronous return path so both stay in lockstep.
-                        // Toggle gated by `security.output_redaction`.
-                        let response_text = crate::handler::redact_channel_output(
-                            &channel_name,
-                            &inbound.sender_id,
-                            inbound.channel_id.as_deref(),
+                        deliver_reply(
+                            &channel,
+                            &inbound,
                             &response_text,
-                        );
-
-                        // Media egress: pull `[MEDIA:<path>]` markers out of the
-                        // reply. Attachments are delivered after the response
-                        // context is prepared (below); failures become text
-                        // notices so they ride the normal delivery path.
-                        let (clean_text, media_paths) =
-                            cortex::agent::media_markers::extract_media_markers(&response_text);
-
-                        // Persist to delivery queue for at-least-once guarantee.
-                        // A single DB connection is reused for enqueue + status update.
-                        let delivery_id = uuid::Uuid::new_v4().to_string();
-                        let db = match Database::open_with_timeout(
-                            Database::GATEWAY_BUSY_TIMEOUT_MS,
+                            response_context,
+                            &config,
+                            &health,
                         )
-                        .await
-                        {
-                            Ok(db) => Some(db),
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to open DB for {channel_name} delivery queue \
-                                     (at-least-once guarantee disabled for this message): {e}"
-                                );
-                                None
-                            }
-                        };
-
-                        if let Err(e) = channel
-                            .prepare_response_context(&mut response_context, db.as_ref(), &config)
-                            .await
-                        {
-                            tracing::warn!(
-                                "Failed to prepare {channel_name} response context: {e}"
-                            );
-                        }
-
-                        // Deliver attachments first so any failure notice can
-                        // be appended to the text reply below. Attachment
-                        // sends are live-only (not replayed by the delivery
-                        // queue's retry loop); the queued text carries the
-                        // notices for anything that did not go out.
-                        let (any_media_sent, media_notices) = if media_paths.is_empty() {
-                            (false, Vec::new())
-                        } else {
-                            crate::message_processing::media_egress::deliver_reply_media(
-                                channel.as_ref(),
-                                &media_paths,
-                                &config.security,
-                                clean_text.trim().is_empty(),
-                                &response_context,
-                                &health,
-                            )
-                            .await
-                        };
-
-                        let response_text =
-                            match crate::message_processing::media_egress::compose_reply_text(
-                                &clean_text,
-                                &media_notices,
-                            ) {
-                                Some(text) => text,
-                                None => {
-                                    // Marker-only reply whose attachments all
-                                    // went out — the attachments carry the
-                                    // content, nothing left to send as text.
-                                    debug_assert!(any_media_sent || media_paths.is_empty());
-                                    tracing::debug!(
-                                        "{channel_name} reply was attachment-only; text send skipped"
-                                    );
-                                    return;
-                                }
-                            };
-
-                        let payload = serde_json::json!({
-                            "text": response_text,
-                            "response_context": response_context,
-                        });
-                        let payload_str = payload.to_string();
-
-                        if let Some(ref db) = db {
-                            let new_delivery = cortex::db::NewDelivery {
-                                id: &delivery_id,
-                                channel_name: &channel_name,
-                                sender_id: &inbound.sender_id,
-                                channel_id: inbound.channel_id.as_deref(),
-                                session_id: None,
-                                payload_json: &payload_str,
-                                max_retries: 3,
-                                // The send below is the first attempt; the
-                                // drain loop only takes the row if it is
-                                // still unfinished after this window.
-                                not_before: Some(
-                                    chrono::Utc::now().timestamp()
-                                        + NATIVE_FIRST_SEND_GRACE_SECS,
-                                ),
-                            };
-                            if let Err(e) = db.enqueue_delivery(&new_delivery).await {
-                                tracing::warn!("Failed to enqueue {channel_name} delivery: {e}");
-                            }
-                        }
-
-                        // The delivery row is enqueued first so a crash between
-                        // here and `mark_delivered` leaves work the drain loop
-                        // can retry rather than a silently dropped reply.
-                        match channel
-                            .send_response(&response_text, &response_context, &health)
-                            .await
-                        {
-                            Ok(()) => {
-                                if let Some(ref db) = db {
-                                    if let Err(e) = db.mark_delivered(&delivery_id).await {
-                                        tracing::warn!("Failed to mark delivery {delivery_id} as delivered: {e}");
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("Failed to send {channel_name} response: {e}");
-                                // Mark as failed — drain loop will retry
-                                if let Some(ref db) = db {
-                                    // 30s backs off past a transient channel-API
-                                    // blip without stalling a user-visible reply.
-                                    let retry_at = chrono::Utc::now().timestamp() + 30;
-                                    if let Err(e2) = db
-                                        .mark_failed(&delivery_id, &e.to_string(), Some(retry_at))
-                                        .await
-                                    {
-                                        tracing::warn!("Failed to mark delivery {delivery_id} as failed: {e2}");
-                                    }
-                                }
-                            }
-                        }
+                        .await;
                     }),
                 )
                 .await;
@@ -596,6 +462,164 @@ pub async fn dispatch_webhook(
                 return service_unavailable_response();
             }
             ok_response()
+        }
+    }
+}
+
+/// Deliver one finished reply on a native channel, at least once.
+///
+/// Every lane that answers through a native channel ends here: the webhook
+/// dispatcher, the Telegram long-poll loop, Slack slash commands and the
+/// Signal event stream. A lane that sent the text itself lost the reply on
+/// the first failed send (nothing was queued to try again) and showed
+/// `[MEDIA:…]` markers as text in place of the files.
+///
+/// The reply is written to the delivery queue before the first send, so a
+/// crash or a failed send leaves a row the drain loop sends again. An empty
+/// reply sends nothing.
+pub(crate) async fn deliver_reply(
+    channel: &Arc<dyn NativeChannel>,
+    inbound: &InboundMessage,
+    response_text: &str,
+    mut response_context: serde_json::Value,
+    config: &Config,
+    health: &Arc<RwLock<ChannelHealthRegistry>>,
+) {
+    let channel_name = channel.names()[0].to_string();
+    if response_text.trim().is_empty() {
+        tracing::debug!("{channel_name} response empty after trim, skipping delivery");
+        return;
+    }
+
+    // Output-redaction chokepoint. Strip any detected
+    // secrets from agent output before it enters the
+    // delivery queue (so a queued retry can't replay a
+    // secret) and before live `send_response`. Shares the
+    // single `redact_channel_output` helper with the
+    // synchronous return path so both stay in lockstep.
+    // Toggle gated by `security.output_redaction`.
+    let response_text = crate::handler::redact_channel_output(
+        &channel_name,
+        &inbound.sender_id,
+        inbound.channel_id.as_deref(),
+        response_text,
+    );
+
+    // Media egress: pull `[MEDIA:<path>]` markers out of the
+    // reply. Attachments are delivered after the response
+    // context is prepared (below); failures become text
+    // notices so they ride the normal delivery path.
+    let (clean_text, media_paths) =
+        cortex::agent::media_markers::extract_media_markers(&response_text);
+
+    // Persist to delivery queue for at-least-once guarantee.
+    // A single DB connection is reused for enqueue + status update.
+    let delivery_id = uuid::Uuid::new_v4().to_string();
+    let db = match Database::open_with_timeout(Database::GATEWAY_BUSY_TIMEOUT_MS).await {
+        Ok(db) => Some(db),
+        Err(e) => {
+            tracing::warn!(
+                "Failed to open DB for {channel_name} delivery queue \
+                 (at-least-once guarantee disabled for this message): {e}"
+            );
+            None
+        }
+    };
+
+    if let Err(e) = channel
+        .prepare_response_context(&mut response_context, db.as_ref(), config)
+        .await
+    {
+        tracing::warn!("Failed to prepare {channel_name} response context: {e}");
+    }
+
+    // Deliver attachments first so any failure notice can
+    // be appended to the text reply below. Attachment
+    // sends are live-only (not replayed by the delivery
+    // queue's retry loop); the queued text carries the
+    // notices for anything that did not go out.
+    let (any_media_sent, media_notices) = if media_paths.is_empty() {
+        (false, Vec::new())
+    } else {
+        crate::message_processing::media_egress::deliver_reply_media(
+            channel.as_ref(),
+            &media_paths,
+            &config.security,
+            clean_text.trim().is_empty(),
+            &response_context,
+            &health,
+        )
+        .await
+    };
+
+    let response_text = match crate::message_processing::media_egress::compose_reply_text(
+        &clean_text,
+        &media_notices,
+    ) {
+        Some(text) => text,
+        None => {
+            // Marker-only reply whose attachments all
+            // went out — the attachments carry the
+            // content, nothing left to send as text.
+            debug_assert!(any_media_sent || media_paths.is_empty());
+            tracing::debug!("{channel_name} reply was attachment-only; text send skipped");
+            return;
+        }
+    };
+
+    let payload = serde_json::json!({
+        "text": response_text,
+        "response_context": response_context,
+    });
+    let payload_str = payload.to_string();
+
+    if let Some(ref db) = db {
+        let new_delivery = cortex::db::NewDelivery {
+            id: &delivery_id,
+            channel_name: &channel_name,
+            sender_id: &inbound.sender_id,
+            channel_id: inbound.channel_id.as_deref(),
+            session_id: None,
+            payload_json: &payload_str,
+            max_retries: 3,
+            // The send below is the first attempt; the
+            // drain loop only takes the row if it is
+            // still unfinished after this window.
+            not_before: Some(chrono::Utc::now().timestamp() + NATIVE_FIRST_SEND_GRACE_SECS),
+        };
+        if let Err(e) = db.enqueue_delivery(&new_delivery).await {
+            tracing::warn!("Failed to enqueue {channel_name} delivery: {e}");
+        }
+    }
+
+    // The delivery row is enqueued first so a crash between
+    // here and `mark_delivered` leaves work the drain loop
+    // can retry rather than a silently dropped reply.
+    match channel
+        .send_response(&response_text, &response_context, &health)
+        .await
+    {
+        Ok(()) => {
+            if let Some(ref db) = db {
+                if let Err(e) = db.mark_delivered(&delivery_id).await {
+                    tracing::warn!("Failed to mark delivery {delivery_id} as delivered: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Failed to send {channel_name} response: {e}");
+            // Mark as failed — drain loop will retry
+            if let Some(ref db) = db {
+                // 30s backs off past a transient channel-API
+                // blip without stalling a user-visible reply.
+                let retry_at = chrono::Utc::now().timestamp() + 30;
+                if let Err(e2) = db
+                    .mark_failed(&delivery_id, &e.to_string(), Some(retry_at))
+                    .await
+                {
+                    tracing::warn!("Failed to mark delivery {delivery_id} as failed: {e2}");
+                }
+            }
         }
     }
 }
