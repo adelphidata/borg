@@ -50,7 +50,7 @@ pub use pki::{InternalCertRow, PairedDeviceRow};
 pub use redaction_audit::RedactionAuditRow;
 pub use session_heartbeat::{SessionHeartbeat, MIN_HEARTBEAT_INTERVAL_SECS};
 pub use session_snapshots::{NewSessionSnapshot, SessionSnapshotRow};
-pub use sessions::{MessageFtsHit, SessionEventDraft};
+pub use sessions::{LiveRows, MessageFtsHit, QueryTerms, SessionEventDraft};
 pub use skill_audit::{SkillAuditOutcome, SkillAuditRow, SkillOrigin, SkillWrite};
 pub use subscriptions::{
     IngestLimits, InsertOutcome, NewSubscription, NewSubscriptionEvent, SubscriptionEventRow,

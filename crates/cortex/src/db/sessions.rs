@@ -1372,20 +1372,29 @@ impl Database {
     }
 
     /// Full-text candidate search over past session messages. Returns rows
-    /// matching the sanitized query with `score = 0.0` — BM25 ranking is
-    /// computed in Rust by the caller via [`crate::memory::bm25`] so the
-    /// vector + lexical fusion stays in one place rather than being split
-    /// across SQL and Rust.
+    /// matching the sanitized query with `score = 0.0` — the caller scores
+    /// them with [`crate::memory::bm25`], the scorer the memory search uses,
+    /// so the two result lists read on one scale.
     ///
     /// `limit` is the *final* result count the caller intends to surface;
-    /// this method oversamples by 4× (capped at 200) so the BM25 re-rank has
-    /// enough breadth to be meaningful.
+    /// this method oversamples by 4× (capped at 200) so the re-rank has
+    /// enough breadth to be meaningful. The candidates are the best matches
+    /// by the index's own rank, not the first rows it finds: without the
+    /// order a common word returns the oldest matches and the good ones
+    /// never reach the caller.
+    ///
+    /// `terms` says whether a row must hold every query word or any of them.
+    /// `skip` leaves out rows the asking session still has in its context:
+    /// they hold the question itself, so they always match and tell the
+    /// asker nothing.
     pub async fn messages_fts_search(
         &self,
         query: &str,
         limit: usize,
+        terms: QueryTerms,
+        skip: Option<&LiveRows>,
     ) -> Result<Vec<MessageFtsHit>> {
-        let sanitized = sanitize_messages_fts_query(query);
+        let sanitized = sanitize_messages_fts_query(query, terms);
         if sanitized.is_empty() {
             return Ok(Vec::new());
         }
@@ -1397,8 +1406,15 @@ impl Database {
                  FROM messages m
                  JOIN messages_fts f ON m.id = f.rowid
                  WHERE messages_fts MATCH ?1
+                   AND (?3 IS NULL OR m.session_id != ?3 OR m.id < ?4)
+                 ORDER BY f.rank
                  LIMIT ?2",
-                params!(sanitized, candidate_limit as i64),
+                params!(
+                    sanitized,
+                    candidate_limit as i64,
+                    skip.map(|live| live.session_id.clone()),
+                    skip.map_or(0, |live| live.from_seq),
+                ),
             )
             .await?;
         let mut out = Vec::new();
@@ -1416,6 +1432,26 @@ impl Database {
     }
 }
 
+/// How many of a query's words a matching message must hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryTerms {
+    /// Every word.
+    All,
+    /// At least one word.
+    Any,
+}
+
+/// The rows of one session that are still in its working context: those
+/// from log seq `from_seq` on. Older rows of the session were folded into a
+/// summary and are worth finding again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRows {
+    /// The asking session.
+    pub session_id: String,
+    /// Log seq (`messages.id`) of the oldest row still in context.
+    pub from_seq: i64,
+}
+
 /// A single FTS hit from `messages_fts`.
 #[derive(Debug, Clone)]
 pub struct MessageFtsHit {
@@ -1431,7 +1467,7 @@ pub struct MessageFtsHit {
 /// each word to match it as a literal phrase fragment. Kept narrower than the
 /// `memory_chunks` sanitizer because session messages aren't chunked — we
 /// only need to handle arbitrary user queries safely.
-fn sanitize_messages_fts_query(query: &str) -> String {
+fn sanitize_messages_fts_query(query: &str, terms: QueryTerms) -> String {
     let cleaned: String = query
         .chars()
         .map(|c| match c {
@@ -1444,7 +1480,10 @@ fn sanitize_messages_fts_query(query: &str) -> String {
         .filter(|w| !w.is_empty())
         .map(|w| format!("\"{w}\""))
         .collect();
-    words.join(" ")
+    words.join(match terms {
+        QueryTerms::All => " ",
+        QueryTerms::Any => " OR ",
+    })
 }
 
 #[cfg(test)]

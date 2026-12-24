@@ -637,6 +637,17 @@ impl Agent {
         self.db.lock().await
     }
 
+    /// The rows of this session's log that are still in the working
+    /// context, for a message search to leave out. `None` when nothing in
+    /// context has a log row (no database, or nothing persisted yet).
+    pub(super) fn live_rows(&self) -> Option<crate::db::LiveRows> {
+        let from_seq = self.history.iter().filter_map(|m| m.seq).min()?;
+        Some(crate::db::LiveRows {
+            session_id: self.session.meta.id.clone(),
+            from_seq,
+        })
+    }
+
     /// The text tools are picked, skills ranked and memory searched by.
     pub(super) fn current_request_text(&self) -> String {
         crate::conversation::current_request_text(&self.history, self.turn_opening.as_ref())

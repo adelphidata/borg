@@ -570,6 +570,16 @@ async fn search_scope(
 /// - Both: query each store and interleave by score.
 #[instrument(skip_all, fields(tool.name = "memory_search"))]
 pub async fn handle_memory_search(args: &serde_json::Value, config: &Config) -> Result<String> {
+    handle_memory_search_from(args, config, None).await
+}
+
+/// [`handle_memory_search`] for a caller that is itself a session: `live`
+/// names the rows it still has in context, which a message search leaves out.
+pub async fn handle_memory_search_from(
+    args: &serde_json::Value,
+    config: &Config,
+    live: Option<&crate::db::LiveRows>,
+) -> Result<String> {
     let query = require_str_param(args, "query")?;
     let max_results = optional_u64_param(args, "max_results", 5) as usize;
     let min_score = optional_f64_param(args, "min_score", 0.2) as f32;
@@ -606,7 +616,7 @@ pub async fn handle_memory_search(args: &serde_json::Value, config: &Config) -> 
     // and return a transcript-flavored format.
     if search_messages && !search_memory {
         return Ok(format_message_fts_hits(
-            &db.messages_fts_search(query, max_results).await?,
+            &search_past_messages(&db, query, max_results, live).await?,
         ));
     }
 
@@ -621,7 +631,7 @@ pub async fn handle_memory_search(args: &serde_json::Value, config: &Config) -> 
 
     let body = if search_messages {
         // Combined search: append message-FTS hits after memory results.
-        let hits = db.messages_fts_search(query, max_results).await?;
+        let hits = search_past_messages(&db, query, max_results, live).await?;
         if !hits.is_empty() {
             let mut combined = memory_block;
             if !combined.is_empty() && combined != "No matching memories found." {
@@ -638,6 +648,50 @@ pub async fn handle_memory_search(args: &serde_json::Value, config: &Config) -> 
         memory_block
     };
     Ok(prepend_fallback_notice(config, "native", body))
+}
+
+/// The `max_results` past messages that best match `query`, best first.
+///
+/// A message must hold every query word; when none does, the search is run
+/// again for any of the words, so a long question still finds the messages
+/// that are about part of it. The retry is decided after the asker's own
+/// live rows are left out: those hold every word of the question, and
+/// counted as matches they would both fill the result and stop the retry.
+async fn search_past_messages(
+    db: &Database,
+    query: &str,
+    max_results: usize,
+    live: Option<&crate::db::LiveRows>,
+) -> Result<Vec<crate::db::MessageFtsHit>> {
+    use crate::db::QueryTerms;
+    let mut hits = db
+        .messages_fts_search(query, max_results, QueryTerms::All, live)
+        .await?;
+    if hits.is_empty() {
+        hits = db
+            .messages_fts_search(query, max_results, QueryTerms::Any, live)
+            .await?;
+    }
+    Ok(rank_message_hits(query, hits, max_results))
+}
+
+/// Score `hits` against `query`, sort them best first and keep `max_results`.
+/// The sort is stable, so equal scores keep the order of the index's rank.
+fn rank_message_hits(
+    query: &str,
+    mut hits: Vec<crate::db::MessageFtsHit>,
+    max_results: usize,
+) -> Vec<crate::db::MessageFtsHit> {
+    let scores = {
+        let docs: Vec<&str> = hits.iter().map(|h| h.content.as_str()).collect();
+        crate::memory::bm25::score_candidates(query, &docs)
+    };
+    for (hit, score) in hits.iter_mut().zip(scores) {
+        hit.score = score;
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(max_results);
+    hits
 }
 
 /// Typed hybrid FTS+vector memory search across the resolved scopes and
@@ -905,6 +959,100 @@ mod tests {
         // dispatch branches below would silently query nothing.
         let args = serde_json::json!({"query": "x", "sources": ["garbage", "messages", 42]});
         assert_eq!(parse_sources(&args), vec!["messages".to_string()]);
+    }
+
+    async fn db_with_messages(rows: &[(&str, &str, &str)]) -> (Database, Vec<i64>) {
+        let db = Database::test_db().await;
+        let mut ids = Vec::new();
+        for (session, role, content) in rows {
+            db.upsert_session(session, 1, 10, 0, "m", "")
+                .await
+                .expect("session");
+            ids.push(
+                db.insert_message(session, role, Some(content), None, None, None, None)
+                    .await
+                    .expect("message"),
+            );
+        }
+        (db, ids)
+    }
+
+    /// A common word matches many old messages. The result must be the best
+    /// matches, not the first rows the index finds, and no more of them than
+    /// the caller asked for.
+    #[tokio::test]
+    async fn message_search_returns_the_best_matches_not_the_oldest() {
+        let filler = "status notes for the weekly sync with many other words ".repeat(12);
+        let weak = format!("{filler} deploy {filler}");
+        let mut rows: Vec<(&str, &str, &str)> = (0..40).map(|_| ("old", "user", &*weak)).collect();
+        rows.push((
+            "recent",
+            "user",
+            "deploy checklist: deploy to staging, then deploy to prod",
+        ));
+        let (db, ids) = db_with_messages(&rows).await;
+        let strong = *ids.last().expect("ids");
+
+        let hits = search_past_messages(&db, "deploy", 3, None)
+            .await
+            .expect("search");
+
+        assert_eq!(hits.len(), 3, "no more than max_results");
+        assert_eq!(hits[0].id, strong, "the strongest match leads");
+        assert!(
+            hits.windows(2).all(|w| w[0].score >= w[1].score),
+            "hits are ordered by score: {:?}",
+            hits.iter().map(|h| h.score).collect::<Vec<_>>()
+        );
+    }
+
+    /// The asking session's own question holds every query word. It must not
+    /// come back as the answer, and it must not stop the any-word retry that
+    /// finds the real history.
+    #[tokio::test]
+    async fn message_search_skips_the_askers_live_rows_and_then_retries_any_word() {
+        let (db, ids) = db_with_messages(&[
+            (
+                "past",
+                "assistant",
+                "the cluster upgrade is planned for the first week of march",
+            ),
+            ("asker", "user", "an older note about the billing export"),
+            (
+                "asker",
+                "user",
+                "what was the kubernetes upgrade timeline again",
+            ),
+        ])
+        .await;
+        let live = crate::db::LiveRows {
+            session_id: "asker".to_string(),
+            from_seq: ids[2],
+        };
+        let query = "kubernetes upgrade timeline";
+
+        let hits = search_past_messages(&db, query, 5, Some(&live))
+            .await
+            .expect("search");
+        let found: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(found, [ids[0]], "only the past session's message answers");
+
+        // Without the scope the question finds itself and nothing else.
+        let unscoped = search_past_messages(&db, query, 5, None)
+            .await
+            .expect("search");
+        assert_eq!(
+            unscoped.iter().map(|h| h.id).collect::<Vec<_>>(),
+            [ids[2]],
+            "control: the asker's own row is the only every-word match"
+        );
+
+        // A row of the asking session from before its live context was
+        // folded into a summary, and stays searchable.
+        let folded = search_past_messages(&db, "billing export", 5, Some(&live))
+            .await
+            .expect("search");
+        assert_eq!(folded.iter().map(|h| h.id).collect::<Vec<_>>(), [ids[1]]);
     }
 
     #[test]

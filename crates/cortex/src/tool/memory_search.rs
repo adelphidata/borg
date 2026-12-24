@@ -28,8 +28,14 @@ impl MemorySearchArgs {
     }
 }
 
-pub(crate) async fn handle(args: &MemorySearchArgs, config: &Config) -> Result<String> {
-    tool_handlers::handle_memory_search(&args.to_value(), config).await
+/// `live` names the rows the calling session still has in context; a message
+/// search leaves them out.
+pub(crate) async fn handle(
+    args: &MemorySearchArgs,
+    config: &Config,
+    live: Option<&crate::db::LiveRows>,
+) -> Result<String> {
+    tool_handlers::handle_memory_search_from(&args.to_value(), config, live).await
 }
 
 #[cfg(test)]

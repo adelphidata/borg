@@ -1897,7 +1897,7 @@ async fn dispatch_parallel_safe_tool_read_file_returns_content() {
     let (tx, _rx) = mpsc::channel(8);
 
     let args = serde_json::json!({"path": path.to_str().unwrap()}).to_string();
-    let out = dispatch_parallel_safe_tool("read_file", &args, &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", &args, &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1914,7 +1914,7 @@ async fn dispatch_parallel_safe_tool_rejects_unsafe_tool_name() {
     // silently misbehaving.
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
-    let result = dispatch_parallel_safe_tool("run_shell", "{}", &config, &tx, None).await;
+    let result = dispatch_parallel_safe_tool("run_shell", "{}", &config, &tx, None, None).await;
     assert!(result.is_err(), "unsafe tool must return Err");
     let msg = format!("{}", result.unwrap_err());
     assert!(
@@ -1927,7 +1927,7 @@ async fn dispatch_parallel_safe_tool_rejects_unsafe_tool_name() {
 async fn dispatch_parallel_safe_tool_invalid_json_returns_text() {
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
-    let out = dispatch_parallel_safe_tool("read_file", "not json", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", "not json", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1946,7 +1946,7 @@ async fn dispatch_parallel_safe_tool_rejects_non_object_args() {
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
     for bad in ["\"/etc/passwd\"", "42", "[1,2,3]", "true"] {
-        let out = dispatch_parallel_safe_tool("read_file", bad, &config, &tx, None)
+        let out = dispatch_parallel_safe_tool("read_file", bad, &config, &tx, None, None)
             .await
             .unwrap();
         let text = match out {
@@ -1971,7 +1971,7 @@ async fn dispatch_parallel_safe_tool_recovers_double_encoded_object_args() {
     let (tx, _rx) = mpsc::channel(8);
     // args_json is a JSON *string* whose contents are the real argument object.
     let double_encoded = serde_json::to_string(&r#"{"path":"/etc/hostname"}"#).unwrap();
-    let out = dispatch_parallel_safe_tool("read_file", &double_encoded, &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", &double_encoded, &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1994,7 +1994,7 @@ async fn dispatch_parallel_safe_tool_null_args_normalize_to_empty_object() {
     let (tx, _rx) = mpsc::channel(8);
 
     // list_skills takes no args → null-as-{} must not be rejected as non-object.
-    let out = dispatch_parallel_safe_tool("list_skills", "null", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("list_skills", "null", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -2007,7 +2007,7 @@ async fn dispatch_parallel_safe_tool_null_args_normalize_to_empty_object() {
     );
 
     // read_file requires `path` → null-as-{} reaches parse and fails there.
-    let out = dispatch_parallel_safe_tool("read_file", "null", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", "null", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {

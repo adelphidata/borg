@@ -855,6 +855,7 @@ impl Agent {
                     .await;
                 let config = std::sync::Arc::clone(&self.config_arc);
                 let execution_context = self.execution_context.clone();
+                let live_rows = self.live_rows();
                 let tx = event_tx.clone();
                 let permits = std::sync::Arc::clone(&permits);
                 let name_clone = name.clone();
@@ -871,6 +872,7 @@ impl Agent {
                             config.as_ref(),
                             &tx,
                             Some(&execution_context),
+                            live_rows.as_ref(),
                         ),
                     )
                     .await;
@@ -1127,7 +1129,8 @@ impl Agent {
                 crate::tool::read_memory::handle(args, &self.config).await
             }
             crate::tool::Tool::MemorySearch(args) => {
-                crate::tool::memory_search::handle(args, &self.config).await
+                let live = self.live_rows();
+                crate::tool::memory_search::handle(args, &self.config, live.as_ref()).await
             }
             crate::tool::Tool::List(args) => {
                 crate::tool::list::handle(
@@ -1389,6 +1392,7 @@ pub(super) async fn dispatch_parallel_safe_tool(
     config: &Config,
     _event_tx: &mpsc::Sender<AgentEvent>,
     execution_context: Option<&crate::execution_context::ExecutionContext>,
+    live_rows: Option<&crate::db::LiveRows>,
 ) -> Result<ToolOutput> {
     // Reject unknown / non-parallel-safe tools by *name* before parsing args.
     // Surface as a loud Err so a planner/dispatcher mismatch fails tests rather
@@ -1440,9 +1444,11 @@ pub(super) async fn dispatch_parallel_safe_tool(
         crate::tool::Tool::ReadMemory(args) => crate::tool::read_memory::handle(args, config)
             .await
             .map(ToolOutput::Text),
-        crate::tool::Tool::MemorySearch(args) => crate::tool::memory_search::handle(args, config)
-            .await
-            .map(ToolOutput::Text),
+        crate::tool::Tool::MemorySearch(args) => {
+            crate::tool::memory_search::handle(args, config, live_rows)
+                .await
+                .map(ToolOutput::Text)
+        }
         crate::tool::Tool::ListSkills => {
             // Same workspace resolution as the sequential path: the catalog
             // must not change depending on whether the model happened to
