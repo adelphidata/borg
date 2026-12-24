@@ -1300,6 +1300,38 @@ fn truncate_for_continuity(result: &str) -> String {
     format!("{head}\n[... {omitted} chars omitted ...]\n{tail}")
 }
 
+/// The error a retry ends with when its pre-run wake gate says there is
+/// nothing to do. Names the failure it was retrying, which is the one the
+/// user has to act on.
+fn retry_skipped_error(previous_error: Option<&str>) -> String {
+    let previous = previous_error
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or("not recorded");
+    format!(
+        "the run failed and its retry did not redo the work: on the retry the pre-run check \
+         reported nothing to do (wakeAgent=false). First failure: {previous}"
+    )
+}
+
+/// The error the task row holds from the run being retried. `None` when it
+/// cannot be read; the retry's own error then says so.
+async fn previous_run_error(task_id: &str) -> Option<String> {
+    let db = match cortex::db::Database::open().await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(task = %task_id, "could not read the retried run's error: {e}");
+            return None;
+        }
+    };
+    match db.get_task_by_id(task_id).await {
+        Ok(task) => task.and_then(|t| t.last_error),
+        Err(e) => {
+            tracing::warn!(task = %task_id, "could not read the retried run's error: {e}");
+            None
+        }
+    }
+}
+
 async fn execute_prompt_task(ctx: &TaskExecContext) {
     let TaskExecContext {
         task_name,
@@ -1342,6 +1374,32 @@ async fn execute_prompt_task(ctx: &TaskExecContext) {
         // never gates — the model must get its turn to surface the problem.
         if outcome.success {
             match evaluate_wake_gate(&outcome.stdout) {
+                // The run this retries failed after its own pre-run said
+                // "wake". A pre-run can use up its trigger (it deletes the
+                // flag file, it marks the items as seen), so "nothing to do"
+                // now says the trigger is gone, not that the work was done.
+                // Recording a skip would clear the error and report success
+                // for work that never happened.
+                WakeGate::Skip if ctx.retry_count > 0 => {
+                    let duration_ms = chrono::Utc::now().timestamp_millis() - *started_at_ms;
+                    let previous = previous_run_error(task_id).await;
+                    handle_task_failure(
+                        task_id,
+                        task_name,
+                        *run_id,
+                        duration_ms,
+                        // No further retry: the next one would ask the same
+                        // pre-run and get the same answer.
+                        ctx.max_retries,
+                        ctx.max_retries,
+                        &ctx.schedule_type,
+                        failure_delivery,
+                        config,
+                        &retry_skipped_error(previous.as_deref()),
+                    )
+                    .await;
+                    return;
+                }
                 WakeGate::Skip => {
                     tracing::debug!(
                         task = %task_name,
@@ -4355,6 +4413,124 @@ mod unstarted_run_tests {
             Some(error.as_str()),
             "the task row must show the same failure"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_wake_gate_tests {
+    use super::unstarted_run_tests::HomeGuard;
+    use super::*;
+    use cortex::db::{Database, NewTask};
+
+    const TASK: &str = "t-flag";
+    /// A pre-run whose trigger is gone: it reports nothing to do.
+    const NOTHING_TO_DO: &str = r#"printf '{"wakeAgent": false}'"#;
+
+    fn ctx(run_id: i64, retry_count: i32) -> TaskExecContext {
+        TaskExecContext {
+            task_name: "Flag watcher".into(),
+            task_id: TASK.into(),
+            prompt_or_command: "handle the flagged items".into(),
+            timeout: std::time::Duration::from_secs(5),
+            run_id,
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            retry_count,
+            max_retries: 3,
+            schedule_type: "interval".into(),
+            delivery_channel: None,
+            delivery_target: None,
+            failure_delivery: None,
+            config: Config::default(),
+            cost_event_sink: None,
+            pre_run_command: Some(NOTHING_TO_DO.into()),
+            pre_run_cwd: None,
+            pre_run_timeout_ms: 5_000,
+            monitor_mode: false,
+            last_pre_run_hash: None,
+            continuity: false,
+            timezone: "UTC".into(),
+            executor: None,
+            model_pin: cortex::agent::ConfigPin::new(|config| config),
+        }
+    }
+
+    async fn seeded_db() -> Database {
+        let db = Database::open().await.expect("open db under BORG_HOME");
+        db.create_task(&NewTask {
+            id: TASK,
+            name: "Flag watcher",
+            prompt: "handle the flagged items",
+            schedule_type: "interval",
+            schedule_expr: "1h",
+            timezone: "UTC",
+            next_run: Some(0),
+            max_retries: Some(3),
+            timeout_ms: Some(60_000),
+            delivery_channel: None,
+            delivery_target: None,
+            allowed_tools: None,
+            task_type: "prompt",
+            pre_run_command: Some(NOTHING_TO_DO),
+            pre_run_cwd: None,
+            pre_run_timeout_ms: Some(5_000),
+            min_interval_secs: None,
+            continuity: false,
+        })
+        .await
+        .expect("create task");
+        db
+    }
+
+    /// The first run failed after its pre-run said "wake", and the pre-run
+    /// used up its trigger. The retry's pre-run then says "nothing to do".
+    /// That must end as the failure it is, with the first error kept, not as
+    /// a skip that clears it.
+    #[tokio::test]
+    async fn a_retry_the_wake_gate_skips_ends_as_a_failure_with_the_first_error() {
+        let _home = HomeGuard::isolated();
+        let db = seeded_db().await;
+        db.set_task_retry(TASK, 1, "HTTP 503 Service Unavailable", 0)
+            .await
+            .expect("arm retry");
+        let run_id = db.start_task_run(TASK, 10).await.expect("start run");
+
+        execute_prompt_task(&ctx(run_id, 1)).await;
+
+        let row = db.task_run_history(TASK, 1).await.unwrap().remove(0);
+        assert_eq!(row.status, cortex::tasks::RUN_STATUS_FAILED);
+        let error = row.error.expect("a failed run names why");
+        assert!(error.contains("did not redo the work"), "{error}");
+        assert!(error.contains("HTTP 503 Service Unavailable"), "{error}");
+        let task = db.get_task_by_id(TASK).await.unwrap().unwrap();
+        assert_eq!(task.last_error.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            task.retry_after, None,
+            "the same pre-run is not asked again"
+        );
+    }
+
+    /// Control: on a scheduled run the same gate line is an ordinary skip.
+    #[tokio::test]
+    async fn a_scheduled_run_the_wake_gate_skips_is_still_a_skip() {
+        let _home = HomeGuard::isolated();
+        let db = seeded_db().await;
+        let run_id = db.start_task_run(TASK, 10).await.expect("start run");
+
+        execute_prompt_task(&ctx(run_id, 0)).await;
+
+        let row = db.task_run_history(TASK, 1).await.unwrap().remove(0);
+        assert_eq!(row.result.as_deref(), Some(WAKE_GATE_SKIP_RESULT));
+        assert_eq!(row.error, None);
+    }
+
+    #[test]
+    fn the_retry_error_is_not_read_as_transient() {
+        // It quotes the first failure, which is transient by definition. The
+        // whole message must still be final, or the task retries for ever.
+        let error = retry_skipped_error(Some("request timed out"));
+        assert!(error.contains("request timed out"));
+        assert!(retry_skipped_error(None).contains("not recorded"));
+        assert!(retry_skipped_error(Some("  ")).contains("not recorded"));
     }
 }
 
