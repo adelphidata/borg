@@ -24,6 +24,18 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .map_err(Into::into)
 }
 
+/// [`build_http_client`] for a search API that takes a key, in a custom
+/// header (Brave, Serper) or in the body (Tavily). It stops at a cross-origin
+/// redirect, which would otherwise carry the key to the redirect target.
+fn build_keyed_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(crate::http::cross_host_safe_redirect_policy())
+        .build()
+        .map_err(Into::into)
+}
+
 /// Filter a set of resolved IPs down to those the SSRF policy permits,
 /// returning `SocketAddr`s (port 0 — the HTTP connector overrides it with the
 /// destination port). Mirrors the IP gate in [`url_policy::classify`]:
@@ -600,7 +612,7 @@ async fn brave_search(
     env: EnvLookup<'_>,
 ) -> Result<SearchOutcome> {
     let api_key = resolve_search_api_key(config, "BRAVE_SEARCH_API_KEY", "Brave Search", env)?;
-    let client = build_http_client(15)?;
+    let client = build_keyed_http_client(15)?;
 
     let resp = with_trace_context(
         client
@@ -633,7 +645,7 @@ async fn tavily_search(
     env: EnvLookup<'_>,
 ) -> Result<SearchOutcome> {
     let api_key = resolve_search_api_key(config, "TAVILY_API_KEY", "Tavily", env)?;
-    let client = build_http_client(15)?;
+    let client = build_keyed_http_client(15)?;
 
     let body = serde_json::json!({
         "query": query,
@@ -668,7 +680,7 @@ async fn serper_search(
     env: EnvLookup<'_>,
 ) -> Result<SearchOutcome> {
     let api_key = resolve_search_api_key(config, "SERPER_API_KEY", "Serper", env)?;
-    let client = build_http_client(15)?;
+    let client = build_keyed_http_client(15)?;
 
     let body = serde_json::json!({
         "q": query,

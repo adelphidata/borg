@@ -181,7 +181,9 @@ impl TtsSynthesizer {
         let tts = &config.tts;
         // Cloned, not built: every provider entry below shares the one
         // connection pool, and per-request budgets are applied on the request.
-        let client = crate::http::shared().clone();
+        // The credentialed profile, because a provider key may travel in a
+        // custom header that a cross-origin redirect would carry along.
+        let client = crate::http::credentialed().clone();
         let entries: Vec<TtsProviderEntry> = tts
             .models
             .iter()

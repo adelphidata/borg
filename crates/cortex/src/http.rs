@@ -7,9 +7,11 @@
 //! owns a private connection pool, so repeated calls to the same host from
 //! different subsystems re-handshaked every time.
 //!
-//! Two named profiles cover almost everything:
+//! Three named profiles cover almost everything:
 //!
 //! * [`shared`] — ordinary request/response JSON traffic.
+//! * [`credentialed`] — the same, for a request that carries an API key in a
+//!   custom header or in its body. It stops at a cross-origin redirect.
 //! * [`downloads`] — large transfers that legitimately take minutes.
 //!
 //! **A call site with genuinely different needs still builds its own**, and
@@ -45,18 +47,68 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 static SHARED: OnceLock<Client> = OnceLock::new();
 static DOWNLOADS: OnceLock<Client> = OnceLock::new();
+static CREDENTIALED: OnceLock<Client> = OnceLock::new();
 
 /// The client for ordinary request/response traffic.
 ///
 /// Cloning a `reqwest::Client` shares its connection pool, so callers should
 /// clone this rather than keep a reference when they need an owned value.
 pub fn shared() -> &'static Client {
-    SHARED.get_or_init(|| build(DEFAULT_TIMEOUT))
+    SHARED.get_or_init(|| build(DEFAULT_TIMEOUT, false))
+}
+
+/// [`shared`] for a request that carries an API key where the HTTP client
+/// does not strip it by itself: a custom header (`xi-api-key`,
+/// `X-Subscription-Token`, `X-BB-API-Key`) or the body. It follows a redirect
+/// on the same origin and stops at any other
+/// ([`cross_host_safe_redirect_policy`]), so the caller sees the 3xx and the
+/// key goes nowhere new.
+pub fn credentialed() -> &'static Client {
+    CREDENTIALED.get_or_init(|| build(DEFAULT_TIMEOUT, true))
 }
 
 /// The client for large transfers (release archives, media).
 pub fn downloads() -> &'static Client {
-    DOWNLOADS.get_or_init(|| build(DOWNLOAD_TIMEOUT))
+    DOWNLOADS.get_or_init(|| build(DOWNLOAD_TIMEOUT, false))
+}
+
+/// Redirect policy for credential-bearing HTTP clients: follow same-host
+/// redirects (legitimate path-level 3xx) but refuse to follow a redirect whose
+/// host differs from the origin host we authenticated to.
+///
+/// Provider API keys travel as `x-api-key` (Anthropic), `x-goog-api-key`
+/// (Gemini), `api-key` (Azure), `xi-api-key` (ElevenLabs) and
+/// `X-Subscription-Token` (Brave) headers, and OAuth refresh clients carry the
+/// `refresh_token` in the request *body*. reqwest's built-in cross-host
+/// stripping only removes `Authorization`/`Cookie`/`Proxy-Authorization` — it
+/// never touches those custom headers or the body — so following a cross-host
+/// 3xx (from a compromised/misconfigured endpoint or a poisoned, operator- or
+/// credential-supplied `base_url`) would forward the raw secret to the redirect
+/// target. reqwest's public redirect API can't mutate per-hop headers, so we
+/// fail closed instead: the cross-host request is simply never sent. The
+/// comparison is against the full *origin* (scheme + host + port) of the first
+/// URL in the chain, so a redirect to a different port or scheme on the same
+/// host is refused too.
+pub fn cross_host_safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        // Compare full origin (scheme + host + port) against the origin we
+        // authenticated to; empty history (shouldn't happen inside a redirect)
+        // fails closed.
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|origin| origin.origin() == attempt.url().origin());
+        if same_origin {
+            attempt.follow()
+        } else {
+            // Cross-origin (or unknown) redirect: stop here rather than re-send
+            // the credentialed request to a different origin.
+            attempt.stop()
+        }
+    })
 }
 
 /// Build a profile, falling back to reqwest's own defaults if the builder
@@ -66,17 +118,31 @@ pub fn downloads() -> &'static Client {
 /// paths that cannot return an error, and a builder failure here means the TLS
 /// backend did not initialise — a condition under which every request will
 /// fail anyway, with a real error the caller can report. Losing the timeout is
-/// strictly better than panicking during startup. Unlike the memory provider's
-/// client, no security policy is lost by the fallback: these profiles set only
-/// timeouts and a user-agent.
-fn build(timeout: Duration) -> Client {
-    Client::builder()
+/// strictly better than panicking during startup. The fallback keeps the
+/// redirect policy of the credentialed profile: a timeout may be lost, the
+/// rule that keeps a key on its origin may not.
+fn build(timeout: Duration, keep_credentials_on_origin: bool) -> Client {
+    let base = || {
+        let builder = Client::builder();
+        if keep_credentials_on_origin {
+            builder.redirect(cross_host_safe_redirect_policy())
+        } else {
+            builder
+        }
+    };
+    base()
         .user_agent(USER_AGENT)
         .timeout(timeout)
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
-        .unwrap_or_else(|e| {
+        .or_else(|e| {
             tracing::warn!("shared http client builder failed ({e}); using reqwest defaults");
+            base().build()
+        })
+        .unwrap_or_else(|e| {
+            // No client can be built at all (the TLS backend did not start),
+            // so no request leaves the process either.
+            tracing::error!("http client cannot be built ({e})");
             Client::new()
         })
 }
@@ -94,6 +160,11 @@ mod tests {
             "every caller must share one connection pool"
         );
         assert!(std::ptr::eq(downloads(), downloads()));
+        assert!(std::ptr::eq(credentialed(), credentialed()));
+        assert!(
+            !std::ptr::eq(shared(), credentialed()),
+            "only the credentialed profile stops at a cross-origin redirect"
+        );
         assert!(
             !std::ptr::eq(shared(), downloads()),
             "the profiles must stay distinct — a 30s cap would break downloads"
@@ -117,6 +188,87 @@ mod tests {
         // An API operator blocks unidentified traffic first.
         assert!(USER_AGENT.starts_with("borg/"));
         assert!(USER_AGENT.len() > "borg/".len(), "version must be present");
+    }
+
+    /// A key in a custom header is not stripped by the HTTP client on a
+    /// redirect, so the credentialed profile must not follow one to another
+    /// origin. Two mock servers share the host and differ in port: distinct
+    /// origins.
+    #[tokio::test]
+    async fn the_credentialed_profile_keeps_a_key_header_on_its_origin() {
+        use wiremock::matchers::{any, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&other)
+            .await;
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/away"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", other.uri().as_str()),
+            )
+            .mount(&api)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/here"))
+            .mount(&api)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/here"))
+            .and(header("xi-api-key", "SECRET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&api)
+            .await;
+
+        let get = |route: &str| {
+            credentialed()
+                .get(format!("{}{route}", api.uri()))
+                .header("xi-api-key", "SECRET")
+                .send()
+        };
+        let away = get("/away").await.expect("send");
+        assert_eq!(away.status().as_u16(), 307, "the caller sees the redirect");
+        let moved = get("/moved").await.expect("send");
+        assert_eq!(
+            moved.status().as_u16(),
+            200,
+            "a same-origin redirect is followed"
+        );
+    }
+
+    /// Control for the test above: the ordinary profile does follow the
+    /// redirect and does carry the header to the other origin.
+    #[tokio::test]
+    async fn the_shared_profile_carries_a_key_header_across_origins() {
+        use wiremock::matchers::{any, header};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let other = MockServer::start().await;
+        Mock::given(header("xi-api-key", "SECRET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&other)
+            .await;
+        let api = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", other.uri().as_str()),
+            )
+            .mount(&api)
+            .await;
+        let resp = shared()
+            .get(api.uri())
+            .header("xi-api-key", "SECRET")
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status().as_u16(), 200);
     }
 
     /// Strip every `#[cfg(test)]` module from `source`, leaving the shipped

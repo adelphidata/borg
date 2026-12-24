@@ -71,14 +71,66 @@ const SLACK_FILE_HOSTS: &[&str] = &["files.slack.com", "files-origin.slack.com"]
 /// Most redirects that one file download follows.
 const MAX_FILE_REDIRECTS: usize = 3;
 
+/// First path segment of the routes that serve file bytes: `url_private`
+/// and `url_private_download` use the first, thumbnails the second.
+const SLACK_FILE_PATH_ROOTS: &[&str] = &["files-pri", "files-tmb"];
+
+/// True for a `/files-pri/…` or `/files-tmb/…` path with no dot segment, read
+/// the way Slack's router reads it.
+///
+/// The file hosts also serve the Web API, so a forged file URL on an allowed
+/// host could otherwise spend the bot token on any API method. Slack's router
+/// decodes percent escapes, takes `\` for `/`, collapses repeated slashes and
+/// drops `;params` from a segment (`..;x` is `..`) before it resolves dot
+/// segments. A list of forbidden routes cannot keep up with that, so only the
+/// file routes pass.
+fn is_slack_file_path(path: &str) -> bool {
+    let decoded = percent_decode_lossy(path);
+    let mut segments = decoded
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.split(';').next().unwrap_or_default());
+    segments
+        .next()
+        .is_some_and(|root| SLACK_FILE_PATH_ROOTS.contains(&root))
+        && segments.all(|segment| segment != "." && segment != "..")
+}
+
+/// `path` with each `%XX` escape decoded once. Bytes that are not UTF-8 become
+/// the replacement character, which matches no route name.
+fn percent_decode_lossy(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// SSRF and token-scope guard for file downloads: true when the bot token
 /// can go to `url`.
 ///
 /// Production (`test_base` is `None`): `https` on the default port, host
-/// exactly one of [`SLACK_FILE_HOSTS`]. Under a custom base: only the scheme,
-/// host and port of that base. The host comparison is exact on the parsed
-/// URL, so `files.slack.com.evil.example` and `files.slack.com@evil.example`
-/// both fail.
+/// exactly one of [`SLACK_FILE_HOSTS`], path on a file route
+/// ([`is_slack_file_path`]). Under a custom base: only the scheme, host and
+/// port of that base. The host comparison is exact on the parsed URL, so
+/// `files.slack.com.evil.example` and `files.slack.com@evil.example` both
+/// fail.
 fn is_allowed_download_url(url: &url::Url, test_base: Option<&url::Url>) -> bool {
     match test_base {
         None => {
@@ -87,6 +139,7 @@ fn is_allowed_download_url(url: &url::Url, test_base: Option<&url::Url>) -> bool
                 && url
                     .host_str()
                     .is_some_and(|h| SLACK_FILE_HOSTS.contains(&h))
+                && is_slack_file_path(url.path())
         }
         Some(base) => {
             url.scheme() == base.scheme()
@@ -416,16 +469,16 @@ impl SlackClient {
     /// Returns the file bytes and content-type.
     /// Rejects files larger than the configured max size.
     ///
-    /// Only Slack file hosts get a request. Redirects are followed by hand:
-    /// each hop is checked against the same host pin before the token goes
-    /// there, and the token stays attached on an allowed hop. An error status
+    /// Only Slack file routes get a request. Redirects are followed by hand:
+    /// each hop is checked against the same host and path pin before the
+    /// token goes there, and the token stays attached on an allowed hop. An error status
     /// or an HTML body is a failed download, not file content.
     pub async fn download_file(&self, url: &str) -> Result<(Vec<u8>, String)> {
         let mut current = url::Url::parse(url).context("Invalid Slack file URL")?;
         let mut redirects = 0usize;
         let resp = loop {
             if !is_allowed_download_url(&current, self.download_test_base.as_ref()) {
-                bail!("Refusing to download file from non-Slack domain");
+                bail!("Refusing to download file from a URL that is not a Slack file route");
             }
 
             let resp = self
@@ -1545,7 +1598,7 @@ mod tests {
                 .await
                 .expect_err("foreign domain must be refused");
             assert!(
-                err.to_string().contains("non-Slack domain"),
+                err.to_string().contains("not a Slack file route"),
                 "must fail at the guard, not the request: {err}"
             );
         }
@@ -1613,7 +1666,7 @@ mod tests {
                     .await
                     .expect_err("foreign redirect must fail");
                 assert!(
-                    err.to_string().contains("non-Slack domain"),
+                    err.to_string().contains("not a Slack file route"),
                     "status {status}: {err}"
                 );
                 assert_eq!(
@@ -1707,12 +1760,55 @@ mod tests {
                 ("https://files.slack.com/files-pri/T1-F1/a.png", true),
                 ("https://files-origin.slack.com/files-pri/T1-F1/a.png", true),
                 ("http://files.slack.com/files-pri/T1-F1/a.png", false),
-                ("https://files.slack.com:8443/a.png", false),
-                ("https://files.slack.com.evil.example/a.png", false),
-                ("https://files.slack.com@evil.example/a.png", false),
-                ("https://evilfiles.slack.com/a.png", false),
-                ("https://slack.com/a.png", false),
-                ("https://127.0.0.1/a.png", false),
+                (
+                    "https://files.slack.com/files-tmb/T1-F1-abc/a_480.png",
+                    true,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/download/a%20b.png",
+                    true,
+                ),
+                ("https://files.slack.com:8443/files-pri/T1-F1/a.png", false),
+                (
+                    "https://files.slack.com.evil.example/files-pri/T1-F1/a.png",
+                    false,
+                ),
+                (
+                    "https://files.slack.com@evil.example/files-pri/T1-F1/a.png",
+                    false,
+                ),
+                ("https://evilfiles.slack.com/files-pri/T1-F1/a.png", false),
+                ("https://slack.com/files-pri/T1-F1/a.png", false),
+                ("https://127.0.0.1/files-pri/T1-F1/a.png", false),
+                // The file hosts also serve the Web API: only file routes pass.
+                ("https://files.slack.com/a.png", false),
+                ("https://files.slack.com/", false),
+                (
+                    "https://files-origin.slack.com/api/chat.postMessage?channel=C1&text=x",
+                    false,
+                ),
+                ("https://files.slack.com/intl/en-gb/api/auth.test", false),
+                ("https://files.slack.com/files-private/T1-F1/a.png", false),
+                // Each spelling Slack's router turns into a dot segment.
+                (
+                    "https://files.slack.com/files-pri/T1-F1/..;/..;/api/auth.test",
+                    false,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/%2e%2e;x/api/auth.test",
+                    false,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/..%2f..%2fapi/auth.test",
+                    false,
+                ),
+                (
+                    "https://files.slack.com/files-pri/T1-F1/..%5c..%5capi/auth.test",
+                    false,
+                ),
+                ("https://files.slack.com/files-pri/T1-F1/.;a/a.png", false),
+                ("https://files.slack.com/;x/files-pri/T1-F1/a.png", false),
+                ("https://files.slack.com/%66iles-pri/T1-F1/a.png", true),
             ];
             for (raw, expected) in cases {
                 let url = url::Url::parse(raw).unwrap();
