@@ -1098,6 +1098,37 @@ mod tests {
     }
 
     #[test]
+    fn default_blocklist_covers_agent_cli_login_files_only() {
+        // `.credentials.json` is not a `credentials.*` family member (it
+        // starts with a dot), so only the exact entry can cover it.
+        let home = dirs::home_dir().unwrap();
+        let blocked = crate::config::SecurityConfig::default().blocked_paths;
+        for rel in [
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            // A backup copy beside the file is the same secret.
+            ".codex/auth.json.bak",
+        ] {
+            assert!(
+                is_blocked_path(&home.join(rel), &blocked, &[]),
+                "~/{rel} must be blocked by default"
+            );
+        }
+        // The directories themselves stay readable: a project's `.claude/`
+        // holds instructions and settings.
+        for rel in [
+            ".claude/settings.json",
+            "project/.claude/CLAUDE.md",
+            ".codex/config.toml",
+        ] {
+            assert!(
+                !is_blocked_path(&home.join(rel), &blocked, &[]),
+                "~/{rel} must stay readable"
+            );
+        }
+    }
+
+    #[test]
     fn is_blocked_path_family_match_does_not_overblock() {
         let home = dirs::home_dir().unwrap();
         // Names that merely share a prefix (no dot boundary) must stay allowed.

@@ -516,7 +516,7 @@ mod tests {
         );
         assert_eq!(cfg.verifier, VerifierKind::Tofu);
         assert_eq!(cfg.kek_backend, KekBackend::Auto);
-        assert_eq!(cfg.blocked_paths.len(), 16);
+        assert_eq!(cfg.blocked_paths.len(), 18);
         // Every credential home directory is a manifest-level block, so the
         // tool layer and the host audit cannot drift apart.
         for dir in sandbox::constants::CREDENTIAL_HOME_PATHS {
@@ -533,6 +533,10 @@ mod tests {
         assert!(cfg.blocked_paths.contains(&".kube".to_string()));
         assert!(cfg.blocked_paths.contains(&".docker".to_string()));
         assert!(cfg.blocked_paths.contains(&".azure".to_string()));
+        assert!(cfg.blocked_paths.contains(&".codex/auth.json".to_string()));
+        assert!(cfg
+            .blocked_paths
+            .contains(&".claude/.credentials.json".to_string()));
         assert!(cfg.blocked_paths.contains(&".env".to_string()));
         assert!(cfg.blocked_paths.contains(&".envrc".to_string()));
         assert!(cfg.blocked_paths.contains(&"credentials".to_string()));

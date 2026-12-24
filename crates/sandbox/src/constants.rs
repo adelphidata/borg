@@ -84,7 +84,8 @@ pub const SAFE_ENV_VARS: &[&str] = &["PATH", "TEMP", "TMP"];
 pub const STANDARD_EXEC_PATHS: &[&str] =
     &["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
 
-/// Credential directories under `$HOME` that the tool layer hides by default:
+/// Credential directories and files under `$HOME` that the tool layer hides by
+/// default:
 /// the manifest-level `security.blocked_paths` default and the host audit's
 /// permission check both consume this list. It is a superset of
 /// [`SENSITIVE_HOME_PATHS`].
@@ -105,6 +106,11 @@ pub const CREDENTIAL_HOME_PATHS: &[&str] = &[
     // Cluster and registry credentials (`config`, `config.json`).
     ".kube",
     ".docker",
+    // Login tokens of coding-agent CLIs. The exact files, not their
+    // directories: a project's own `.claude/` folder holds instructions and
+    // settings that must stay readable.
+    ".codex/auth.json",
+    ".claude/.credentials.json",
 ];
 
 /// Sensitive subpaths under `$HOME` that the Seatbelt and Bubblewrap profiles
@@ -257,7 +263,14 @@ mod tests {
         // only. Regression guard for a sandbox profile that broke them.
         let sandbox: HashSet<&&str> = SENSITIVE_HOME_PATHS.iter().collect();
         let tool: HashSet<&&str> = CREDENTIAL_HOME_PATHS.iter().collect();
-        for p in [".kube", ".docker", ".config/gcloud", ".azure"] {
+        for p in [
+            ".kube",
+            ".docker",
+            ".config/gcloud",
+            ".azure",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+        ] {
             assert!(tool.contains(&p), "{p} missing from CREDENTIAL_HOME_PATHS");
             assert!(
                 !sandbox.contains(&p),
