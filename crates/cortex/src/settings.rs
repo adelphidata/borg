@@ -2039,7 +2039,12 @@ mod tests {
             .await
             .unwrap();
         let config = resolver.resolve().await.unwrap();
-        assert_eq!(config.security.blocked_paths, vec![".ssh", ".env"]);
+        // A stored list keeps its own entries. The agent CLI login files are
+        // always part of the effective list.
+        assert_eq!(
+            config.security.blocked_paths,
+            vec![".ssh", ".env", ".codex/auth.json", ".claude/.credentials.json"]
+        );
     }
 
     #[tokio::test]

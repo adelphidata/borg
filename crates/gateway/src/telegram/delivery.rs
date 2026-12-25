@@ -564,7 +564,7 @@ struct VoiceFailures {
 
 impl VoiceFailures {
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i64>> {
-        self.told.lock().unwrap_or_else(|e| e.into_inner())
+        self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record a failed voice reply. True when this chat has not been told

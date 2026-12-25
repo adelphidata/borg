@@ -547,7 +547,7 @@ pub(crate) async fn deliver_reply(
             &config.security,
             clean_text.trim().is_empty(),
             &response_context,
-            &health,
+            health,
         )
         .await
     };
@@ -596,7 +596,7 @@ pub(crate) async fn deliver_reply(
     // here and `mark_delivered` leaves work the drain loop
     // can retry rather than a silently dropped reply.
     match channel
-        .send_response(&response_text, &response_context, &health)
+        .send_response(&response_text, &response_context, health)
         .await
     {
         Ok(()) => {
