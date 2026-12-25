@@ -329,9 +329,27 @@ fn number_after_marker(rest: &str) -> Option<&str> {
         .then_some(rest)
 }
 
+/// Milliseconds in one of `unit`, the word (or letter) that follows the
+/// number. No unit is seconds. `None` for a word that is no unit of time:
+/// "retry after 30 requests" names no wait.
+///
+/// Days and weeks are read as what they are. A usage window is often that
+/// long ("resets in 3 days"), and read as seconds it became a three-second
+/// wait that sent the same refused request again and again.
+fn unit_millis(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1.0,
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => 1000.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+        "d" | "day" | "days" => 86_400_000.0,
+        "w" | "wk" | "wks" | "week" | "weeks" => 604_800_000.0,
+        _ => return None,
+    })
+}
+
 /// Scan `text` for any of `markers` and parse the duration that follows one
-/// directly. Accepts `ms`, `s`/`sec`/`seconds`, `m`/`min`/`minutes`,
-/// `h`/`hours`.
+/// directly. The units are those of [`unit_millis`].
 fn parse_unit_value(text: &str, markers: &[&str]) -> Option<Duration> {
     for marker in markers {
         // Every occurrence: the first may be prose and a later one the hint.
@@ -352,18 +370,12 @@ fn parse_unit_value(text: &str, markers: &[&str]) -> Option<Duration> {
         let Ok(n) = num.parse::<f64>() else {
             continue;
         };
-        let tail = &after[num.len()..].trim_start();
-        let mult_ms: f64 = if tail.starts_with("ms") {
-            1.0
-        } else if tail.starts_with("hour") || tail.starts_with('h') {
-            3_600_000.0
-        } else if tail.starts_with("min") || tail.starts_with('m') {
-            60_000.0
-        } else {
-            // Default to seconds for "sec"/"s"/missing unit and any
-            // unrecognized unit suffix — permissive fallback so we never reject
-            // a `Retry-After` we could plausibly interpret.
-            1000.0
+        let tail = after[num.len()..].trim_start();
+        let unit_len = tail
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(tail.len());
+        let Some(mult_ms) = unit_millis(&tail[..unit_len]) else {
+            continue;
         };
         return Some(Duration::from_millis((n * mult_ms) as u64));
     }

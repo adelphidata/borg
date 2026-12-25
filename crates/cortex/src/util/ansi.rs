@@ -78,6 +78,19 @@ pub fn collapse_cr(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How many frames [`collapse_cr`] leaves out of `text`: each carriage return
+/// with more text after it on the same line. The `\r` of a `\r\n` is none.
+///
+/// A caller that hands the collapsed text to a reader says so with this
+/// count. Not every `\r` is a progress bar: a file with bare-`\r` line ends
+/// loses all its lines but the last, and the reader must know that text is
+/// gone.
+pub fn redraw_count(text: &str) -> usize {
+    text.split('\n')
+        .map(|line| line.trim_end_matches('\r').matches('\r').count())
+        .sum()
+}
+
 /// Consume the remainder of an escape sequence whose introducing ESC has just
 /// been taken from `it`. Iterative (not recursive) so an adversarial
 /// `ESC ] ESC ] …` chain can't grow the stack: a bare ESC cutting an OSC
@@ -164,6 +177,20 @@ mod tests {
             assert_eq!(collapse_cr(input), *expected, "input: {input:?}");
         }
         assert!(matches!(collapse_cr("no cr\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_frames_left_out_are_counted() {
+        for (input, frames) in [
+            ("plain\ntext\n", 0),
+            ("one\r\ntwo\r\n", 0),
+            ("fetch  0%\rfetch 50%\rfetch 100%\ndone\n", 2),
+            ("10%\r20%\r", 1),
+            // A file with bare `\r` line ends: three lines are left out.
+            ("a\rb\rc\rd", 3),
+        ] {
+            assert_eq!(redraw_count(input), frames, "input: {input:?}");
+        }
     }
 
     #[test]

@@ -454,11 +454,16 @@ pub async fn send_response(
     // The fallback is for a markup rejection only. A flood refusal, a timeout
     // or a transport error is not repaired by plain text, and a second call
     // inside a flood window can extend the penalty.
-    for (i, (chunk, html)) in plan_render_chunks(response_text).into_iter().enumerate() {
+    //
+    // A failure after the first chunk names the text that did not go out, so
+    // a queued reply is sent again from that chunk and the chat does not get
+    // the first chunks a second time.
+    let chunks = plan_render_chunks(response_text);
+    for (i, (chunk, html)) in chunks.iter().enumerate() {
         // Only reply to the original message on the first chunk.
         let reply_id = if i == 0 { reply_to } else { None };
         if let Err(e) = client
-            .send_message(chat_id, &html, Some("HTML"), thread_id, reply_id)
+            .send_message(chat_id, html, Some("HTML"), thread_id, reply_id)
             .await
         {
             if !matches!(
@@ -469,18 +474,18 @@ pub async fn send_response(
                     .write()
                     .await
                     .record_error("telegram", &e.to_string());
-                return Err(e);
+                return Err(with_unsent_chunks(e, &chunks, i));
             }
             warn!("HTML send failed for chunk {i}, retrying that chunk as plain text: {e}");
             if let Err(e2) = client
-                .send_message(chat_id, &chunk, None, thread_id, reply_id)
+                .send_message(chat_id, chunk, None, thread_id, reply_id)
                 .await
             {
                 health
                     .write()
                     .await
                     .record_error("telegram", &e2.to_string());
-                return Err(e2);
+                return Err(with_unsent_chunks(e2, &chunks, i));
             }
         }
     }
@@ -564,7 +569,9 @@ struct VoiceFailures {
 
 impl VoiceFailures {
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i64>> {
-        self.told.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.told
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record a failed voice reply. True when this chat has not been told
@@ -654,6 +661,26 @@ pub(crate) fn is_photo_path(path: &std::path::Path) -> bool {
 /// reintroduce the mid-tag split this path exists to eliminate. Any chunk
 /// whose rendering exceeds the wire cap is re-split at half its size and
 /// re-rendered; halving terminates because the budget shrinks every round.
+/// Mark a send failure at chunk `failed` with the markdown source of that
+/// chunk and the ones after it. A failure at the first chunk sent nothing,
+/// so the error stays as it is. The typed send error (a flood wait) stays
+/// readable through the added context.
+fn with_unsent_chunks(
+    error: anyhow::Error,
+    chunks: &[(String, String)],
+    failed: usize,
+) -> anyhow::Error {
+    if failed == 0 {
+        return error;
+    }
+    let remaining = chunks[failed..]
+        .iter()
+        .map(|(source, _)| source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    error.context(crate::channel::channel_trait::PartialSend { remaining })
+}
+
 fn plan_render_chunks(response_text: &str) -> Vec<(String, String)> {
     use crate::constants::{DEFAULT_MESSAGE_CHUNK_SIZE, TELEGRAM_MARKDOWN_CHUNK_SIZE};
 
@@ -697,6 +724,44 @@ mod voice_failure_tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The delivery queue reads two things from a failed chunked send: the
+    /// text that did not go out, and the flood wait. Both must be readable
+    /// from the one error.
+    #[test]
+    fn a_failure_after_the_first_chunk_names_the_unsent_text_and_keeps_its_type() {
+        use crate::channel::channel_trait::PartialSend;
+        let chunks = vec![
+            ("one".to_string(), "<b>one</b>".to_string()),
+            ("two".to_string(), "<b>two</b>".to_string()),
+            ("three".to_string(), "<b>three</b>".to_string()),
+        ];
+        let flood = || {
+            anyhow::Error::new(TelegramSendError::Flood {
+                retry_after_secs: 40,
+                message: "flood".into(),
+            })
+        };
+
+        let error = with_unsent_chunks(flood(), &chunks, 1);
+        assert_eq!(
+            error
+                .downcast_ref::<PartialSend>()
+                .map(|p| p.remaining.as_str()),
+            Some("two\n\nthree")
+        );
+        assert!(matches!(
+            error.downcast_ref::<TelegramSendError>(),
+            Some(TelegramSendError::Flood {
+                retry_after_secs: 40,
+                ..
+            })
+        ));
+
+        // Nothing went out: the whole reply stays queued.
+        let error = with_unsent_chunks(flood(), &chunks, 0);
+        assert!(error.downcast_ref::<PartialSend>().is_none());
+    }
 
     /// A synthesizer whose one provider is a local command.
     fn command_synth(command: &str) -> cortex::media::tts::TtsSynthesizer {

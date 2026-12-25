@@ -81,8 +81,22 @@ const INVALID_KEY_NEEDLES: &[&str] = &[
 ];
 
 /// True when a 400 body says the API key itself is wrong.
+///
+/// Text inside `error.metadata` does not count. A router puts the refusal of
+/// the provider behind it there, and that refusal is about a key the router
+/// holds for that provider, not about the key this request carried.
 pub(super) fn body_indicates_invalid_key(body: &str) -> bool {
-    matches_any(&body.to_ascii_lowercase(), INVALID_KEY_NEEDLES)
+    let own_words = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|mut parsed| {
+            parsed
+                .get_mut("error")?
+                .as_object_mut()?
+                .remove("metadata")?;
+            Some(parsed.to_string())
+        });
+    let text = own_words.as_deref().unwrap_or(body);
+    matches_any(&text.to_ascii_lowercase(), INVALID_KEY_NEEDLES)
 }
 
 const AUTH_PERMANENT_NEEDLES: &[&str] = &[

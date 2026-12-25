@@ -1041,6 +1041,12 @@ async fn execute_command_task(ctx: &TaskExecContext) {
                                 "Task '{task_name}': failed to record exit-code failure: {e}"
                             );
                         }
+                        // This attempt is over for good. A retry that this
+                        // run was must not stay armed, or the command runs
+                        // again and again with no end.
+                        if let Err(e) = db.record_task_failure(task_id, &error_msg).await {
+                            tracing::warn!("Task '{task_name}': failed to record failure: {e}");
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("Task '{task_name}': DB open failed at failure path: {e}")
@@ -1588,6 +1594,11 @@ async fn execute_prompt_task(ctx: &TaskExecContext) {
                         tracing::warn!(
                             "Task '{task_name}': failed to record LLM-init failure: {e2}"
                         );
+                    }
+                    // No client, no turn: a retry that this run was must not
+                    // stay armed.
+                    if let Err(e2) = db.record_task_failure(task_id, error.as_ref()).await {
+                        tracing::warn!("Task '{task_name}': failed to record failure: {e2}");
                     }
                 }
                 Err(e2) => tracing::warn!("Task '{task_name}': DB open failed at LLM-init: {e2}"),
@@ -4523,10 +4534,43 @@ mod retry_wake_gate_tests {
         assert_eq!(row.error, None);
     }
 
+    /// A command ran as a retry and left with a non-zero exit code. That
+    /// path settled the run and left the retry armed, so the scheduler
+    /// started the command again with no end.
+    #[tokio::test]
+    async fn a_command_retry_that_exits_non_zero_does_not_stay_armed() {
+        let _home = HomeGuard::isolated();
+        let db = seeded_db().await;
+        db.set_task_retry(TASK, 1, "request timed out", 0)
+            .await
+            .expect("arm retry");
+        let now = chrono::Utc::now().timestamp();
+        let claimed = db.claim_due_retries(now).await.expect("claim");
+        assert_eq!(claimed.len(), 1);
+
+        let mut command = ctx(claimed[0].run_id, 1);
+        command.prompt_or_command = "exit 3".into();
+        command.pre_run_command = None;
+        execute_command_task(&command).await;
+
+        let row = db.task_run_history(TASK, 1).await.unwrap().remove(0);
+        assert_eq!(row.status, cortex::tasks::RUN_STATUS_FAILED);
+        let task = db.get_task_by_id(TASK).await.unwrap().unwrap();
+        assert_eq!(task.retry_after, None, "the retry is still armed");
+        assert_eq!(task.retry_count, 0);
+        assert_eq!(task.last_error.as_deref(), Some("exit code 3"));
+        assert!(
+            db.claim_due_retries(now + 7 * 86_400)
+                .await
+                .expect("claim")
+                .is_empty(),
+            "the command would run again"
+        );
+    }
+
     #[test]
-    fn the_retry_error_is_not_read_as_transient() {
-        // It quotes the first failure, which is transient by definition. The
-        // whole message must still be final, or the task retries for ever.
+    fn the_retry_error_quotes_the_first_failure_or_says_there_is_none() {
+        // The test above proves that the failure is final for the task.
         let error = retry_skipped_error(Some("request timed out"));
         assert!(error.contains("request timed out"));
         assert!(retry_skipped_error(None).contains("not recorded"));

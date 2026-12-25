@@ -945,7 +945,10 @@ mod stop_scope {
             .filter(|(_, exe)| own_exe.is_some_and(|own| same_file(own, exe)))
             .map(|(pid, _)| *pid);
         let mut pids: Vec<u32> = home_daemon.into_iter().chain(same_binary).collect();
-        pids.retain(|pid| *pid != own_pid && *pid > 1);
+        // A number that is no process ID must never reach `kill`: 0 and a
+        // negative value (a large one after the cast) name a whole group, or
+        // every process of the user.
+        pids.retain(|pid| *pid != own_pid && *pid > 1 && libc::pid_t::try_from(*pid).is_ok());
         pids.sort_unstable();
         pids.dedup();
         pids
@@ -975,6 +978,17 @@ mod stop_scope {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
             return None;
         }
+        // Only "another process holds it" proves a live daemon. Any other
+        // failure says nothing about the lock, and the number in the file
+        // could be any program by now.
+        let refusal = std::io::Error::last_os_error();
+        if refusal.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            tracing::warn!(
+                "uninstall: daemon lock at {} not readable, the daemon is not stopped: {refusal}",
+                pid_file.display()
+            );
+            return None;
+        }
         std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
     }
 
@@ -998,7 +1012,22 @@ mod stop_scope {
     /// The executable file of a running process, when the system tells.
     #[cfg(target_os = "linux")]
     pub(super) fn process_exe(pid: u32) -> Option<PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(without_deleted_mark)
+    }
+
+    /// Linux reports the executable of a process whose file was replaced (an
+    /// update while a window was open) as `<path> (deleted)`. That window is
+    /// still this install, so the mark is removed before the comparison.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn without_deleted_mark(exe: PathBuf) -> PathBuf {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        const MARK: &[u8] = b" (deleted)";
+        match exe.as_os_str().as_bytes().strip_suffix(MARK) {
+            Some(path) => PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())),
+            None => exe,
+        }
     }
 
     /// The executable file of a running process, when the system tells.
@@ -1030,9 +1059,15 @@ mod stop_scope {
     }
 
     fn signal(pid: u32, sig: libc::c_int) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid <= 1 {
+            return false;
+        }
         // SAFETY: `libc::kill` is a pure FFI call; a numeric pid and a signal
         // have no memory preconditions.
-        unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
+        unsafe { libc::kill(pid, sig) == 0 }
     }
 
     /// Ask each process to exit, wait a short time, then kill what is left.
@@ -1107,6 +1142,28 @@ mod stop_scope {
                 processes_to_stop(100, Some(own), &table, Some(101)),
                 vec![101]
             );
+            // A damaged lock file: this number is -1 as a process ID, and a
+            // signal to -1 goes to every process of the user.
+            assert_eq!(
+                processes_to_stop(100, None, &table, Some(u32::MAX)),
+                Vec::<u32>::new()
+            );
+        }
+
+        /// A window that was open across an update runs a file that is gone.
+        /// Linux marks its path; it is still this install.
+        #[test]
+        fn a_window_that_runs_a_replaced_binary_is_this_install() {
+            let own = Path::new("/opt/borg/bin/borg");
+            let old_window = without_deleted_mark(PathBuf::from("/opt/borg/bin/borg (deleted)"));
+            assert_eq!(
+                processes_to_stop(100, Some(own), &[(101, old_window)], None),
+                vec![101]
+            );
+            assert_eq!(
+                without_deleted_mark(PathBuf::from("/usr/bin/borg")),
+                PathBuf::from("/usr/bin/borg")
+            );
         }
 
         /// A PID file with no lock on it is from a daemon that is gone. Its
@@ -1128,6 +1185,13 @@ mod stop_scope {
             assert_eq!(live_daemon_pid(&path), Some(4242));
 
             drop(holder);
+            // A child that another test starts at this moment holds a copy
+            // of the descriptor, and with it the lock, until its exec is
+            // done. Give that a moment to pass.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live_daemon_pid(&path).is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert_eq!(
                 live_daemon_pid(&path),
                 None,

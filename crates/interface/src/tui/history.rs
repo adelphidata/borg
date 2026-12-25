@@ -135,6 +135,17 @@ pub(super) fn sanitize_user_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// One line of shell output. A progress bar redraws its row with `\r`; the
+/// row shows the last frame, as a terminal does, not every frame joined into
+/// one line.
+///
+/// Only for shell output. The text of any other tool is shown whole: the
+/// model reads all of it, and text before a `\r` must not be out of the
+/// person's view.
+fn parse_shell_line(text: &str, fallback_style: Style) -> Line<'static> {
+    parse_ansi_line(cortex::util::ansi::last_redraw(text), fallback_style)
+}
+
 /// Parse a single line of tool output, honoring embedded ANSI escape
 /// sequences (colors / bold / etc.) so output from `cargo`, `git`,
 /// `pytest`, etc. retains its meaning. `fallback_style` is applied to
@@ -145,9 +156,6 @@ pub(super) fn sanitize_user_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// span and logs via `tracing::warn!` per the project error-handling
 /// invariant.
 fn parse_ansi_line(text: &str, fallback_style: Style) -> Line<'static> {
-    // A progress bar redraws its row with `\r`. Show the last frame, as a
-    // terminal does, not every frame joined into one line.
-    let text = cortex::util::ansi::last_redraw(text);
     match text.into_text() {
         Ok(parsed) => {
             // Callers split on `.lines()` so `\n` shouldn't reach us, but
@@ -771,7 +779,7 @@ fn render_shell_result(
         let body_lines: Vec<Line<'static>> = trimmed
             .lines()
             .map(|l| {
-                let parsed = parse_ansi_line(l, dim);
+                let parsed = parse_shell_line(l, dim);
                 line_utils::truncate_line_with_ellipsis(parsed, hard_cap)
             })
             .collect();
@@ -1632,7 +1640,7 @@ fn render_tool_streaming(
         } else {
             theme::dim()
         };
-        let parsed = parse_ansi_line(line_text, style);
+        let parsed = parse_shell_line(line_text, style);
         let truncated = line_utils::truncate_line_with_ellipsis(parsed, hard_cap);
         let prefix = if *is_stderr { "! " } else { "\u{2502} " };
         let mut spans = vec![Span::styled(format!("  {prefix}"), style)];

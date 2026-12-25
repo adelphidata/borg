@@ -2844,6 +2844,15 @@ mod tests {
             Provider::XAi,
         );
         assert_eq!(err.reason(), FailoverReason::Format);
+        // A router relays the refusal of the provider behind it. The key
+        // this request carried is the router's, and it is fine.
+        let err = classify_status(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}","provider_name":"Google"}}}"#,
+            Provider::OpenRouter,
+        );
+        assert_eq!(err.reason(), FailoverReason::Format);
+        assert!(!err.should_rotate_credential());
     }
 
     /// Overflow wordings that name the input length without any of the usual
@@ -2945,6 +2954,15 @@ mod tests {
                 None,
             ),
             ("Please try again in a few minutes. Trace 5512.", None),
+            // A long window is a long wait (held at the one-day ceiling),
+            // not that many seconds.
+            ("Usage limit reached. Resets in 3 days.", Some(24 * 60 * 60)),
+            ("Your plan resets in 1 week", Some(24 * 60 * 60)),
+            ("Limit reached, reset in 1d", Some(24 * 60 * 60)),
+            ("retry after 60", Some(60)),
+            // A number with a word that is no unit of time names no wait.
+            ("Retry after 30 requests have completed.", None),
+            ("Reset in 1 month.", None),
         ] {
             assert_eq!(at(body.to_string()), expected, "{body}");
         }

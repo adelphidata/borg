@@ -599,14 +599,15 @@ impl Database {
     /// task_run row in a single IMMEDIATE transaction and returns the claimed
     /// tasks with their run IDs.
     ///
-    /// A task whose previous run is still live is not claimed. `retry_after`
-    /// stays set until the retry run settles (a success clears it, a failure
-    /// moves or clears it), so it is due again on every tick for as long as
-    /// that run lasts; without this check each tick started the retry once
-    /// more beside the one in flight. Leaving `retry_after` in place also
-    /// keeps the retry armed across a daemon crash: the run it left behind
-    /// stops counting as live (see [`Self::live_run_floor`]) and the retry
-    /// fires again.
+    /// A task whose previous run is still live is not claimed. The claim also
+    /// moves `retry_after` to the moment the new run stops counting as live
+    /// (see [`Self::live_run_floor`]). The runner settles the run row and the
+    /// task row in two writes; with the old time left in place, a tick
+    /// between those writes saw a settled run and a due retry, and started
+    /// the retry a second time. The retry stays armed across a daemon crash:
+    /// the run it left behind stops counting as live at that same moment, and
+    /// the retry fires again. A run that settles first clears or moves the
+    /// time itself.
     ///
     /// A one-shot is `completed` from the moment its scheduled fire is
     /// claimed, so its retry is taken in that status too. Any other status
@@ -664,6 +665,12 @@ impl Database {
                 )
                 .await?;
             let run_id = self.conn.last_insert_rowid();
+            self.conn
+                .execute(
+                    "UPDATE scheduled_tasks SET retry_after = ?1 WHERE id = ?2",
+                    params!(Self::live_run_end(&task, now), task.id.clone()),
+                )
+                .await?;
             claimed.push(ClaimedTask { task, run_id });
         }
 
@@ -772,6 +779,13 @@ impl Database {
     fn live_run_floor(task: &ScheduledTaskRow, now: i64) -> i64 {
         let timeout_secs = (task.timeout_ms / 1000).max(0);
         now - timeout_secs - LIVE_RUN_GRACE_SECS
+    }
+
+    /// First moment a run of `task` started at `started_at` no longer counts
+    /// as live: the other side of [`Self::live_run_floor`].
+    fn live_run_end(task: &ScheduledTaskRow, started_at: i64) -> i64 {
+        let timeout_secs = (task.timeout_ms / 1000).max(0);
+        started_at + timeout_secs + LIVE_RUN_GRACE_SECS + 1
     }
 
     /// Whether `task` has a run still in flight, per [`Self::live_run_floor`].
@@ -2639,10 +2653,20 @@ mod create_options_tests {
             1
         );
 
-        // The run fails again: the next retry is claimed when it is due.
+        // The run fails again. The runner writes the run row first and the
+        // task row second; a tick between the two writes must not see a
+        // settled run beside a retry that is still due.
         db.complete_task_run(first[0].run_id, 10, None, Some("HTTP 503"))
             .await
             .expect("settle");
+        assert!(
+            db.claim_due_retries(now + 61)
+                .await
+                .expect("claim")
+                .is_empty(),
+            "the retry was started again between the runner's two writes"
+        );
+        // The next retry is claimed when it is due.
         db.set_task_retry("flaky", 2, "HTTP 503", now + 120)
             .await
             .expect("re-arm");
@@ -2671,7 +2695,14 @@ mod create_options_tests {
         assert_eq!(db.claim_due_retries(now).await.expect("claim").len(), 1);
 
         let task = db.get_task_by_id("crashed").await.unwrap().unwrap();
-        let abandoned_at = now + task.timeout_ms / 1000 + LIVE_RUN_GRACE_SECS + 1;
+        let abandoned_at = Database::live_run_end(&task, now);
+        assert!(
+            db.claim_due_retries(abandoned_at - 1)
+                .await
+                .expect("claim")
+                .is_empty(),
+            "the run can still be live"
+        );
         assert_eq!(
             db.claim_due_retries(abandoned_at)
                 .await

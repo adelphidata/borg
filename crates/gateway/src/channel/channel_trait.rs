@@ -607,20 +607,62 @@ pub(crate) async fn deliver_reply(
             }
         }
         Err(e) => {
-            tracing::warn!("Failed to send {channel_name} response: {e}");
+            // The whole chain: a partial send puts its own line in front of
+            // the cause.
+            let error = format!("{e:#}");
+            tracing::warn!("Failed to send {channel_name} response: {error}");
             // Mark as failed — drain loop will retry
             if let Some(ref db) = db {
+                keep_unsent_part(db, &delivery_id, &e, &response_context).await;
                 // 30s backs off past a transient channel-API
                 // blip without stalling a user-visible reply.
                 let retry_at = chrono::Utc::now().timestamp() + 30;
-                if let Err(e2) = db
-                    .mark_failed(&delivery_id, &e.to_string(), Some(retry_at))
-                    .await
-                {
+                if let Err(e2) = db.mark_failed(&delivery_id, &error, Some(retry_at)).await {
                     tracing::warn!("Failed to mark delivery {delivery_id} as failed: {e2}");
                 }
             }
         }
+    }
+}
+
+/// Part of a reply reached the chat before a send failed. A channel that
+/// sends a reply in pieces adds this to the error as context. The delivery
+/// queue then keeps only `remaining`, so the next attempt does not repeat the
+/// pieces the chat already has.
+#[derive(Debug)]
+pub struct PartialSend {
+    /// The text that did not go out.
+    pub remaining: String,
+}
+
+impl std::fmt::Display for PartialSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("part of the reply was sent")
+    }
+}
+
+/// After a failed send that carries [`PartialSend`], cut the queued reply
+/// down to the text that did not go out. Any other failure leaves the row
+/// as it is.
+pub(crate) async fn keep_unsent_part(
+    db: &Database,
+    delivery_id: &str,
+    error: &anyhow::Error,
+    response_context: &serde_json::Value,
+) {
+    let Some(partial) = error.downcast_ref::<PartialSend>() else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "text": partial.remaining,
+        "response_context": response_context,
+    })
+    .to_string();
+    if let Err(e) = db.update_delivery_payload(delivery_id, &payload).await {
+        tracing::warn!(
+            "Failed to keep the unsent part of delivery {delivery_id}; \
+             the next attempt sends the whole reply: {e}"
+        );
     }
 }
 

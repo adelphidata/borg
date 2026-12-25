@@ -96,8 +96,12 @@ fn translate_events(
     mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
     cancel: CancellationToken,
 ) -> impl futures::Stream<Item = AgentEventChunk> {
+    // Armed here, not inside the stream: the body of the stream does not run
+    // before its first poll, and a client that leaves before that poll must
+    // still stop the turn.
+    let abandoned = cancel.drop_guard();
     async_stream::stream! {
-        let mut abandoned = Some(cancel.drop_guard());
+        let mut abandoned = Some(abandoned);
         let mut tool_seq: u32 = 0;
         let mut terminated = false;
         while let Some(event) = rx.recv().await {
@@ -237,6 +241,23 @@ mod tests {
         drop(stream);
 
         assert!(cancel.is_cancelled(), "an abandoned turn must be cancelled");
+    }
+
+    /// A client that leaves after the turn started and before it read
+    /// anything: the stream was never polled, and the turn must stop too.
+    #[tokio::test]
+    async fn dropping_the_stream_before_its_first_poll_cancels_the_turn() {
+        let cancel = CancellationToken::new();
+        let dispatcher = AgentDispatcher::with_executor(Arc::new(HangingExecutor {
+            cancel: cancel.clone(),
+            end_with: None,
+        }));
+        let stream = dispatcher.dispatch(admit("hi", "alice")).await;
+        assert!(!cancel.is_cancelled());
+
+        drop(stream);
+
+        assert!(cancel.is_cancelled(), "an unread turn must be cancelled");
     }
 
     /// A turn that reached its own end keeps its token untouched: the same

@@ -3582,6 +3582,99 @@ description = "Script fallback"
         assert!(db.claim_pending_deliveries(20).await.unwrap().is_empty());
     }
 
+    /// A long reply goes out in chunks. The second chunk fails. The queue
+    /// held the whole reply, so the next attempt sent the first chunk to the
+    /// chat a second time. Now the queued row keeps only the unsent part.
+    #[tokio::test]
+    async fn a_reply_that_failed_at_its_second_chunk_is_sent_again_from_that_chunk() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let server = MockServer::start().await;
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+        let channel = telegram_channel(&server);
+        let config = Config::default();
+        let ok = || {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {}
+            }))
+        };
+        // Two paragraphs, each too long to share a Telegram message.
+        let reply = format!(
+            "HEAD {}\n\nTAIL {}",
+            "alpha ".repeat(450),
+            "omega ".repeat(450)
+        );
+
+        // Telegram takes the first chunk and fails on the second.
+        let tail_down = Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .and(body_string_contains("TAIL"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false, "description": "Internal Server Error"
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .and(body_string_contains("HEAD"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+        channel_trait::deliver_reply(
+            &channel,
+            &poll_inbound("4242"),
+            &reply,
+            TelegramChannel::response_context(4242, None, Some(7), false).unwrap(),
+            &config,
+            &health,
+        )
+        .await;
+        drop(tail_down);
+
+        let db = Database::open_with_timeout(Database::GATEWAY_BUSY_TIMEOUT_MS)
+            .await
+            .unwrap();
+        let rows = delivery_rows(&db).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_ne!(rows[0].1, "delivered");
+        let queued: serde_json::Value = serde_json::from_str(&rows[0].2).unwrap();
+        let queued_text = queued["text"].as_str().unwrap();
+        assert!(queued_text.starts_with("TAIL"), "{queued_text}");
+        assert!(!queued_text.contains("HEAD"), "{queued_text}");
+        assert_eq!(queued["response_context"]["chat_id"], 4242);
+
+        // Telegram is back, and the retry time has come.
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+        db.conn()
+            .execute("UPDATE delivery_queue SET next_retry_at = 0", ())
+            .await
+            .unwrap();
+        let due = db.claim_pending_deliveries(20).await.unwrap();
+        assert_eq!(due.len(), 1);
+        redeliver_native(&db, &channel, &due[0], &health).await;
+
+        assert_eq!(delivery_rows(&db).await[0].1, "delivered");
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies.iter().filter(|b| b.contains("HEAD")).count(),
+            1,
+            "the chat got the first chunk a second time"
+        );
+        assert!(bodies.last().unwrap().contains("TAIL"));
+    }
+
     /// A reply on the poll lane that names a file. The marker was sent to the
     /// chat as text. Now it leaves the text, as on the webhook lane, and a
     /// file that cannot be sent becomes a short notice.
@@ -3968,6 +4061,7 @@ async fn redeliver_native(
         Err(e) => {
             let error = format!("{e:#}");
             warn!(delivery_id = %delivery.id, channel = %delivery.channel_name, "redelivery failed: {error}");
+            channel_trait::keep_unsent_part(db, &delivery.id, &e, &reply.response_context).await;
             let next_retry = chrono::Utc::now().timestamp() + redelivery_delay_secs(&e);
             if let Err(db_err) = db.mark_failed(&delivery.id, &error, Some(next_retry)).await {
                 warn!(delivery_id = %delivery.id, "Failed to persist delivery failure status: {db_err}");
