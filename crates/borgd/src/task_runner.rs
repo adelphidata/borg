@@ -4568,6 +4568,33 @@ mod retry_wake_gate_tests {
         );
     }
 
+    /// A prompt retry that cannot get an LLM client. That path settled the
+    /// run and left the retry armed too.
+    #[tokio::test]
+    async fn a_prompt_retry_with_no_llm_client_does_not_stay_armed() {
+        let _home = HomeGuard::isolated();
+        let db = seeded_db().await;
+        db.set_task_retry(TASK, 1, "request timed out", 0)
+            .await
+            .expect("arm retry");
+        let now = chrono::Utc::now().timestamp();
+        let claimed = db.claim_due_retries(now).await.expect("claim");
+        assert_eq!(claimed.len(), 1);
+
+        let mut prompt = ctx(claimed[0].run_id, 1);
+        prompt.pre_run_command = None;
+        prompt.config.llm.provider = Some("no-such-provider".into());
+        execute_prompt_task(&prompt).await;
+
+        let row = db.task_run_history(TASK, 1).await.unwrap().remove(0);
+        assert_eq!(row.status, cortex::tasks::RUN_STATUS_FAILED);
+        let task = db.get_task_by_id(TASK).await.unwrap().unwrap();
+        assert_eq!(task.retry_after, None, "the retry is still armed");
+        assert_eq!(task.retry_count, 0);
+        assert_eq!(task.last_error, row.error);
+        assert!(task.last_error.is_some());
+    }
+
     #[test]
     fn the_retry_error_quotes_the_first_failure_or_says_there_is_none() {
         // The test above proves that the failure is final for the task.

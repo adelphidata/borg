@@ -917,15 +917,23 @@ mod stop_scope {
                 None
             }
         };
-        let own_exe = std::env::current_exe()
-            .ok()
-            .map(|exe| exe.canonicalize().unwrap_or(exe));
+        let own_exe = std::env::current_exe().ok().map(comparable_exe);
         let running: Vec<(u32, PathBuf)> = pids_named("borg")
             .into_iter()
             .filter_map(|pid| Some((pid, process_exe(pid)?)))
             .collect();
         let targets = processes_to_stop(std::process::id(), own_exe.as_deref(), &running, daemon);
         stop(&targets);
+    }
+
+    /// The executable of this process in the form the comparison uses. After
+    /// an update replaced the file this process runs, Linux reports the path
+    /// with a mark; the other windows of this install lose that mark in
+    /// [`process_exe`], so this one must lose it too.
+    fn comparable_exe(exe: PathBuf) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let exe = without_deleted_mark(exe);
+        exe.canonicalize().unwrap_or(exe)
     }
 
     /// The PIDs to stop: `home_daemon`, and each entry of `running` whose

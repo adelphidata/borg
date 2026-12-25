@@ -607,9 +607,14 @@ pub(crate) async fn deliver_reply(
             }
         }
         Err(e) => {
-            // The whole chain: a partial send puts its own line in front of
-            // the cause.
-            let error = format!("{e:#}");
+            // A partial send puts its own line in front of the cause, so
+            // that one is written with its chain. Any other error keeps its
+            // top line only: a lower line can hold a request URL.
+            let error = if e.downcast_ref::<PartialSend>().is_some() {
+                format!("{e:#}")
+            } else {
+                e.to_string()
+            };
             tracing::warn!("Failed to send {channel_name} response: {error}");
             // Mark as failed — drain loop will retry
             if let Some(ref db) = db {

@@ -1171,12 +1171,24 @@ impl Database {
                 stale.push((id, row.get::<String>(1)?));
             }
             let mut updated = 0u64;
+            let now = chrono::Utc::now().timestamp();
             for (run_id, task_id) in &stale {
                 self.conn
                     .execute(
                         "UPDATE scheduled_tasks SET last_error = ?1
              WHERE last_error IS NULL AND id = ?2",
                         params!(error_msg, task_id.as_str()),
+                    )
+                    .await?;
+                // A retry claim holds `retry_after` in the future for as long
+                // as its run can be live (see `claim_due_retries`). This run
+                // is known dead, so the retry is due now, not at the end of
+                // that hold.
+                self.conn
+                    .execute(
+                        "UPDATE scheduled_tasks SET retry_after = ?1
+             WHERE id = ?2 AND retry_after IS NOT NULL AND retry_after > ?1",
+                        params!(now, task_id.as_str()),
                     )
                     .await?;
                 updated += self
@@ -2711,6 +2723,35 @@ mod create_options_tests {
             1,
             "the retry stayed blocked by a run nothing is executing"
         );
+    }
+
+    /// The daemon died in the middle of a retry run and started again. The
+    /// recovery knows that run is dead, so the retry is due at once, not at
+    /// the end of the time the claim held it for.
+    #[tokio::test]
+    async fn a_retry_whose_run_the_recovery_settles_is_due_at_once() {
+        let db = Database::test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        db.create_task_with_options(&spec("restart", now + 3600), &TaskCreateOptions::default())
+            .await
+            .expect("create");
+        db.set_task_retry("restart", 1, "HTTP 503", now - 5)
+            .await
+            .expect("arm retry");
+        assert_eq!(db.claim_due_retries(now).await.expect("claim").len(), 1);
+
+        let recovered = db
+            .recover_stale_runs("Daemon crashed during execution", &Default::default())
+            .await
+            .expect("recover");
+        assert_eq!(recovered, 1);
+
+        let again = db
+            .claim_due_retries(chrono::Utc::now().timestamp() + 1)
+            .await
+            .expect("claim");
+        assert_eq!(again.len(), 1, "the retry waits for a run that is dead");
+        assert_eq!(again[0].task.retry_count, 1);
     }
 
     /// A one-shot is `completed` from the moment its fire is claimed. Its

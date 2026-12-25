@@ -351,33 +351,28 @@ fn unit_millis(unit: &str) -> Option<f64> {
 /// Scan `text` for any of `markers` and parse the duration that follows one
 /// directly. The units are those of [`unit_millis`].
 fn parse_unit_value(text: &str, markers: &[&str]) -> Option<Duration> {
-    for marker in markers {
+    markers.iter().find_map(|marker| {
         // Every occurrence: the first may be prose and a later one the hint.
-        let Some(after) = text
-            .match_indices(marker)
-            .find_map(|(start, _)| number_after_marker(&text[start + marker.len()..]))
-        else {
-            continue;
-        };
-        let mut num = String::new();
-        for ch in after.chars() {
-            if ch.is_ascii_digit() || ch == '.' {
-                num.push(ch);
-            } else {
-                break;
-            }
-        }
-        let Ok(n) = num.parse::<f64>() else {
-            continue;
-        };
-        let tail = after[num.len()..].trim_start();
-        let unit_len = tail
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(tail.len());
-        let Some(mult_ms) = unit_millis(&tail[..unit_len]) else {
-            continue;
-        };
-        return Some(Duration::from_millis((n * mult_ms) as u64));
-    }
-    None
+        text.match_indices(marker)
+            .find_map(|(start, _)| duration_at(number_after_marker(&text[start + marker.len()..])?))
+    })
+}
+
+/// The duration at the start of `text`, which begins with a digit: a number
+/// and the unit word after it, if one is there.
+fn duration_at(text: &str) -> Option<Duration> {
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    // "retry after 60." ends a sentence: the dot is not part of the number.
+    let num = text[..digits].trim_end_matches('.');
+    let n = num.parse::<f64>().ok()?;
+    // The unit is on the same line. A word on the next line ("Request ID")
+    // is other text, and the number stands alone, in seconds.
+    let tail = text[num.len()..].trim_start_matches([' ', '\t']);
+    let unit_len = tail
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(tail.len());
+    let mult_ms = unit_millis(&tail[..unit_len])?;
+    Some(Duration::from_millis((n * mult_ms) as u64))
 }

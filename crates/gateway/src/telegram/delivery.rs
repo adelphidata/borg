@@ -651,16 +651,6 @@ pub(crate) fn is_photo_path(path: &std::path::Path) -> bool {
     )
 }
 
-/// Plan the outbound chunks for a markdown response: fence-aware markdown
-/// chunks paired with their rendered HTML.
-///
-/// The markdown budget leaves headroom for HTML expansion, but entity
-/// escaping is up to 5× (`&` → `&amp;`), so escape-heavy content (code
-/// fences full of `<`/`&`) can still render past Telegram's 4096-char cap —
-/// and `send_message`'s safety-net splitter is markup-blind, which would
-/// reintroduce the mid-tag split this path exists to eliminate. Any chunk
-/// whose rendering exceeds the wire cap is re-split at half its size and
-/// re-rendered; halving terminates because the budget shrinks every round.
 /// Mark a send failure at chunk `failed` with the markdown source of that
 /// chunk and the ones after it. A failure at the first chunk sent nothing,
 /// so the error stays as it is. The typed send error (a flood wait) stays
@@ -681,6 +671,16 @@ fn with_unsent_chunks(
     error.context(crate::channel::channel_trait::PartialSend { remaining })
 }
 
+/// Plan the outbound chunks for a markdown response: fence-aware markdown
+/// chunks paired with their rendered HTML.
+///
+/// The markdown budget leaves headroom for HTML expansion, but entity
+/// escaping is up to 5× (`&` → `&amp;`), so escape-heavy content (code
+/// fences full of `<`/`&`) can still render past Telegram's 4096-char cap —
+/// and `send_message`'s safety-net splitter is markup-blind, which would
+/// reintroduce the mid-tag split this path exists to eliminate. Any chunk
+/// whose rendering exceeds the wire cap is re-split at half its size and
+/// re-rendered; halving terminates because the budget shrinks every round.
 fn plan_render_chunks(response_text: &str) -> Vec<(String, String)> {
     use crate::constants::{DEFAULT_MESSAGE_CHUNK_SIZE, TELEGRAM_MARKDOWN_CHUNK_SIZE};
 

@@ -870,6 +870,12 @@ mod tests {
 
     #[test]
     fn wraps_long_added_line_at_width() {
+        // The rows are found by the palette's add-line background. A sibling
+        // test that swaps the process-global palette between the render and
+        // the filter makes every row miss. Hold the shared lock.
+        let _lock = crate::tui::themes::active::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // 200-char identifier on a single +line; at width 80 it must wrap.
         let big = "x".repeat(200);
         let patch = format!("*** Begin Patch\n*** Add File: foo.txt\n+{big}\n*** End Patch");

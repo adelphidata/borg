@@ -2960,6 +2960,13 @@ mod tests {
             ("Your plan resets in 1 week", Some(24 * 60 * 60)),
             ("Limit reached, reset in 1d", Some(24 * 60 * 60)),
             ("retry after 60", Some(60)),
+            // A number that ends a sentence or a line stands alone.
+            ("Retry after 60. Contact support.", Some(60)),
+            ("try again in 20\nRequest ID 991", Some(20)),
+            ("Please retry in 6m0s", Some(360)),
+            ("retry after 1.5 seconds", Some(1)),
+            // The first hit of a marker has no unit of time; a later one has.
+            ("retry after 3 attempts fail, retry after 45s", Some(45)),
             // A number with a word that is no unit of time names no wait.
             ("Retry after 30 requests have completed.", None),
             ("Reset in 1 month.", None),
