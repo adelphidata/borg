@@ -561,7 +561,7 @@ pub(super) async fn pause_goal_on_interrupt(
         let Some(session_id) = resolve_goal_session_id(&db, &session_id_req).await? else {
             return anyhow::Ok(None);
         };
-        db.pause_active_goal(&session_id).await
+        db.pause_active_goal(&session_id, None).await
     }
     .await
     .map_err(map_internal("pause_goal"))?;

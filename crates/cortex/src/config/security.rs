@@ -380,6 +380,23 @@ pub fn default_blocked_paths() -> Vec<String> {
         .collect()
 }
 
+impl SecurityConfig {
+    /// Put the agent CLI login files back into `blocked_paths` when a stored
+    /// list lacks them.
+    ///
+    /// A stored `security.blocked_paths` replaces the default list whole, so
+    /// a list saved before these entries existed would leave another agent's
+    /// login token readable and nobody chose that. They are therefore part of
+    /// every effective list; `allowed_paths` is the way to lift one.
+    pub fn keep_agent_login_files_blocked(&mut self) {
+        for file in sandbox::constants::AGENT_CLI_LOGIN_FILES {
+            if !self.blocked_paths.iter().any(|entry| entry == file) {
+                self.blocked_paths.push((*file).to_string());
+            }
+        }
+    }
+}
+
 /// Why a process was not started while `security.host_commands` is off.
 pub const HOST_COMMANDS_OFF: &str =
     "running commands is turned off on this Borg (security.host_commands)";
@@ -516,7 +533,7 @@ mod tests {
         );
         assert_eq!(cfg.verifier, VerifierKind::Tofu);
         assert_eq!(cfg.kek_backend, KekBackend::Auto);
-        assert_eq!(cfg.blocked_paths.len(), 16);
+        assert_eq!(cfg.blocked_paths.len(), 18);
         // Every credential home directory is a manifest-level block, so the
         // tool layer and the host audit cannot drift apart.
         for dir in sandbox::constants::CREDENTIAL_HOME_PATHS {
@@ -533,6 +550,10 @@ mod tests {
         assert!(cfg.blocked_paths.contains(&".kube".to_string()));
         assert!(cfg.blocked_paths.contains(&".docker".to_string()));
         assert!(cfg.blocked_paths.contains(&".azure".to_string()));
+        assert!(cfg.blocked_paths.contains(&".codex/auth.json".to_string()));
+        assert!(cfg
+            .blocked_paths
+            .contains(&".claude/.credentials.json".to_string()));
         assert!(cfg.blocked_paths.contains(&".env".to_string()));
         assert!(cfg.blocked_paths.contains(&".envrc".to_string()));
         assert!(cfg.blocked_paths.contains(&"credentials".to_string()));
@@ -553,6 +574,32 @@ mod tests {
         assert!(!cfg.secret_detection);
         assert!(!cfg.host_audit);
         assert_eq!(cfg.blocked_paths, vec![".ssh", ".env"]);
+    }
+
+    /// A list stored before the agent CLI login files became defaults must
+    /// not leave them readable, and must not lose its own entries or order.
+    #[test]
+    fn a_stored_blocked_list_still_blocks_agent_cli_login_files() {
+        let stored = r#"[".ssh", "my-secrets"]"#;
+        let cfg = crate::config::Config::from_setting_rows([(
+            "security.blocked_paths".to_string(),
+            stored.to_string(),
+        )]);
+        assert_eq!(
+            cfg.security.blocked_paths,
+            [
+                ".ssh",
+                "my-secrets",
+                ".codex/auth.json",
+                ".claude/.credentials.json"
+            ]
+        );
+
+        // A list that already names them is left as stored.
+        let mut cfg = SecurityConfig::default();
+        let before = cfg.blocked_paths.clone();
+        cfg.keep_agent_login_files_blocked();
+        assert_eq!(cfg.blocked_paths, before);
     }
 
     #[test]

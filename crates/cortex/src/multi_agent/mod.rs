@@ -1223,8 +1223,17 @@ impl AgentControl {
         timeout_secs: u64,
     ) -> Result<SubAgentCompletion> {
         let timeout = tokio::time::Duration::from_secs(self.effective_wait_timeout(timeout_secs));
-        let deadline = tokio::time::Instant::now() + timeout;
+        self.wait_for_agent_until(agent_id, tokio::time::Instant::now() + timeout)
+            .await
+    }
 
+    /// [`Self::wait_for_agent`] against a deadline the caller owns, so a batch
+    /// can hold all its children to one budget.
+    async fn wait_for_agent_until(
+        &mut self,
+        agent_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<SubAgentCompletion> {
         // A completion buffered by an earlier wait on another child comes
         // first. Its handle is already terminal, so the early return below
         // would answer too — and leave this copy for `drain_completions` to
@@ -1279,27 +1288,35 @@ impl AgentControl {
 
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            // With the budget spent (a batch sibling used it), a result that
+            // has already arrived still counts: take what is queued, wait for
+            // nothing more.
+            let received = if remaining.is_zero() {
+                match self.completion_rx.try_recv() {
+                    Ok(completion) => Some(completion),
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        bail!("Completion channel closed")
+                    }
+                }
+            } else {
+                match tokio::time::timeout(remaining, self.completion_rx.recv()).await {
+                    Ok(Some(completion)) => Some(completion),
+                    Ok(None) => bail!("Completion channel closed"),
+                    Err(_) => None,
+                }
+            };
+            let Some(completion) = received else {
                 self.cancel_timed_out_child(agent_id).await;
                 bail!("Timeout waiting for agent '{agent_id}' (cancellation requested)");
+            };
+            let completed_id = completion.agent_id.clone();
+            self.record_completion(&completion);
+            if completed_id == agent_id {
+                return Ok(completion);
             }
-
-            match tokio::time::timeout(remaining, self.completion_rx.recv()).await {
-                Ok(Some(completion)) => {
-                    let completed_id = completion.agent_id.clone();
-                    self.record_completion(&completion);
-                    if completed_id == agent_id {
-                        return Ok(completion);
-                    }
-                    // Not the one we want — buffer it for later retrieval
-                    self.completion_buffer.push(completion);
-                }
-                Ok(None) => bail!("Completion channel closed"),
-                Err(_) => {
-                    self.cancel_timed_out_child(agent_id).await;
-                    bail!("Timeout waiting for agent '{agent_id}' (cancellation requested)");
-                }
-            }
+            // Not the one we want — buffer it for later retrieval
+            self.completion_buffer.push(completion);
         }
     }
 
@@ -1561,20 +1578,60 @@ impl AgentControl {
             }
         }
 
-        // `wait_for_agent` drains completions from the shared channel and
-        // buffers out-of-order arrivals so iterating in spawn-order is correct.
+        self.collect_batch(agent_ids, timeout_secs).await
+    }
+
+    /// Wait for every spawned child of a batch and return one row per slot,
+    /// in spawn order.
+    ///
+    /// The children ran in parallel, so they share one deadline: a wedged
+    /// child does not buy each sibling after it a fresh timeout. One child
+    /// that times out must not cost the batch the answers its siblings
+    /// produced, so a failed wait fills that child's slot and the collection
+    /// goes on.
+    async fn collect_batch(
+        &mut self,
+        agent_ids: Vec<std::result::Result<String, SubAgentCompletion>>,
+        timeout_secs: u64,
+    ) -> Result<Vec<SubAgentCompletion>> {
+        let timeout = tokio::time::Duration::from_secs(self.effective_wait_timeout(timeout_secs));
+        let deadline = tokio::time::Instant::now() + timeout;
+        // The wait drains completions from the shared channel and buffers
+        // out-of-order arrivals, so iterating in spawn order is correct.
         let mut completions: Vec<SubAgentCompletion> = Vec::with_capacity(agent_ids.len());
         for entry in agent_ids {
-            match entry {
-                Ok(agent_id) => {
-                    let completion = self.wait_for_agent(&agent_id, timeout_secs).await?;
-                    completions.push(completion);
-                }
-                Err(err_completion) => completions.push(err_completion),
-            }
+            let completion = match entry {
+                Ok(agent_id) => match self.wait_for_agent_until(&agent_id, deadline).await {
+                    Ok(completion) => completion,
+                    Err(e) => self.wait_failure_completion(&agent_id, &e),
+                },
+                Err(err_completion) => err_completion,
+            };
+            completions.push(completion);
         }
 
         Ok(completions)
+    }
+
+    /// The row a batch reports for a child whose wait failed (timed out, or
+    /// its completion never arrived).
+    fn wait_failure_completion(&self, agent_id: &str, err: &anyhow::Error) -> SubAgentCompletion {
+        tracing::warn!(agent_id, error = %format!("{err:#}"), "batch child wait failed");
+        let nickname = self
+            .agents
+            .get(agent_id)
+            .map(|h| h.info.nickname.clone())
+            .unwrap_or_else(|| agent_id.to_string());
+        SubAgentCompletion {
+            agent_id: agent_id.to_string(),
+            nickname,
+            status: SubAgentStatus::Errored {
+                error: format!("{err:#}"),
+            },
+            final_response: None,
+            files_written: Vec::new(),
+            undelivered_input: Vec::new(),
+        }
     }
 
     /// Returns true if no sub-agents have been spawned.
@@ -1806,6 +1863,96 @@ mod agents_feature_tests {
         assert!(
             !c.get_status("wedged").unwrap().status.is_terminal(),
             "child must still be running"
+        );
+    }
+
+    fn batch_completion(agent_id: &str, result: &str) -> SubAgentCompletion {
+        SubAgentCompletion {
+            agent_id: agent_id.to_string(),
+            nickname: agent_id.to_string(),
+            status: SubAgentStatus::Completed {
+                result: result.to_string(),
+            },
+            final_response: Some(result.to_string()),
+            files_written: Vec::new(),
+            undelivered_input: Vec::new(),
+        }
+    }
+
+    /// One wedged child must cost the batch only its own slot: the sibling
+    /// that answered keeps its result, the row order follows the spawn order,
+    /// and the wedged child is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_keeps_sibling_results_when_one_child_times_out() {
+        let mut c = ctrl_with_min_wait(30);
+        let wedged = c.insert_mock_handle("wedged", "atlas");
+        let _done = c.insert_mock_handle("done", "blake");
+        let _late = c.insert_mock_handle("late", "casey");
+        let tx = c.test_completion_tx();
+        tx.send(batch_completion("done", "the answer"))
+            .await
+            .expect("send");
+        // `late` answers after the first wait started but inside the budget.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = tx.send(batch_completion("late", "late answer")).await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let rows = c
+            .collect_batch(
+                vec![
+                    Ok("wedged".to_string()),
+                    Ok("done".to_string()),
+                    Ok("late".to_string()),
+                ],
+                30,
+            )
+            .await
+            .expect("a child timeout must not fail the batch");
+
+        let ids: Vec<&str> = rows.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, ["wedged", "done", "late"], "rows follow spawn order");
+        match &rows[0].status {
+            SubAgentStatus::Errored { error } => {
+                assert!(error.contains("Timeout"), "unexpected error: {error}")
+            }
+            other => panic!("the wedged child must report an error, got {other:?}"),
+        }
+        assert_eq!(rows[0].nickname, "atlas");
+        assert_eq!(rows[1].final_response.as_deref(), Some("the answer"));
+        assert_eq!(rows[2].final_response.as_deref(), Some("late answer"));
+        assert!(wedged.is_cancelled(), "the wedged child must be cancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(35),
+            "the batch shares one deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A second wedged child gets no fresh timeout after the first used the
+    /// batch budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_holds_all_children_to_one_deadline() {
+        let mut c = ctrl_with_min_wait(30);
+        let first = c.insert_mock_handle("w1", "atlas");
+        let second = c.insert_mock_handle("w2", "blake");
+
+        let started = tokio::time::Instant::now();
+        let rows = c
+            .collect_batch(vec![Ok("w1".to_string()), Ok("w2".to_string())], 30)
+            .await
+            .expect("batch");
+
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(
+            |r| matches!(&r.status, SubAgentStatus::Errored { error } if error.contains("Timeout"))
+        ));
+        assert!(first.is_cancelled() && second.is_cancelled());
+        assert!(
+            started.elapsed() < Duration::from_secs(35),
+            "two wedged children must not take two timeouts, took {:?}",
+            started.elapsed()
         );
     }
 

@@ -370,11 +370,20 @@ message ReloadResponse {
   uint32 skills_user = 7;
   uint32 skills_user_unavailable = 8;
   uint32 skills_disabled = 9;
+  // User skills found on disk and not loaded. Empty when target=MCP.
+  repeated SkillReloadFailure skills_failures = 10;
 }
 
 message McpReloadFailure {
   string server = 1;
   string error = 2;
+}
+
+message SkillReloadFailure {
+  // The skill's directory.
+  string path = 1;
+  // Why it was not loaded.
+  string reason = 2;
 }
 
 message BrowserManageRequest {

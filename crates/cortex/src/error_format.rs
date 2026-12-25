@@ -43,6 +43,10 @@ pub enum ErrorCategory {
     /// The provider refused the request on content grounds. Retrying the
     /// same request gets the same verdict.
     ContentPolicy,
+    /// The provider or its edge refused the request because of the region or
+    /// network it came from. The key is fine; another network or provider is
+    /// the way out.
+    AccessBlocked,
     /// Unclassified error.
     Unknown,
 }
@@ -60,6 +64,7 @@ impl fmt::Display for ErrorCategory {
             Self::ImageUnsupported => write!(f, "image_unsupported"),
             Self::MalformedToolCall => write!(f, "malformed_tool_call"),
             Self::ContentPolicy => write!(f, "content_policy"),
+            Self::AccessBlocked => write!(f, "access_blocked"),
             Self::Unknown => write!(f, "unknown"),
         }
     }
@@ -84,6 +89,7 @@ impl std::str::FromStr for ErrorCategory {
             "image_unsupported" => Self::ImageUnsupported,
             "malformed_tool_call" => Self::MalformedToolCall,
             "content_policy" => Self::ContentPolicy,
+            "access_blocked" => Self::AccessBlocked,
             "unknown" => Self::Unknown,
             _ => return Err(()),
         })
@@ -140,6 +146,9 @@ pub fn classify_error(raw: &str) -> ErrorCategory {
         // the way out, not a truncated provider blob.
         Some(FailoverReason::MalformedToolCall) => ErrorCategory::MalformedToolCall,
         Some(FailoverReason::ContentPolicy) => ErrorCategory::ContentPolicy,
+        // Not `Auth`: the advice there is "check your API key", and the key
+        // is the one thing that is not wrong here.
+        Some(FailoverReason::AccessBlocked) => ErrorCategory::AccessBlocked,
         Some(FailoverReason::ModelNotFound)
         | Some(FailoverReason::Format)
         | Some(FailoverReason::Unknown)
@@ -271,6 +280,15 @@ pub fn format_friendly_error(raw: &str) -> String {
                 .to_string()
         }
 
+        ErrorCategory::AccessBlocked => {
+            let who = extract_provider_name(raw).unwrap_or("The AI provider");
+            format!(
+                "{who} does not accept requests from this network or region. Your API key \
+                 is not the cause. Use another network, or switch to a provider that \
+                 serves your region."
+            )
+        }
+
         // Borg's own refusals ("nothing to resume", "another turn is
         // running") are already written for the user. The generic prefix
         // would call them unexpected, which they are not.
@@ -334,6 +352,11 @@ const ACTION_HINTS: &[ActionHint] = &[
         category: ErrorCategory::Billing,
         context: ErrorContext::Tui,
         hint: "Check billing or switch providers in /model or /settings.",
+    },
+    ActionHint {
+        category: ErrorCategory::AccessBlocked,
+        context: ErrorContext::Tui,
+        hint: "Use /model to pick another provider.",
     },
 ];
 
@@ -486,6 +509,34 @@ mod tests {
             .parse()
             .expect("token must parse back");
         assert_eq!(parsed, ErrorCategory::ImageUnsupported);
+    }
+
+    /// A region or edge refusal rides on a 403. The message must not send the
+    /// person to their API key, which is the one thing that is not wrong.
+    #[test]
+    fn a_region_refusal_names_the_network_not_the_key() {
+        for raw in [
+            "openai returned 403 Forbidden (access blocked: the provider does not serve \
+             requests from this region; the API key is not the cause): {\"error\":{}}",
+            // A raw body that reached the formatter without a status arm.
+            "{\"error\":{\"code\":\"unsupported_country_region_territory\",\"message\":\"Country, region, or territory not supported\"}} (status 403)",
+        ] {
+            assert_eq!(classify_error(raw), ErrorCategory::AccessBlocked, "{raw}");
+            let text = format_error_with_context(raw, ErrorContext::Tui);
+            assert!(text.contains("network or region"), "{text}");
+            assert!(text.contains("/model"), "{text}");
+            assert!(!text.contains("invalid or expired"), "{text}");
+            assert!(!text.contains('{'), "no provider blob: {text}");
+        }
+        assert!(format_friendly_error(
+            "openai returned 403 Forbidden (access blocked: region): {}"
+        )
+        .starts_with("OpenAI does not accept"));
+        // The token is stored by the compaction latch and read back.
+        assert_eq!(
+            ErrorCategory::AccessBlocked.to_string().parse(),
+            Ok(ErrorCategory::AccessBlocked)
+        );
     }
 
     /// A rejected tool call is replayed by every retry, so the message has to

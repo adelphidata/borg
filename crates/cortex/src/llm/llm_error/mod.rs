@@ -12,9 +12,11 @@ use classify::{
     body_indicates_billing_exhaustion, body_indicates_cloudflare_block,
     body_indicates_content_policy, body_indicates_context_overflow,
     body_indicates_expired_credential, body_indicates_gateway_policy_refusal,
-    body_indicates_image_unsupported, body_indicates_malformed_tool_call,
-    body_indicates_model_not_found, body_indicates_no_allowed_providers,
-    body_indicates_server_injected_param, body_indicates_slow_down, body_mentions_model,
+    body_indicates_image_unsupported, body_indicates_invalid_key,
+    body_indicates_malformed_tool_call, body_indicates_model_not_found,
+    body_indicates_no_allowed_providers, body_indicates_region_refusal,
+    body_indicates_server_injected_param, body_indicates_slow_down,
+    body_indicates_unprocessable_overflow, body_mentions_model,
 };
 
 pub use classify::{affordable_max_tokens, classify_402, classify_error_text};
@@ -59,6 +61,13 @@ pub enum FailoverReason {
     /// retry, backoff, or key rotation can change it. A different provider
     /// may still answer, so the fallback chain gets its turn.
     ContentPolicy,
+    /// The provider, or the edge in front of it, refused the request because
+    /// of where it came from: a region or territory the provider does not
+    /// serve, or a network its edge blocks. The key was not the reason, so
+    /// the credential stays in the pool. A retry gets the same answer; a
+    /// provider that serves this region may still answer, so the fallback
+    /// chain gets its turn.
+    AccessBlocked,
     /// Too many requests (429).
     RateLimit,
     /// Server overloaded or unavailable (500/502/503/504).
@@ -114,6 +123,7 @@ impl fmt::Display for FailoverReason {
             Self::Billing => write!(f, "billing"),
             Self::OutputCapUnaffordable => write!(f, "output_cap_unaffordable"),
             Self::ContentPolicy => write!(f, "content_policy"),
+            Self::AccessBlocked => write!(f, "access_blocked"),
             Self::RateLimit => write!(f, "rate_limit"),
             Self::Overloaded => write!(f, "overloaded"),
             Self::Timeout => write!(f, "timeout"),
@@ -301,6 +311,9 @@ impl LlmError {
                 // The refusal is about the content; the same request gets
                 // the same verdict.
                 | FailoverReason::ContentPolicy
+                // The refusal is about where the request came from, and that
+                // does not change between two attempts.
+                | FailoverReason::AccessBlocked
         )
     }
 }
@@ -378,6 +391,7 @@ pub(crate) fn classify_stream_error_frame(data: &str, provider: &str) -> LlmErro
     match reason {
         FailoverReason::Auth
         | FailoverReason::AuthPermanent
+        | FailoverReason::AccessBlocked
         | FailoverReason::Billing
         | FailoverReason::ModelNotFound
         | FailoverReason::PayloadTooLarge
@@ -549,21 +563,42 @@ pub(crate) fn classify_status(
             reason: FailoverReason::ContentPolicy,
             status: Some(status.as_u16()),
         },
-        403 if body_indicates_cloudflare_block(body) => {
-            // A Cloudflare edge block (restricted region, flagged VPN/proxy, or
-            // a WAF rule) is not a credential problem — rotating keys or trying
-            // the next provider over the same blocked egress won't recover it.
-            // Surface an actionable network/region hint and keep the existing
-            // 403 handling (`AuthPermanent`: no rotate, no fallback, fast-fail)
-            // so the user acts on the real cause instead of burning retries.
-            LlmError::Fatal {
-                source: anyhow::anyhow!(
-                    "{provider} returned 403 (request blocked by Cloudflare — usually a restricted region or a flagged VPN/proxy; try a different network or region): {safe}"
-                ),
-                reason: FailoverReason::AuthPermanent,
-                status: Some(status.as_u16()),
-            }
-        }
+        // The provider answered, accepted the key, and refused the request by
+        // region or territory. Gemini sends this as a 400. Ahead of the edge
+        // check so a body that names both reads as the provider's own verdict.
+        400 | 403 if body_indicates_region_refusal(body) => LlmError::Fatal {
+            source: anyhow::anyhow!(
+                "{provider} returned {status} (access blocked: the provider does not serve \
+                 requests from this region; the API key is not the cause): {safe}"
+            ),
+            reason: FailoverReason::AccessBlocked,
+            status: Some(status.as_u16()),
+        },
+        // A Cloudflare edge block (restricted region, flagged VPN/proxy, or a
+        // WAF rule) is not a credential problem: the request never reached
+        // the provider, so the key is neither proven bad nor retired. A
+        // provider behind a different edge may still answer.
+        403 if body_indicates_cloudflare_block(body) => LlmError::Fatal {
+            source: anyhow::anyhow!(
+                "{provider} returned 403 (access blocked: request blocked by Cloudflare — \
+                 usually a restricted region or a flagged VPN/proxy; try a different network \
+                 or region): {safe}"
+            ),
+            reason: FailoverReason::AccessBlocked,
+            status: Some(status.as_u16()),
+        },
+        // A proxy that throttles with a 403 and names when the window opens
+        // again ("reset after 2m"). The key is fine and the window reopens,
+        // so this is the 429 case under another status: retiring the
+        // credential would lose a key that works again in minutes.
+        403 if retry_after.is_some() => LlmError::Retryable {
+            source: anyhow::anyhow!(
+                "{provider} returned 403 (rate limited: the response names a reset window): {safe}"
+            ),
+            retry_after,
+            reason: FailoverReason::RateLimit,
+            status: Some(status.as_u16()),
+        },
         403 => LlmError::Fatal {
             source: anyhow::anyhow!("{provider} returned 403 (auth permanent): {safe}"),
             reason: FailoverReason::AuthPermanent,
@@ -614,11 +649,14 @@ pub(crate) fn classify_status(
             reason: FailoverReason::ImageUnsupported,
             status: Some(status.as_u16()),
         },
+        // The account's own routing rules leave no upstream for this model.
+        // The key is valid and a sibling slot with another model can serve,
+        // so this is a model the slot cannot reach, not a denied account.
         404 if body_indicates_no_allowed_providers(body) => LlmError::Fatal {
             source: anyhow::anyhow!(
                 "{provider} returned 404 (no allowed providers for model — check account provider preferences at https://openrouter.ai/settings/preferences): {safe}"
             ),
-            reason: FailoverReason::AuthPermanent,
+            reason: FailoverReason::ModelNotFound,
             status: Some(status.as_u16()),
         },
         404 if body_mentions_model(body) => LlmError::Fatal {
@@ -660,6 +698,24 @@ pub(crate) fn classify_status(
         400 if body_indicates_context_overflow(body) => LlmError::Fatal {
             source: anyhow::anyhow!("{provider} returned 400 (context overflow): {safe}"),
             reason: FailoverReason::ContextOverflow,
+            status: Some(status.as_u16()),
+        },
+        // A router that answers every validation error with 422 also sends
+        // an over-long input that way. Compaction is the way out, as for the
+        // 400 above; its other 422s stay with the catch-all.
+        422 if body_indicates_unprocessable_overflow(body) => LlmError::Fatal {
+            source: anyhow::anyhow!("{provider} returned 422 (context overflow): {safe}"),
+            reason: FailoverReason::ContextOverflow,
+            status: Some(status.as_u16()),
+        },
+        // A wrong key sent back as a bad request. The same verdict as a 401:
+        // the pool retires the key and the next one gets its turn. As
+        // `Format` the key would stay and fail every later request too.
+        400 if body_indicates_invalid_key(body) => LlmError::Fatal {
+            source: anyhow::anyhow!(
+                "{provider} returned 400 (auth error: the API key is not valid): {safe}"
+            ),
+            reason: FailoverReason::Auth,
             status: Some(status.as_u16()),
         },
         400 => LlmError::Fatal {
@@ -1191,30 +1247,90 @@ mod tests {
         assert_eq!(err.reason(), FailoverReason::AuthPermanent);
     }
 
+    /// A 403 from the edge in front of the provider, or from the provider's
+    /// own region rule, says nothing about the key. The key must stay in the
+    /// pool, the turn must not retry, and another provider must get its turn.
     #[test]
-    fn classify_403_cloudflare_block_is_actionable_region_hint() {
-        // Cloudflare interstitial HTML returned with a 403 when the egress IP is
-        // blocked. Must surface a network/region hint rather than the opaque
-        // "auth permanent" message, while keeping AuthPermanent semantics so the
-        // agent fast-fails instead of rotating keys over the same blocked egress.
-        let body =
-            "<html><head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked<br>Cloudflare Ray ID: 8a1b2c3d</body></html>";
-        let err = classify_status(reqwest::StatusCode::FORBIDDEN, body, Provider::OpenRouter);
-        assert!(!err.is_retryable());
-        assert_eq!(err.reason(), FailoverReason::AuthPermanent);
-        assert!(
-            !err.should_rotate_credential(),
-            "a Cloudflare block must not rotate credentials"
-        );
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("Cloudflare"),
-            "expected Cloudflare attribution, got: {rendered}"
-        );
-        assert!(
-            rendered.contains("restricted region") || rendered.contains("VPN/proxy"),
-            "expected actionable region/network hint, got: {rendered}"
-        );
+    fn a_refusal_by_region_or_edge_is_not_about_the_key() {
+        let cases = [
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                Provider::OpenRouter,
+                "<html><head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked<br>Cloudflare Ray ID: 8a1b2c3d</body></html>",
+                "Cloudflare",
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                Provider::OpenAi,
+                r#"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported","param":null,"type":"request_forbidden"}}"#,
+                "region",
+            ),
+            (
+                reqwest::StatusCode::FORBIDDEN,
+                Provider::OpenRouter,
+                r#"{"error":{"message":"This model is not available in your country.","code":403}}"#,
+                "region",
+            ),
+            (
+                reqwest::StatusCode::BAD_REQUEST,
+                Provider::Gemini,
+                r#"{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#,
+                "region",
+            ),
+        ];
+        for (status, provider, body, names) in cases {
+            let err = classify_status(status, body, provider);
+            assert_eq!(err.reason(), FailoverReason::AccessBlocked, "{body}");
+            assert!(!err.is_retryable(), "{body}");
+            assert!(err.is_fast_fail(), "{body}");
+            assert!(err.should_fallback(), "{body}");
+            assert!(!err.should_rotate_credential(), "{body}");
+            let rendered = err.to_string();
+            assert!(rendered.contains(names), "{rendered}");
+            // The text path sees "403" in the same string. It must not read
+            // that as a denied key.
+            assert_eq!(
+                classify_error_text(&rendered),
+                Some(FailoverReason::AccessBlocked),
+                "{rendered}"
+            );
+        }
+    }
+
+    /// The other side of the rule above: a 403 with no region wording, also
+    /// one that passed through Cloudflare, is still a denied account.
+    #[test]
+    fn a_plain_403_is_still_a_denied_account() {
+        for body in [
+            "forbidden",
+            r#"{"error":{"message":"Your account has been blocked.","type":"permission_error"},"cf-ray":"8a1b2c3d","server":"cloudflare"}"#,
+            // "retry after" with no wait behind it, and a number that belongs
+            // to something else.
+            r#"{"error":{"message":"Forbidden. Retry after you update your billing details (request 81234)."}}"#,
+        ] {
+            let err = classify_status(reqwest::StatusCode::FORBIDDEN, body, Provider::OpenAi);
+            assert_eq!(err.reason(), FailoverReason::AuthPermanent, "{body}");
+            assert!(!err.is_retryable(), "{body}");
+        }
+    }
+
+    /// A proxy that throttles with a 403 and says when the window opens
+    /// again. The same key works after the wait, so it is a rate limit.
+    #[test]
+    fn a_403_that_names_its_reset_window_is_a_rate_limit() {
+        for (body, secs) in [
+            ("HTTP 403 (reset after 2m)", 120),
+            (
+                r#"{"error":{"message":"quota window closed","resets_in_seconds":90}}"#,
+                90,
+            ),
+            (r#"{"error":{"message":"slow down","retry_after":15}}"#, 15),
+        ] {
+            let err = classify_status(reqwest::StatusCode::FORBIDDEN, body, Provider::Custom);
+            assert_eq!(err.reason(), FailoverReason::RateLimit, "{body}");
+            assert!(err.is_retryable(), "{body}");
+            assert_eq!(err.retry_after(), Some(Duration::from_secs(secs)), "{body}");
+        }
     }
 
     /// Found live on the hosted Borg: the Adelphi gateway's prompt-injection
@@ -1775,14 +1891,19 @@ mod tests {
     }
 
     #[test]
-    fn classify_404_no_allowed_providers_is_auth_permanent() {
+    fn classify_404_no_allowed_providers_keeps_the_key_and_falls_back() {
         // Real OpenRouter response when the account's allowed-providers filter
         // excludes every upstream that serves the model. The body mentions
         // "model" too — verify the more specific branch wins and the surfaced
         // message points the user at provider preferences.
         let body = r#"{"error":{"message":"No allowed providers are available for the selected model.","code":404,"metadata":{"available_providers":["fireworks","together","minimax"]}}}"#;
         let err = classify_status(reqwest::StatusCode::NOT_FOUND, body, Provider::OpenRouter);
-        assert_eq!(err.reason(), FailoverReason::AuthPermanent);
+        // The account's routing rules are the cause. The key is valid, and a
+        // slot with another model can serve the turn.
+        assert_eq!(err.reason(), FailoverReason::ModelNotFound);
+        assert!(err.is_fast_fail());
+        assert!(err.should_fallback());
+        assert!(!err.should_rotate_credential());
         let rendered = err.to_string();
         assert!(
             rendered.contains("no allowed providers"),
@@ -2686,5 +2807,171 @@ mod tests {
             ),
             FailoverReason::ContextOverflow
         );
+    }
+
+    /// Wordings for a wrong key that arrive as a 400. As `Format` the key
+    /// stays in the pool and fails every later request.
+    #[test]
+    fn a_wrong_key_sent_as_a_400_is_an_auth_failure() {
+        for (provider, body) in [
+            (
+                Provider::XAi,
+                r#"{"code":"Client specified an invalid argument","error":"Incorrect API key provided: xa***zz. You can obtain an API key from https://console.x.ai."}"#,
+            ),
+            (
+                Provider::Gemini,
+                r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            // The message alone says nothing; the reason code does.
+            (
+                Provider::Gemini,
+                r#"{"error":{"code":400,"message":"Bad Request","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#,
+            ),
+            (
+                Provider::Custom,
+                r#"{"error":{"message":"No api key passed in.","type":"auth_error","code":"400"}}"#,
+            ),
+        ] {
+            let err = classify_status(reqwest::StatusCode::BAD_REQUEST, body, provider);
+            assert_eq!(err.reason(), FailoverReason::Auth, "{body}");
+            assert!(err.should_rotate_credential(), "{body}");
+            assert!(!err.is_retryable(), "{body}");
+        }
+        // A 400 about a parameter is still a bad request.
+        let err = classify_status(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"temperature must be between 0 and 2"}}"#,
+            Provider::XAi,
+        );
+        assert_eq!(err.reason(), FailoverReason::Format);
+        // A router relays the refusal of the provider behind it. The key
+        // this request carried is the router's, and it is fine.
+        let err = classify_status(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}","provider_name":"Google"}}}"#,
+            Provider::OpenRouter,
+        );
+        assert_eq!(err.reason(), FailoverReason::Format);
+        assert!(!err.should_rotate_credential());
+    }
+
+    /// Overflow wordings that name the input length without any of the usual
+    /// "context" or "token limit" phrases. Each must lead to compaction; the
+    /// parameter errors that share their frame must not.
+    #[test]
+    fn input_length_wordings_are_context_overflow() {
+        let cases = [
+            (
+                400,
+                "requested input length 135000 exceeds maximum input length 131072",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                400,
+                "Range of input length should be [1, 129024]",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                400,
+                "Range of top_p should be (0.0, 1.0]",
+                FailoverReason::Format,
+            ),
+            (
+                400,
+                "length of prompt_tokens (51353) must be less than max_seq_len (32768)",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                422,
+                "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096. Given: 5000 `inputs` tokens and 512 `max_new_tokens`",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                422,
+                "Input validation error: `inputs` must have less than 512 tokens. Given: 800",
+                FailoverReason::ContextOverflow,
+            ),
+            (
+                422,
+                "Input validation error: `temperature` must be strictly positive",
+                FailoverReason::Unknown,
+            ),
+        ];
+        for (status, message, expected) in cases {
+            let body = serde_json::json!({ "error": { "message": message } }).to_string();
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let err = classify_status(status, &body, Provider::Custom);
+            assert_eq!(err.reason(), expected, "{status} {message}");
+            assert_eq!(
+                err.should_compress(),
+                expected == FailoverReason::ContextOverflow,
+                "{status} {message}"
+            );
+        }
+    }
+
+    /// Reset windows as providers write them, and text that only looks like
+    /// one. A wrong reading here turns a refusal into a wait.
+    #[test]
+    fn reset_hints_are_read_from_fields_and_from_prose_that_names_a_wait() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let at = |body: String| parse_retry_hint_from_body(&body).map(|d| d.as_secs());
+
+        // An instant beside the error type, as usage-limit bodies send it.
+        let secs = at(format!(
+            r#"{{"error":{{"type":"usage_limit_reached","resets_at":{}}}}}"#,
+            now + 120
+        ))
+        .expect("error.resets_at");
+        assert!((118..=121).contains(&secs), "{secs}");
+
+        for (body, expected) in [
+            (r#"{"error":{"resets_in_seconds":45}}"#, Some(45)),
+            (r#"{"resets_in_seconds":"30"}"#, Some(30)),
+            (r#"{"resets_in_seconds":0}"#, None),
+            (r#"{"resets_in_seconds":-5}"#, None),
+            (r#"{"resets_in_seconds":99999999}"#, Some(24 * 60 * 60)),
+            ("HTTP 403 (reset after 2m)", Some(120)),
+            (
+                "Usage limit reached. Resets in 4hr 5min.",
+                Some(4 * 60 * 60),
+            ),
+            ("try again in about 20s", Some(20)),
+            (
+                r#"{"error":{"message":"quotaResetDelay":"2500ms"}}"#,
+                Some(2),
+            ),
+            // The first "retry after" is prose; the second names the wait.
+            (
+                "Do not retry after the incident; retry after 15 seconds",
+                Some(15),
+            ),
+            (
+                "Retry after you update your billing details (request 81234).",
+                None,
+            ),
+            ("Please try again in a few minutes. Trace 5512.", None),
+            // A long window is a long wait (held at the one-day ceiling),
+            // not that many seconds.
+            ("Usage limit reached. Resets in 3 days.", Some(24 * 60 * 60)),
+            ("Your plan resets in 1 week", Some(24 * 60 * 60)),
+            ("Limit reached, reset in 1d", Some(24 * 60 * 60)),
+            ("retry after 60", Some(60)),
+            // A number that ends a sentence or a line stands alone.
+            ("Retry after 60. Contact support.", Some(60)),
+            ("try again in 20\nRequest ID 991", Some(20)),
+            ("Please retry in 6m0s", Some(360)),
+            ("retry after 1.5 seconds", Some(1)),
+            // The first hit of a marker has no unit of time; a later one has.
+            ("retry after 3 attempts fail, retry after 45s", Some(45)),
+            // A number with a word that is no unit of time names no wait.
+            ("Retry after 30 requests have completed.", None),
+            ("Reset in 1 month.", None),
+        ] {
+            assert_eq!(at(body.to_string()), expected, "{body}");
+        }
     }
 }

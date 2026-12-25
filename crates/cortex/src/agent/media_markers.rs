@@ -269,6 +269,8 @@ mod tests {
             "~/.aws/credentials",
             "~/project/.env.local",
             "~/keys/id_ed25519",
+            "~/.codex/auth.json",
+            "~/.claude/.credentials.json",
         ] {
             let (_, paths) = extract_media_markers(&format!("[MEDIA:{p}]"));
             assert!(

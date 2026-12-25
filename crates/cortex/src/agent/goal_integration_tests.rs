@@ -469,6 +469,100 @@ async fn a_failing_gate_reopens_a_goal_the_model_marked_complete() {
     );
 }
 
+/// A gate can run for minutes, and the goal row can change under it. What
+/// the gate decided belongs to the goal it ran for: a goal the user set,
+/// paused or cleared in the meantime is not reopened, not paused and gets no
+/// continuation written for the old one.
+#[tokio::test]
+async fn a_gate_verdict_does_not_touch_a_goal_that_changed_while_the_gate_ran() {
+    use crate::goals::gates::GateVerdict;
+    let failed = || GateVerdict::Failed {
+        ordinal: 1,
+        prompt: "the gate failed".to_string(),
+    };
+    let exhausted = || GateVerdict::Exhausted {
+        ordinal: 1,
+        message: "Goal paused: gate 1 failed 3 times".to_string(),
+    };
+    // (status when the gate started, the change made while it ran, verdict)
+    let cases: [(GoalStatus, &str, GateVerdict); 4] = [
+        (GoalStatus::Complete, "replaced", failed()),
+        (GoalStatus::Complete, "paused", failed()),
+        (GoalStatus::Active, "replaced", exhausted()),
+        (GoalStatus::Active, "cleared", failed()),
+    ];
+
+    for (started_as, change, verdict) in cases {
+        let db = Database::test_db().await;
+        let mut agent = agent_with_db(Some(db)).await;
+        let session_id = agent.session.meta.id.clone();
+        seed_active_goal(&agent, "make the suite green", None).await;
+
+        let (evaluated, after_change) = {
+            let guard = agent.db_guard().await;
+            let db = guard.as_ref().expect("db");
+            let evaluated = db
+                .update_goal(
+                    &session_id,
+                    crate::db::GoalUpdate {
+                        status: Some(started_as),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("status")
+                .expect("row");
+            // The user acts from another window while the gate runs.
+            let after_change = match change {
+                "replaced" => Some(
+                    db.replace_goal(&session_id, "ship the docs", GoalStatus::Active, None)
+                        .await
+                        .expect("replace"),
+                ),
+                "paused" => db
+                    .update_goal(
+                        &session_id,
+                        crate::db::GoalUpdate {
+                            status: Some(GoalStatus::Paused),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("pause"),
+                _ => {
+                    assert!(db.delete_goal(&session_id).await.expect("clear"));
+                    None
+                }
+            };
+            (evaluated, after_change)
+        };
+
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(4);
+        let continued = agent
+            .continue_after_gates("turn-1", &evaluated, false, verdict, &event_tx)
+            .await;
+
+        let case = format!("{started_as:?} then {change}");
+        assert!(!continued, "{case}: no continuation for the old goal");
+        assert!(agent.history.is_empty(), "{case}: nothing is injected");
+        assert!(events.try_recv().is_err(), "{case}: no notice is sent");
+        let now = {
+            let guard = agent.db_guard().await;
+            guard
+                .as_ref()
+                .expect("db")
+                .get_goal(&session_id)
+                .await
+                .expect("read")
+        };
+        assert_eq!(
+            now.as_ref().map(|g| (&g.goal_id, g.status)),
+            after_change.as_ref().map(|g| (&g.goal_id, g.status)),
+            "{case}: the user's change must stand"
+        );
+    }
+}
+
 /// Negative: a *passing* gate leaves a completed goal completed. Without this,
 /// the reopen path above would trap every goal in an endless loop.
 #[tokio::test]

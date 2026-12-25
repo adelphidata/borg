@@ -30,6 +30,7 @@ use crate::manifest::ChannelMode;
 use crate::resilience::rate_limit::SlidingWindowLimiter;
 use crate::resilience::retry::RetryPolicy;
 use crate::session_queue::SessionQueue;
+use crate::signal::channel::SignalChannel;
 use crate::slack::api::SlackClient;
 use crate::slack::channel::SlackChannel;
 use crate::slack::dedup::EventDeduplicator;
@@ -511,6 +512,13 @@ impl GatewayServer {
                 config: self.config.clone(),
             }));
         }
+        // No webhook to serve: registered so that a queued Signal reply has
+        // a sender when the drain loop comes to it.
+        if let Some(ref client) = inits.signal_client {
+            reg.register(Arc::new(SignalChannel {
+                client: client.clone(),
+            }));
+        }
 
         {
             let native_list = reg.list();
@@ -580,15 +588,25 @@ impl GatewayServer {
         let poll_config = self.config.clone();
         let poll_health = health.clone();
         let poll_bot_username = inits.telegram_bot_username.clone();
-        let poll_tts = inits.tts_synth.clone();
         let poll_request_timeout = Duration::from_millis(self.config.gateway.request_timeout_ms);
+        // The reply takes the webhook lane's delivery path: redaction, the
+        // delivery queue, attachments. The channel is the same kind the
+        // drain loop finds under "telegram" when a queued reply is due.
+        let poll_channel: Arc<dyn channel_trait::NativeChannel> = Arc::new(TelegramChannel {
+            client: tg_client.clone(),
+            dedup: inits.telegram_dedup.clone(),
+            secret: inits.telegram_secret.clone(),
+            bot_username: inits.telegram_bot_username.clone(),
+            config: self.config.clone(),
+            tts_synthesizer: inits.tts_synth.clone(),
+        });
 
         // The polling loop only enqueues (see `queued_poll_callback`); this
         // handler runs per chat, in order, off the loop — so one long turn
         // stalls neither `getUpdates` nor any other chat, and a client-split
         // paste reaches the agent merged.
         let handler: crate::telegram::chat_queue::MessageHandler = Arc::new(move |queued| {
-            let poll_tts = poll_tts.clone();
+            let channel = poll_channel.clone();
             let config = poll_config.clone();
             let health = poll_health.clone();
             let tg = poll_client.clone();
@@ -624,86 +642,49 @@ impl GatewayServer {
                 )
                 .await;
 
-                match agent_result {
-                    Ok(Ok((response_text, _))) => {
-                        if let Some(typing) = typing {
-                            typing.stop().await;
-                        }
-                        let voice_reply_mode = match Database::open_with_timeout(
-                            Database::GATEWAY_BUSY_TIMEOUT_MS,
-                        )
-                        .await
-                        {
-                            Ok(db) => match crate::voice::resolve_voice_reply_mode(
-                                &db,
-                                &config,
-                                "telegram",
-                                &chat_id.to_string(),
-                            )
-                            .await
-                            {
-                                Ok(mode) => Some(mode),
-                                Err(e) => {
-                                    warn!("Failed to resolve Telegram poll voice mode: {e}");
-                                    None
-                                }
-                            },
-                            Err(e) => {
-                                warn!("Failed to open DB for Telegram poll voice mode lookup: {e}");
-                                None
-                            }
-                        };
-                        crate::telegram::delivery::send_response(
-                            &tg,
-                            chat_id,
-                            &response_text,
-                            thread_id,
-                            reply_to,
-                            matches!(
-                                parsed.input_kind,
-                                crate::telegram::parse::TelegramInputKind::Voice
-                            ),
-                            voice_reply_mode,
-                            &health,
-                            poll_tts.as_deref(),
-                        )
-                        .await
-                        .unwrap_or_else(|e| warn!("Failed to send Telegram poll response: {e}"));
-                    }
+                if let Some(typing) = typing {
+                    typing.stop().await;
+                }
+
+                let input_was_voice = matches!(
+                    parsed.input_kind,
+                    crate::telegram::parse::TelegramInputKind::Voice
+                );
+                let response_text = match agent_result {
+                    Ok(Ok((response_text, _))) => response_text,
                     Ok(Err(e)) => {
-                        if let Some(typing) = typing {
-                            typing.stop().await;
-                        }
                         warn!("Agent error in Telegram poll mode: {e:#}");
-                        let error_msg = handler::format_gateway_error(&e);
-                        crate::telegram::delivery::send_response(
-                            &tg, chat_id, &error_msg, thread_id, reply_to, false, None, &health,
-                            None,
-                        )
-                        .await
-                        .unwrap_or_else(|e| {
-                            warn!("Failed to send Telegram poll error response: {e}")
-                        });
+                        handler::format_gateway_error(&e)
                     }
                     Err(_) => {
-                        if let Some(typing) = typing {
-                            typing.stop().await;
-                        }
                         warn!("Agent timed out in Telegram poll mode");
-                        let error_msg = cortex::error_format::format_error_with_context(
+                        cortex::error_format::format_error_with_context(
                             "request timed out",
                             cortex::error_format::ErrorContext::Gateway,
-                        );
-                        crate::telegram::delivery::send_response(
-                            &tg, chat_id, &error_msg, thread_id, reply_to, false, None, &health,
-                            None,
                         )
-                        .await
-                        .unwrap_or_else(|e| {
-                            warn!("Failed to send Telegram poll timeout response: {e}")
-                        });
                     }
-                }
+                };
+                let response_context = match TelegramChannel::response_context(
+                    chat_id,
+                    thread_id,
+                    reply_to,
+                    input_was_voice,
+                ) {
+                    Ok(context) => context,
+                    Err(e) => {
+                        warn!("Telegram poll reply has no usable target: {e}");
+                        return;
+                    }
+                };
+                channel_trait::deliver_reply(
+                    &channel,
+                    &inbound,
+                    &response_text,
+                    response_context,
+                    &config,
+                    &health,
+                )
+                .await;
             })
         });
         let callback = crate::telegram::chat_queue::queued_poll_callback(Arc::new(
@@ -742,12 +723,16 @@ impl GatewayServer {
         let sse_config = self.config.clone();
         let sse_health = health.clone();
         let sse_shutdown = self.shutdown.clone();
+        let sse_channel: Arc<dyn channel_trait::NativeChannel> = Arc::new(SignalChannel {
+            client: sig_client.clone(),
+        });
 
         let callback: crate::signal::sse::SseCallback =
             Arc::new(move |inbound, recipient, group_id| {
                 let config = sse_config.clone();
                 let health = sse_health.clone();
                 let client = sse_client.clone();
+                let channel = sse_channel.clone();
                 Box::pin(async move {
                     // Bot mention identifier for group activation. Signal's
                     // resolve_mentions renders the bot's mention as
@@ -764,49 +749,37 @@ impl GatewayServer {
                             .send_typing(Some(&recipient), group_id.as_deref())
                             .await;
                     }
-                    match handler::invoke_agent(
+                    let agent_result = handler::invoke_agent(
                         "signal",
                         &inbound,
                         &config,
                         Some(&health),
                         Some(&bot_id),
                     )
-                    .await
-                    {
-                        Ok((response_text, _)) => {
-                            // Empty = skip the send (silence marker or
-                            // non-activated group message); still ack the
-                            // inbound with a read receipt below.
-                            if !response_text.trim().is_empty() {
-                                let send_result = if let Some(ref gid) = group_id {
-                                    client.send_group_message(gid, &response_text).await
-                                } else {
-                                    client.send_message(&recipient, &response_text).await
-                                };
-                                if let Err(e) = send_result {
-                                    warn!("Failed to send Signal response: {e}");
-                                }
-                            }
-                            if let Some(ref mid) = inbound.message_id {
-                                if let Ok(ts) = mid.parse::<i64>() {
-                                    if let Err(e) =
-                                        client.send_read_receipt(&recipient, &[ts]).await
-                                    {
-                                        warn!("Failed to send Signal read receipt: {e}");
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Agent error in Signal SSE mode: {e}");
-                            let error_msg = handler::format_gateway_error(&e);
-                            let send_result = if let Some(ref gid) = group_id {
-                                client.send_group_message(gid, &error_msg).await
-                            } else {
-                                client.send_message(&recipient, &error_msg).await
-                            };
-                            if let Err(send_err) = send_result {
-                                warn!("Failed to send Signal error response: {send_err}");
+                    .await;
+                    let answered = agent_result.is_ok();
+                    // An empty reply (silence marker, or a group message that
+                    // did not activate the bot) sends nothing.
+                    let response_text = agent_result.map(|(text, _)| text).unwrap_or_else(|e| {
+                        warn!("Agent error in Signal SSE mode: {e}");
+                        handler::format_gateway_error(&e)
+                    });
+                    channel_trait::deliver_reply(
+                        &channel,
+                        &inbound,
+                        &response_text,
+                        SignalChannel::response_context(&recipient, group_id.as_deref()),
+                        &config,
+                        &health,
+                    )
+                    .await;
+                    // The read receipt says the message was taken in, also
+                    // when the answer to it is silence.
+                    if answered {
+                        if let Some(ts) = inbound.message_id.as_deref().and_then(|m| m.parse().ok())
+                        {
+                            if let Err(e) = client.send_read_receipt(&recipient, &[ts]).await {
+                                warn!("Failed to send Signal read receipt: {e}");
                             }
                         }
                     }
@@ -1172,7 +1145,10 @@ fn build_generic_webhook_router(config: &Config) -> Router {
     router(WebhookState {
         db_open: db_open_factory(),
         gate: build_ingress_gate(config),
-        sink: crate::generic_webhook::arc_sink(),
+        sink: crate::generic_webhook::arc_sink(Duration::from_millis(
+            config.gateway.request_timeout_ms,
+        )),
+        replay: Arc::new(crate::generic_webhook::ReplayGuard::default()),
     })
 }
 
@@ -1266,9 +1242,11 @@ async fn list_channels_handler(State(state): State<Arc<AppState>>) -> impl IntoR
     let mut channels = state.registry.list_channels();
     for ch in state.native_channels.list() {
         let name = ch.names()[0];
-        channels.push(format!(
-            "{name}: native integration (webhook: /webhook/{name})"
-        ));
+        channels.push(if ch.takes_webhooks() {
+            format!("{name}: native integration (webhook: /webhook/{name})")
+        } else {
+            format!("{name}: native integration")
+        });
     }
     axum::Json(serde_json::json!({ "channels": channels }))
 }
@@ -1807,7 +1785,7 @@ async fn slack_command_handler(
         }
     };
 
-    let Some(ref slack_client) = state.slack_client else {
+    if state.slack_client.is_none() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({ "error": "Slack not configured" })),
@@ -1855,7 +1833,6 @@ async fn slack_command_handler(
 
     let session_key = inbound.session_key("slack", "command");
 
-    let slack_client = slack_client.clone();
     let work_state = state.clone();
     let enqueued = state
         .session_queue
@@ -1863,52 +1840,60 @@ async fn slack_command_handler(
             session_key,
             Box::pin(async move {
                 let state = work_state;
-                let result = tokio::time::timeout(state.request_timeout, async {
-                    let channel_id = payload.channel_id.clone();
-
-                    let slack_mention = state
-                        .slack_bot_user_id
-                        .as_deref()
-                        .map(|id| format!("<@{id}>"));
-                    let (response_text, _session_id) = handler::invoke_agent(
+                // The answer takes the same delivery path as a reply to a
+                // Slack message. Registered whenever the Slack client is.
+                let Some(channel) = state.native_channels.get("slack") else {
+                    warn!("Slack command dropped: the Slack channel is not registered");
+                    return;
+                };
+                let slack_mention = state
+                    .slack_bot_user_id
+                    .as_deref()
+                    .map(|id| format!("<@{id}>"));
+                // The timeout wraps the agent call only: delivery must
+                // finish, or the answer is lost.
+                let agent_result = tokio::time::timeout(
+                    state.request_timeout,
+                    handler::invoke_agent(
                         "slack",
                         &inbound,
                         &state.config,
                         Some(&state.health),
                         slack_mention.as_deref(),
-                    )
-                    .await?;
-
-                    // Empty = skip delivery (silence marker or non-activated
-                    // group message); chat.postMessage rejects empty text.
-                    if response_text.trim().is_empty() {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-
-                    let formatted = crate::slack::format::markdown_to_mrkdwn(&response_text);
-
-                    // Post response to channel (slash command responses via chat.postMessage)
-                    if let Err(e) = slack_client
-                        .post_message(&channel_id, &formatted, None)
-                        .await
-                    {
-                        warn!("Failed to send Slack command response: {e}");
-                        state
-                            .health
-                            .write()
-                            .await
-                            .record_error("slack", &e.to_string());
-                    } else {
-                        state.health.write().await.record_outbound("slack");
-                    }
-
-                    Ok::<_, anyhow::Error>(())
-                })
+                    ),
+                )
                 .await;
-
-                if let Err(e) = result {
-                    warn!("Slack command work error: {e:?}");
-                }
+                let response_text = match agent_result {
+                    Ok(Ok((text, _session_id))) => text,
+                    Ok(Err(e)) => {
+                        warn!("Slack command agent error: {e:#}");
+                        handler::format_gateway_error(&e)
+                    }
+                    Err(_) => {
+                        warn!("Slack command agent timed out");
+                        cortex::error_format::format_error_with_context(
+                            "request timed out",
+                            cortex::error_format::ErrorContext::Gateway,
+                        )
+                    }
+                };
+                let response_context =
+                    match SlackChannel::command_response_context(&payload.channel_id) {
+                        Ok(context) => context,
+                        Err(e) => {
+                            warn!("Slack command reply has no usable target: {e}");
+                            return;
+                        }
+                    };
+                channel_trait::deliver_reply(
+                    channel,
+                    &inbound,
+                    &response_text,
+                    response_context,
+                    &state.config,
+                    &state.health,
+                )
+                .await;
             }),
         )
         .await;
@@ -3468,6 +3453,375 @@ description = "Script fallback"
         );
     }
 
+    fn poll_inbound(sender: &str) -> InboundMessage {
+        InboundMessage {
+            sender_id: sender.to_string(),
+            text: "question".to_string(),
+            channel_id: Some(sender.to_string()),
+            thread_id: None,
+            message_id: None,
+            thread_ts: None,
+            attachments: Vec::new(),
+            reaction: None,
+            metadata: serde_json::Value::Null,
+            peer_kind: None,
+        }
+    }
+
+    fn telegram_channel(server: &wiremock::MockServer) -> Arc<dyn channel_trait::NativeChannel> {
+        Arc::new(TelegramChannel {
+            client: Arc::new(
+                crate::telegram::api::TelegramClient::with_base("123:ABC", &server.uri())
+                    .expect("client"),
+            ),
+            dedup: Arc::new(Mutex::new(UpdateDeduplicator::new())),
+            secret: None,
+            bot_username: None,
+            config: Config::default(),
+            tts_synthesizer: None,
+        })
+    }
+
+    async fn delivery_rows(db: &Database) -> Vec<(String, String, String)> {
+        let stmt = db
+            .conn()
+            .prepare(
+                "SELECT channel_name, status, payload_json FROM delivery_queue ORDER BY created_at",
+            )
+            .await
+            .unwrap();
+        let mut rows_iter = stmt.query(()).await.unwrap();
+        let mut rows = Vec::new();
+        while let Some(row) = rows_iter.next().await.unwrap() {
+            rows.push((
+                row.get::<String>(0).unwrap(),
+                row.get::<String>(1).unwrap(),
+                row.get::<String>(2).unwrap(),
+            ));
+        }
+        rows
+    }
+
+    /// Telegram in long-poll mode (no public URL, the default install). The
+    /// reply was sent straight from the poll loop, so one failed send lost
+    /// it: nothing was queued. Now the reply is in the delivery queue before
+    /// the first send, and the queued row is sent again, one time.
+    #[tokio::test]
+    async fn a_poll_reply_whose_first_send_fails_is_queued_and_sent_again() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let server = MockServer::start().await;
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+        let channel = telegram_channel(&server);
+        let config = Config::default();
+
+        // Telegram is down for the first send.
+        let down = Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false, "description": "Internal Server Error"
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        channel_trait::deliver_reply(
+            &channel,
+            &poll_inbound("4242"),
+            "the answer",
+            TelegramChannel::response_context(4242, None, Some(7), false).unwrap(),
+            &config,
+            &health,
+        )
+        .await;
+        let failed_sends = server.received_requests().await.unwrap().len();
+        assert!(failed_sends >= 1, "the first send must be tried");
+        drop(down);
+
+        let db = Database::open_with_timeout(Database::GATEWAY_BUSY_TIMEOUT_MS)
+            .await
+            .unwrap();
+        let rows = delivery_rows(&db).await;
+        assert_eq!(rows.len(), 1, "one queued reply: {rows:?}");
+        assert_eq!(rows[0].0, "telegram");
+        assert_ne!(rows[0].1, "delivered");
+        assert!(rows[0].2.contains("the answer"), "{}", rows[0].2);
+
+        // Telegram is back, and the retry time has come.
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {}
+            })))
+            .mount(&server)
+            .await;
+        db.conn()
+            .execute("UPDATE delivery_queue SET next_retry_at = 0", ())
+            .await
+            .unwrap();
+        let due = db.claim_pending_deliveries(20).await.unwrap();
+        assert_eq!(due.len(), 1);
+        redeliver_native(&db, &channel, &due[0], &health).await;
+
+        assert_eq!(delivery_rows(&db).await[0].1, "delivered");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            failed_sends + 1,
+            "the queued reply is sent one more time, no more"
+        );
+        let last: serde_json::Value =
+            serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        assert_eq!(last["chat_id"], 4242);
+        assert!(
+            last["text"].as_str().unwrap().contains("the answer"),
+            "{last}"
+        );
+
+        // Nothing is left for the next drain pass.
+        assert!(db.claim_pending_deliveries(20).await.unwrap().is_empty());
+    }
+
+    /// A long reply goes out in chunks. The second chunk fails. The queue
+    /// held the whole reply, so the next attempt sent the first chunk to the
+    /// chat a second time. Now the queued row keeps only the unsent part.
+    #[tokio::test]
+    async fn a_reply_that_failed_at_its_second_chunk_is_sent_again_from_that_chunk() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let server = MockServer::start().await;
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+        let channel = telegram_channel(&server);
+        let config = Config::default();
+        let ok = || {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {}
+            }))
+        };
+        // Two paragraphs, each too long to share a Telegram message.
+        let reply = format!(
+            "HEAD {}\n\nTAIL {}",
+            "alpha ".repeat(450),
+            "omega ".repeat(450)
+        );
+
+        // Telegram takes the first chunk and fails on the second.
+        let tail_down = Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .and(body_string_contains("TAIL"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "ok": false, "description": "Internal Server Error"
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .and(body_string_contains("HEAD"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+        channel_trait::deliver_reply(
+            &channel,
+            &poll_inbound("4242"),
+            &reply,
+            TelegramChannel::response_context(4242, None, Some(7), false).unwrap(),
+            &config,
+            &health,
+        )
+        .await;
+        drop(tail_down);
+
+        let db = Database::open_with_timeout(Database::GATEWAY_BUSY_TIMEOUT_MS)
+            .await
+            .unwrap();
+        let rows = delivery_rows(&db).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_ne!(rows[0].1, "delivered");
+        let queued: serde_json::Value = serde_json::from_str(&rows[0].2).unwrap();
+        let queued_text = queued["text"].as_str().unwrap();
+        assert!(queued_text.starts_with("TAIL"), "{queued_text}");
+        assert!(!queued_text.contains("HEAD"), "{queued_text}");
+        assert_eq!(queued["response_context"]["chat_id"], 4242);
+
+        // Telegram is back, and the retry time has come.
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+        db.conn()
+            .execute("UPDATE delivery_queue SET next_retry_at = 0", ())
+            .await
+            .unwrap();
+        let due = db.claim_pending_deliveries(20).await.unwrap();
+        assert_eq!(due.len(), 1);
+        redeliver_native(&db, &channel, &due[0], &health).await;
+
+        assert_eq!(delivery_rows(&db).await[0].1, "delivered");
+        let bodies: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(
+            bodies.iter().filter(|b| b.contains("HEAD")).count(),
+            1,
+            "the chat got the first chunk a second time"
+        );
+        assert!(bodies.last().unwrap().contains("TAIL"));
+    }
+
+    /// A reply on the poll lane that names a file. The marker was sent to the
+    /// chat as text. Now it leaves the text, as on the webhook lane, and a
+    /// file that cannot be sent becomes a short notice.
+    #[tokio::test]
+    async fn a_poll_reply_does_not_show_a_media_marker_as_text() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:ABC/sendMessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "result": {}
+            })))
+            .mount(&server)
+            .await;
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+
+        channel_trait::deliver_reply(
+            &telegram_channel(&server),
+            &poll_inbound("4243"),
+            "Here is the chart.\n[MEDIA:/nonexistent/borg-test/chart.png]",
+            TelegramChannel::response_context(4243, None, None, false).unwrap(),
+            &Config::default(),
+            &health,
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        let sent: String = requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert!(sent.contains("Here is the chart."), "{sent}");
+        assert!(
+            !sent.contains("[MEDIA:"),
+            "the marker must not reach the chat: {sent}"
+        );
+
+        // An empty reply (silence) sends nothing and queues nothing.
+        let before = requests.len();
+        channel_trait::deliver_reply(
+            &telegram_channel(&server),
+            &poll_inbound("4243"),
+            "  \n",
+            TelegramChannel::response_context(4243, None, None, false).unwrap(),
+            &Config::default(),
+            &health,
+        )
+        .await;
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    /// A Signal reply was sent from the event loop with no queue behind it,
+    /// and the drain loop knew no channel called "signal". Both ends now
+    /// meet: the reply is queued, and a queued Signal reply has a sender.
+    #[tokio::test]
+    async fn a_signal_reply_is_queued_and_the_drain_finds_its_channel() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _guard = crate::test_env::borg_home_guard();
+        let _home = BorgHomeTemp::new();
+        let server = MockServer::start().await;
+        let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+
+        let gateway = GatewayServer::new(
+            Config::default(),
+            CancellationToken::new(),
+            test_metrics(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let inits = ChannelInits {
+            telegram_client: None,
+            telegram_bot_username: None,
+            telegram_secret: None,
+            telegram_dedup: Arc::new(Mutex::new(UpdateDeduplicator::new())),
+            slack_client: None,
+            slack_signing_secret: None,
+            slack_bot_user_id: None,
+            twilio_client: None,
+            twilio_auth_token: None,
+            twilio_phone_number: None,
+            twilio_whatsapp_number: None,
+            discord_client: None,
+            discord_public_key: None,
+            teams_client: None,
+            teams_app_secret: None,
+            google_chat_client: None,
+            google_chat_token: None,
+            signal_client: Some(Arc::new(
+                crate::signal::api::SignalClient::new(&server.uri(), "+15550001111").unwrap(),
+            )),
+            tts_synth: None,
+        };
+        let registry = gateway.register_native_channels(&inits);
+        let channel = registry
+            .get("signal")
+            .expect("a configured Signal client registers its channel")
+            .clone();
+
+        // The daemon is down for the first send.
+        let down = Mock::given(method("POST"))
+            .and(path("/api/v1/rpc"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount_as_scoped(&server)
+            .await;
+        channel_trait::deliver_reply(
+            &channel,
+            &poll_inbound("+15552223333"),
+            "signal answer",
+            SignalChannel::response_context("+15552223333", None),
+            &Config::default(),
+            &health,
+        )
+        .await;
+        drop(down);
+
+        let db = Database::open_with_timeout(Database::GATEWAY_BUSY_TIMEOUT_MS)
+            .await
+            .unwrap();
+        let rows = delivery_rows(&db).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "signal");
+        assert_ne!(rows[0].1, "delivered");
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/rpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "result": {"timestamp": 1}, "id": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        db.conn()
+            .execute("UPDATE delivery_queue SET next_retry_at = 0", ())
+            .await
+            .unwrap();
+        let due = db.claim_pending_deliveries(20).await.unwrap();
+        assert_eq!(due.len(), 1);
+        redeliver_native(&db, &channel, &due[0], &health).await;
+        assert_eq!(delivery_rows(&db).await[0].1, "delivered");
+    }
+
     fn write_channel_manifest(base: &std::path::Path, name: &str, mode: &str) {
         let d = base.join(name);
         std::fs::create_dir_all(&d).unwrap();
@@ -3707,6 +4061,7 @@ async fn redeliver_native(
         Err(e) => {
             let error = format!("{e:#}");
             warn!(delivery_id = %delivery.id, channel = %delivery.channel_name, "redelivery failed: {error}");
+            channel_trait::keep_unsent_part(db, &delivery.id, &e, &reply.response_context).await;
             let next_retry = chrono::Utc::now().timestamp() + redelivery_delay_secs(&e);
             if let Err(db_err) = db.mark_failed(&delivery.id, &error, Some(next_retry)).await {
                 warn!(delivery_id = %delivery.id, "Failed to persist delivery failure status: {db_err}");

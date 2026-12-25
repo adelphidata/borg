@@ -269,16 +269,56 @@ impl Database {
         }
     }
 
-    /// Flip an Active goal to Paused, used by the cancel/interrupt flow.
-    /// Returns the post-update goal, or `None` if there is no Active goal.
-    pub async fn pause_active_goal(&self, session_id: &str) -> Result<Option<Goal>> {
+    /// Flip an Active goal to Paused, used by the cancel/interrupt flow and
+    /// by a quality gate that used up its retries. Returns the post-update
+    /// goal, or `None` if there is no Active goal.
+    ///
+    /// With `expected_goal_id` the pause applies to that goal only. A caller
+    /// that decided on an earlier read (a gate that ran for minutes) passes
+    /// it, so a goal the user set in the meantime is not paused for the
+    /// failure of the one it replaced.
+    pub async fn pause_active_goal(
+        &self,
+        session_id: &str,
+        expected_goal_id: Option<&str>,
+    ) -> Result<Option<Goal>> {
         let now = now_unix();
         let affected = self
             .conn
             .execute(
                 "UPDATE goals SET status = 'paused', updated_at = ?2
-             WHERE session_id = ?1 AND status = 'active'",
-                params!(session_id, now),
+             WHERE session_id = ?1 AND status = 'active'
+               AND (?3 IS NULL OR goal_id = ?3)",
+                params!(
+                    session_id,
+                    now,
+                    expected_goal_id.map(std::string::ToString::to_string)
+                ),
+            )
+            .await?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        self.get_goal(session_id).await
+    }
+
+    /// Flip the goal `goal_id` from Complete back to Active, because a
+    /// quality gate says it is not done. Returns the reopened goal, or `None`
+    /// when the row is no longer that goal or no longer Complete: the user
+    /// replaced, paused or cleared it while the gate ran, and their change
+    /// stands.
+    pub async fn reopen_completed_goal(
+        &self,
+        session_id: &str,
+        goal_id: &str,
+    ) -> Result<Option<Goal>> {
+        let now = now_unix();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE goals SET status = 'active', updated_at = ?3
+             WHERE session_id = ?1 AND goal_id = ?2 AND status = 'complete'",
+                params!(session_id, goal_id, now),
             )
             .await?;
         if affected == 0 {
@@ -774,16 +814,72 @@ mod tests {
         assert!(!db.delete_goal("s").await.unwrap());
     }
 
+    /// The gate writes name the goal they were decided for. A goal that
+    /// replaced it, or that the user moved to another status, is left alone.
+    #[tokio::test]
+    async fn gate_writes_apply_to_the_named_goal_only() {
+        let db = db_with_session("s").await;
+        let first = db
+            .insert_goal("s", "old", GoalStatus::Complete, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = db
+            .replace_goal("s", "new", GoalStatus::Complete, None)
+            .await
+            .unwrap();
+
+        assert!(db
+            .reopen_completed_goal("s", &first.goal_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_goal("s").await.unwrap().unwrap().status,
+            GoalStatus::Complete,
+            "a replaced goal's id must not reopen its successor"
+        );
+        let reopened = db
+            .reopen_completed_goal("s", &second.goal_id)
+            .await
+            .unwrap()
+            .expect("the named goal reopens");
+        assert_eq!(reopened.status, GoalStatus::Active);
+        // Already active: a second reopen is not a completed goal any more.
+        assert!(db
+            .reopen_completed_goal("s", &second.goal_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert!(db
+            .pause_active_goal("s", Some(&first.goal_id))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_goal("s").await.unwrap().unwrap().status,
+            GoalStatus::Active,
+            "a replaced goal's id must not pause its successor"
+        );
+        let paused = db
+            .pause_active_goal("s", Some(&second.goal_id))
+            .await
+            .unwrap()
+            .expect("the named goal pauses");
+        assert_eq!(paused.status, GoalStatus::Paused);
+    }
+
     #[tokio::test]
     async fn pause_active_goal_only_affects_active() {
         let db = db_with_session("s").await;
         db.insert_goal("s", "x", GoalStatus::Active, None)
             .await
             .unwrap();
-        let paused = db.pause_active_goal("s").await.unwrap().unwrap();
+        let paused = db.pause_active_goal("s", None).await.unwrap().unwrap();
         assert_eq!(paused.status, GoalStatus::Paused);
         // Calling again on a Paused goal must be a no-op.
-        assert!(db.pause_active_goal("s").await.unwrap().is_none());
+        assert!(db.pause_active_goal("s", None).await.unwrap().is_none());
     }
 
     #[tokio::test]

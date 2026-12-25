@@ -692,6 +692,9 @@ pub struct App<'a> {
     /// is in flight; cleared on `/voice off` and `SilentLimitReached`.
     /// See `crates/cortex/src/media/voice_loop.rs`.
     pub voice_loop: Option<Arc<cortex::media::voice_loop::VoiceLoop>>,
+    /// The assistant reply that is spoken now, if any. Stopped when voice
+    /// mode goes off or when the next reply starts to speak.
+    pub spoken_reply: Option<cortex::media::playback::SpokenReply>,
     /// Drains lifecycle events from [`Self::voice_loop`]. Paired 1:1 with
     /// `voice_loop` — both fields are set/cleared together by the
     /// command handler.
@@ -805,6 +808,7 @@ impl<'a> App<'a> {
             goal_status: None,
             goal_started_at: None,
             voice_loop: None,
+            spoken_reply: None,
             voice_rx: None,
             voice_status: None,
             voice_single_shot: false,

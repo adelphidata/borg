@@ -405,7 +405,8 @@ impl SandboxPolicy {
 
     /// Resolve component-style `blocked_paths` (e.g. `.env`, `credentials`) into
     /// concrete deny subpaths anchored at the **top level** of `$HOME` and each
-    /// of `roots`, adding them to both `deny_read` and `deny_write`.
+    /// of `roots`, adding them to both `deny_read` and `deny_write`. The agent
+    /// CLI login files are anchored at `$HOME` only.
     ///
     /// This is intentionally narrower than the tool-level matcher: `is_path_blocked`
     /// blocks an entry as a path *component at any depth*, which an OS sandbox
@@ -418,18 +419,21 @@ impl SandboxPolicy {
     /// deny-read rules, and bwrap (Linux) masks each entry with a tmpfs or a
     /// `/dev/null` bind (see `hide_path` in `bubblewrap.rs`).
     pub fn with_blocked_paths_denied(mut self, blocked_paths: &[String], roots: &[String]) -> Self {
-        let mut anchors: Vec<String> = Vec::new();
-        if let Some(home) = dirs::home_dir() {
-            anchors.push(home.to_string_lossy().into_owned());
-        }
-        anchors.extend(roots.iter().cloned());
+        let home: Vec<String> = dirs::home_dir()
+            .map(|home| home.to_string_lossy().into_owned())
+            .into_iter()
+            .collect();
 
         for entry in blocked_paths {
             let entry = entry.trim_matches('/');
             if entry.is_empty() {
                 continue;
             }
-            for anchor in &anchors {
+            // An agent CLI's login file is a credential under `$HOME` only;
+            // see `AGENT_CLI_LOGIN_FILES` for what a workspace anchor breaks.
+            let home_only = crate::constants::AGENT_CLI_LOGIN_FILES.contains(&entry);
+            let anchors = home.iter().chain(roots.iter().filter(|_| !home_only));
+            for anchor in anchors {
                 let full = format!("{}/{entry}", anchor.trim_end_matches('/'));
                 if !self.deny_read.contains(&full) {
                     self.deny_read.push(full.clone());
@@ -1510,6 +1514,39 @@ mod tests {
             "empty/root blocked entries must be skipped: {:?}",
             policy.deny_read
         );
+    }
+
+    /// The login file of an agent CLI is denied where it is a credential,
+    /// under the home directory, and a project's own `.claude/` directory
+    /// gets no deny that would guard it against rename or removal.
+    #[test]
+    fn agent_cli_login_files_are_denied_under_home_only() {
+        let home = dirs::home_dir().expect("home dir must exist for test");
+        let blocked: Vec<String> = crate::constants::AGENT_CLI_LOGIN_FILES
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain([".env".to_string()])
+            .collect();
+        let policy =
+            SandboxPolicy::default().with_blocked_paths_denied(&blocked, &["/ws".to_string()]);
+
+        for file in crate::constants::AGENT_CLI_LOGIN_FILES {
+            let at_home = format!("{}/{file}", home.to_string_lossy());
+            assert!(policy.deny_read.contains(&at_home), "{at_home} not denied");
+            assert!(policy.deny_write.contains(&at_home), "{at_home} writable");
+        }
+        let in_workspace: Vec<&String> = policy
+            .deny_read
+            .iter()
+            .chain(&policy.deny_write)
+            .filter(|p| p.starts_with("/ws/.claude") || p.starts_with("/ws/.codex"))
+            .collect();
+        assert!(
+            in_workspace.is_empty(),
+            "workspace denies: {in_workspace:?}"
+        );
+        // Every other entry keeps its workspace anchor.
+        assert!(policy.deny_read.contains(&"/ws/.env".to_string()));
     }
 
     #[test]

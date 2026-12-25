@@ -966,7 +966,10 @@ impl Agent {
             "max_results": cfg.top_k,
             "sources": ["memory", "messages"],
         });
-        let body = match crate::tool_handlers::handle_memory_search(&args, &self.config).await {
+        let live = self.live_rows();
+        let searched =
+            crate::tool_handlers::handle_memory_search_from(&args, &self.config, live.as_ref());
+        let body = match searched.await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!("active_memory search failed: {e}");

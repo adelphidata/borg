@@ -73,6 +73,20 @@ impl Database {
         Ok(())
     }
 
+    /// Replace what a queued delivery sends. A reply that went out in part
+    /// keeps only its unsent part, so the next attempt does not repeat the
+    /// part the recipient already has.
+    pub async fn update_delivery_payload(&self, id: &str, payload_json: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute(
+                "UPDATE delivery_queue SET payload_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params!(payload_json, now, id),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn mark_failed(
         &self,
         id: &str,

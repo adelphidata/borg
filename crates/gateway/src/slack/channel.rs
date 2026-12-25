@@ -34,6 +34,18 @@ pub struct SlackChannel {
     pub config: cortex::config::Config,
 }
 
+impl SlackChannel {
+    /// The response context for a reply posted into `channel_id` with no
+    /// message to thread under or react to: a slash command's answer.
+    pub(crate) fn command_response_context(channel_id: &str) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(SlackResponseContext {
+            channel_id: channel_id.to_string(),
+            thread_ts: None,
+            message_ts: None,
+        })?)
+    }
+}
+
 #[async_trait]
 impl NativeChannel for SlackChannel {
     fn names(&self) -> Vec<&str> {

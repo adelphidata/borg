@@ -847,6 +847,36 @@ fn backoff_config_for(reason: FailoverReason, initial_delay: Duration) -> Backof
     }
 }
 
+/// True when a request that could not open a connection should wait for the
+/// network: the long reconnect schedule and the "waiting for network" notice,
+/// in place of the configured schedule that is spent in about a second.
+///
+/// A remote endpoint that cannot be reached at all (no route, no DNS, a
+/// refused connect) most often means this machine is between networks, and
+/// that takes longer than a second to pass. Two cases keep the fast answer:
+///
+/// - A loopback endpoint. A local server that is not running refuses at once
+///   and does not start by itself; the person must hear that now.
+/// - A client with another provider slot. The next slot can be on a route
+///   that works, so the chain must move at its usual speed.
+fn connect_failure_waits_for_network(url: &str, has_other_slot: bool) -> bool {
+    if has_other_slot {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(name)) => {
+            name.eq_ignore_ascii_case("localhost") || name.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => true,
+    };
+    !loopback
+}
+
 pub struct LlmClient {
     client: Client,
     llm_config: LlmConfig,
@@ -1038,43 +1068,7 @@ pub(crate) fn compose_ollama_url(host: &str) -> String {
     format!("{with_scheme}/v1/chat/completions")
 }
 
-/// Redirect policy for credential-bearing HTTP clients: follow same-host
-/// redirects (legitimate path-level 3xx) but refuse to follow a redirect whose
-/// host differs from the origin host we authenticated to.
-///
-/// Provider API keys travel as `x-api-key` (Anthropic), `x-goog-api-key`
-/// (Gemini), and `api-key` (Azure) headers, and OAuth refresh clients carry the
-/// `refresh_token` in the request *body*. reqwest's built-in cross-host
-/// stripping only removes `Authorization`/`Cookie`/`Proxy-Authorization` — it
-/// never touches those custom headers or the body — so following a cross-host
-/// 3xx (from a compromised/misconfigured endpoint or a poisoned, operator- or
-/// credential-supplied `base_url`) would forward the raw secret to the redirect
-/// target. reqwest's public redirect API can't mutate per-hop headers, so we
-/// fail closed instead: the cross-host request is simply never sent. The
-/// comparison is against the full *origin* (scheme + host + port) of the first
-/// URL in the chain, so a redirect to a different port or scheme on the same
-/// host is refused too.
-pub(crate) fn cross_host_safe_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        // Compare full origin (scheme + host + port) against the origin we
-        // authenticated to; empty history (shouldn't happen inside a redirect)
-        // fails closed.
-        let same_origin = attempt
-            .previous()
-            .first()
-            .is_some_and(|origin| origin.origin() == attempt.url().origin());
-        if same_origin {
-            attempt.follow()
-        } else {
-            // Cross-origin (or unknown) redirect: stop here rather than re-send
-            // the credentialed request to a different origin.
-            attempt.stop()
-        }
-    })
-}
+pub(crate) use crate::http::cross_host_safe_redirect_policy;
 
 pub(crate) fn compose_azure_openai_url(cfg: &crate::config::LlmConfig) -> anyhow::Result<String> {
     let resource = cfg
@@ -3357,9 +3351,22 @@ impl LlmClient {
                         } else {
                             String::new()
                         };
-                        return Err(classify_network_error(
-                            anyhow::anyhow!("Failed to connect to {}: {e}{hint}", self.provider)
-                        ));
+                        let source =
+                            anyhow::anyhow!("Failed to connect to {}: {e}{hint}", self.provider);
+                        if is_connect_failure
+                            && connect_failure_waits_for_network(
+                                url,
+                                !self.provider_slots.is_empty(),
+                            )
+                        {
+                            return Err(LlmError::Retryable {
+                                source,
+                                retry_after: None,
+                                reason: FailoverReason::ConnectionLost,
+                                status: None,
+                            });
+                        }
+                        return Err(classify_network_error(source));
                     }
                     Err(_) => {
                         return Err(LlmError::Retryable {

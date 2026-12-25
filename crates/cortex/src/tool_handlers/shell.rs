@@ -420,6 +420,26 @@ fn parse_timeout_ms(raw: Option<&serde_json::Value>) -> Result<Option<u64>, Stri
     }
 }
 
+/// Say that [`crate::util::ansi::collapse_cr`] left text out of the output.
+/// Most of the time that text is the earlier frames of a progress bar. It
+/// can also be data (a file with bare `\r` line ends), so the model is told
+/// and can ask for the raw bytes another way.
+fn push_redraw_note(result: &mut String, frames_left_out: usize) {
+    if frames_left_out == 0 {
+        return;
+    }
+    let frames = if frames_left_out == 1 {
+        "frame"
+    } else {
+        "frames"
+    };
+    let note = format!(
+        "\nnote: {frames_left_out} earlier {frames} of redrawn lines (text before a carriage \
+         return) left out; each such line shows its last frame"
+    );
+    result.push_str(&note);
+}
+
 #[instrument(skip_all, fields(tool.name = "run_shell"))]
 pub async fn handle_run_shell(
     args: &serde_json::Value,
@@ -740,27 +760,23 @@ pub async fn handle_run_shell_with_context(
                 (stdout, stderr)
             };
             note_sandbox_denial(ctx, &stderr).await;
+            // A progress bar redraws its line with `\r`. The model needs the
+            // last state of that line, not every frame of it.
+            let frames_left_out =
+                crate::util::ansi::redraw_count(&stdout) + crate::util::ansi::redraw_count(&stderr);
+            let stdout = crate::util::ansi::collapse_cr(&stdout);
+            let stderr = crate::util::ansi::collapse_cr(&stderr);
             let mut result =
                 format!("Exit code: {status}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+            push_redraw_note(&mut result, frames_left_out);
             // A clean exit is scanned too when the command's shape means the
             // shell took that status from a pipe consumer or a `||` fallback
             // rather than from the work itself.
-            if code != Some(0) || crate::policy::masked_exit_shape(command).is_some() {
-                // Concatenate only the bounded head of each stream, not the
-                // full outputs: the hint scanner reads at most its scan
-                // window anyway, so a full-output copy is pure allocation
-                // waste on large results.
-                let combined = format!(
-                    "{}\n{}",
-                    crate::tool_handlers::hints::output_head(&stdout),
-                    crate::tool_handlers::hints::output_head(&stderr)
-                );
-                if let Some(hint) =
-                    crate::tool_handlers::hints::shell_failure_hint(command, code, &combined)
-                {
-                    result.push_str("\nhint: ");
-                    result.push_str(&hint);
-                }
+            if let Some(hint) =
+                crate::tool_handlers::hints::shell_failure_hint(command, code, &[&stdout, &stderr])
+            {
+                result.push_str("\nhint: ");
+                result.push_str(&hint);
             }
             Ok(result)
         }
@@ -1435,11 +1451,14 @@ async fn run_in_pty(
             if let Some(g) = _guard {
                 g.complete(Some(exit_code as i32));
             }
+            let frames_left_out = crate::util::ansi::redraw_count(&combined);
+            let combined = crate::util::ansi::collapse_cr(&combined);
             let mut result = format!("Exit code: {exit_code}\n--- output (tty) ---\n{combined}");
+            push_redraw_note(&mut result, frames_left_out);
             if let Some(hint) = crate::tool_handlers::hints::shell_failure_hint(
                 command,
                 Some(exit_code as i32),
-                &combined,
+                &[&combined],
             ) {
                 result.push_str("\nhint: ");
                 result.push_str(&hint);
@@ -2147,6 +2166,69 @@ mod tests {
         assert!(
             !result.contains("bytes omitted"),
             "unexpected marker: {result}"
+        );
+    }
+
+    /// A progress bar redraws its row with `\r`. The model gets the last
+    /// frame of that row, on both the piped path and the PTY path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_reports_the_last_frame_of_a_redrawn_line() {
+        let config = Config::default();
+        let policy = ExecutionPolicy::default();
+        for tty in [false, true] {
+            let (event_tx, _event_rx) = mpsc::channel(64);
+            let args = serde_json::json!({
+                "command": "printf 'fetch 10%%\\rfetch 55%%\\rfetch 100%%\\nready\\n'",
+                "tty": tty,
+            });
+            let result = handle_run_shell(&args, &config, &policy, &event_tx, "call-cr", None)
+                .await
+                .expect("shell command should run");
+            assert!(
+                result.contains("fetch 100%\nready"),
+                "tty={tty}: {result:?}"
+            );
+            assert!(!result.contains("fetch 10%"), "tty={tty}: {result:?}");
+            assert!(!result.contains('\r'), "tty={tty}: {result:?}");
+            // The model is told that text was left out, and how much.
+            assert!(
+                result.contains("note: 2 earlier frames"),
+                "tty={tty}: {result:?}"
+            );
+        }
+    }
+
+    /// Output with no redraw gets no note.
+    #[test]
+    fn the_redraw_note_is_only_for_output_that_lost_frames() {
+        let mut result = String::from("Exit code: 0");
+        super::push_redraw_note(&mut result, 0);
+        assert_eq!(result, "Exit code: 0");
+        super::push_redraw_note(&mut result, 1);
+        assert!(result.contains("note: 1 earlier frame of"), "{result}");
+    }
+
+    /// The whole path: a long passing run whose last line says FAILED, piped
+    /// into `tee`, exits 0. The result must tell the model not to trust that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_flags_a_failed_summary_at_the_end_of_a_long_piped_run() {
+        let config = Config::default();
+        let policy = ExecutionPolicy::default();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let args = serde_json::json!({
+            "command": "{ i=0; while [ $i -lt 600 ]; do echo \"test case_$i ... ok\"; i=$((i+1)); done; \
+                        echo 'test result: FAILED. 600 passed; 1 failed'; false; } | tee /dev/null",
+        });
+        let result = handle_run_shell(&args, &config, &policy, &event_tx, "call-tail", None)
+            .await
+            .expect("shell command should run");
+        assert!(result.starts_with("Exit code: 0"), "{result}");
+        assert!(
+            result.contains("hint: exit 0 is not evidence of success"),
+            "the verdict at the tail must earn the hint: {}",
+            &result[result.len().saturating_sub(400)..]
         );
     }
 

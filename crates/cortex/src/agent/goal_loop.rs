@@ -283,13 +283,43 @@ impl Agent {
             GateVerdict::AllPassed
         };
 
+        self.continue_after_gates(turn_id, &goal, pending, verdict, event_tx)
+            .await
+    }
+
+    /// Second half of [`Self::maybe_inject_goal_continuation`]: act on the
+    /// gate verdict for the goal the gates were run for.
+    ///
+    /// A gate is a shell command and can run for minutes. In that time the
+    /// user can replace, pause or clear the goal from another window, or type
+    /// a message. So `evaluated`, the row read before the gates, decides
+    /// nothing by itself: the row is read again, and every write names the
+    /// goal it was decided for.
+    pub(super) async fn continue_after_gates(
+        &mut self,
+        turn_id: &str,
+        evaluated: &Goal,
+        pending: bool,
+        verdict: GateVerdict,
+        event_tx: &tokio::sync::mpsc::Sender<crate::agent::AgentEvent>,
+    ) -> bool {
+        let Some(goal) = self.goal_if_unchanged(evaluated).await else {
+            return false;
+        };
+        let pending = pending || self.user_input_is_pending();
+
         // A failing gate on a goal the model just completed reverts it: the
         // completion was not true, and leaving the row Complete would both lie
         // in `/goal status` and stop the loop that has to fix it.
         if goal.status == GoalStatus::Complete && !matches!(verdict, GateVerdict::AllPassed) {
-            if !self.reopen_completed_goal_for_failed_gate().await {
+            if !self.reopen_completed_goal_for_failed_gate(&goal).await {
                 // Could not revert the row; do not inject a continuation that
                 // contradicts the persisted state.
+                return false;
+            }
+            // The user typed while the gate ran. The goal is open again, and
+            // their message, not a continuation, starts the next turn.
+            if pending {
                 return false;
             }
         } else if !crate::goals::runtime::should_continue(goal.status, pending, false) {
@@ -306,7 +336,8 @@ impl Agent {
                 // The agent has had its retries and cannot satisfy the check.
                 // Continuing would burn the token budget re-failing, so park
                 // the goal for the operator exactly as the budget cap does.
-                self.pause_goal_for_failed_gate(&message, event_tx).await;
+                self.pause_goal_for_failed_gate(&goal, &message, event_tx)
+                    .await;
                 self.goal_runtime.clear_continuation_reservation();
                 return false;
             }
@@ -319,23 +350,39 @@ impl Agent {
         true
     }
 
+    /// The session's goal as it is now, when it is still the goal `evaluated`
+    /// in the same status. `None` when it was replaced, cleared or moved to
+    /// another status in the meantime, or cannot be read.
+    async fn goal_if_unchanged(&self, evaluated: &Goal) -> Option<Goal> {
+        let session_id = self.session.meta.id.clone();
+        let guard = self.db_guard().await;
+        let db = guard.as_ref()?;
+        match db.get_goal(&session_id).await {
+            Ok(Some(now)) if now.goal_id == evaluated.goal_id && now.status == evaluated.status => {
+                Some(now)
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    session_id = %session_id,
+                    "goal changed while its gates ran; no continuation for the old one"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!("goal continuation: re-reading the goal failed: {e}");
+                None
+            }
+        }
+    }
+
     /// Flip a `Complete` goal back to `Active` because a gate says it is not
     /// done. Returns whether the row now reads Active.
-    async fn reopen_completed_goal_for_failed_gate(&self) -> bool {
+    async fn reopen_completed_goal_for_failed_gate(&self, goal: &Goal) -> bool {
         let session_id = self.session.meta.id.clone();
         let updated = {
             let guard = self.db_guard().await;
             match guard.as_ref() {
-                Some(db) => {
-                    db.update_goal(
-                        &session_id,
-                        crate::db::GoalUpdate {
-                            status: Some(GoalStatus::Active),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                }
+                Some(db) => db.reopen_completed_goal(&session_id, &goal.goal_id).await,
                 None => Ok(None),
             }
         };
@@ -511,6 +558,7 @@ impl Agent {
     /// Park the goal after a gate exhausted its retries and tell the user why.
     async fn pause_goal_for_failed_gate(
         &self,
+        goal: &Goal,
         message: &str,
         event_tx: &tokio::sync::mpsc::Sender<crate::agent::AgentEvent>,
     ) {
@@ -518,7 +566,7 @@ impl Agent {
         let paused = {
             let guard = self.db_guard().await;
             match guard.as_ref() {
-                Some(db) => db.pause_active_goal(&session_id).await,
+                Some(db) => db.pause_active_goal(&session_id, Some(&goal.goal_id)).await,
                 None => Ok(None),
             }
         };
@@ -527,7 +575,9 @@ impl Agent {
                 tracing::warn!(session_id = %session_id, "{message}");
                 self.emit_goal_lifecycle(event_kind::STATUS_CHANGED, Some(&goal));
             }
-            Ok(None) => {}
+            // Not this goal any more, or no longer active: nothing was
+            // paused, so there is nothing to tell the user.
+            Ok(None) => return,
             Err(e) => tracing::warn!("goal gates: pause_active_goal failed: {e}"),
         }
         // Surfaced as a notice, not just a log line: the loop stopping without

@@ -109,6 +109,17 @@ pub(super) struct ShadowedSkill {
     pub(super) winning_tier: SkillSource,
 }
 
+/// An on-disk skill that was found but not loaded, and why. Collected so a
+/// reload can show the author the reason; a log line alone leaves a skill
+/// that does not appear with no explanation on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedSkill {
+    /// The skill's directory.
+    pub path: PathBuf,
+    /// Why it was not loaded, in words the author can act on.
+    pub reason: String,
+}
+
 fn origin_label(origin: Option<&PathBuf>) -> String {
     origin.map_or_else(|| "<built-in>".to_string(), |p| p.display().to_string())
 }
@@ -142,7 +153,7 @@ pub(super) fn dedup_by_name(candidates: Vec<Candidate>) -> (Vec<Skill>, Vec<Shad
 /// Two directories in one tier directory that declare the same frontmatter
 /// name have no sensible winner, so neither loads. Picking one would make
 /// the catalog depend on directory names the author never meant as a rank.
-fn refuse_same_dir_duplicates(loaded: &mut Vec<Candidate>) {
+fn refuse_same_dir_duplicates(loaded: &mut Vec<Candidate>, rejected: &mut Vec<RejectedSkill>) {
     let mut by_name: HashMap<&str, Vec<String>> = HashMap::new();
     for c in loaded.iter() {
         by_name
@@ -162,9 +173,25 @@ fn refuse_same_dir_duplicates(loaded: &mut Vec<Candidate>) {
             name.to_string()
         })
         .collect();
-    if !refused.is_empty() {
-        loaded.retain(|c| !refused.contains(&c.skill.manifest.name));
+    if refused.is_empty() {
+        return;
     }
+    loaded.retain(|c| {
+        let name = &c.skill.manifest.name;
+        if !refused.contains(name) {
+            return true;
+        }
+        if let Some(path) = c.origin.clone() {
+            rejected.push(RejectedSkill {
+                path,
+                reason: format!(
+                    "another directory here also declares the name '{name}'; give each skill \
+                     a unique name"
+                ),
+            });
+        }
+        false
+    });
 }
 
 /// Load every skill directory under `dir`, tagging each with `source`.
@@ -181,6 +208,7 @@ fn load_skills_from_dir(
     resolved_creds: &std::collections::HashMap<String, String>,
     skills_config: &SkillsConfig,
     out: &mut Vec<Candidate>,
+    rejected: &mut Vec<RejectedSkill>,
 ) {
     if !dir.exists() {
         return;
@@ -194,6 +222,12 @@ fn load_skills_from_dir(
     };
     paths.sort();
     let mut loaded: Vec<Candidate> = Vec::new();
+    let mut reject = |path: &std::path::Path, reason: String| {
+        rejected.push(RejectedSkill {
+            path: path.to_path_buf(),
+            reason,
+        });
+    };
     for skill_dir in paths {
         let skill_file = skill_dir.join("SKILL.md");
         if skill_file.exists() {
@@ -256,6 +290,7 @@ fn load_skills_from_dir(
                                     "Skipping skill '{name}': cannot resolve {}",
                                     skill_dir.display()
                                 );
+                                reject(&skill_dir, "its directory cannot be resolved".into());
                                 continue;
                             };
 
@@ -331,6 +366,18 @@ fn load_skills_from_dir(
                                 debug!(
                                     "Skipping {source:?} skill '{name}' due to security findings"
                                 );
+                                let findings: Vec<&str> = outcome
+                                    .findings
+                                    .iter()
+                                    .map(|f| f.message.as_str())
+                                    .collect();
+                                reject(
+                                    &skill_dir,
+                                    format!(
+                                        "blocked by the security scan: {}",
+                                        findings.join("; ")
+                                    ),
+                                );
                                 continue;
                             }
                             if matches!(outcome.threat_level, ThreatLevel::Flagged { .. }) {
@@ -383,18 +430,22 @@ fn load_skills_from_dir(
                             });
                             debug!("Loaded {source:?} skill: {name}");
                         }
+                        // A skill its author wrote and that does not load is
+                        // a fault to show, not a debug detail.
                         Err(e) => {
-                            debug!("Failed to parse {}: {e}", skill_file.display());
+                            warn!("Skill {} is not loaded: {e:#}", skill_file.display());
+                            reject(&skill_dir, format!("SKILL.md does not parse: {e:#}"));
                         }
                     }
                 }
                 Err(e) => {
                     warn!("Skipping skill {}: {e}", skill_file.display());
+                    reject(&skill_dir, format!("SKILL.md cannot be read: {e:#}"));
                 }
             }
         }
     }
-    refuse_same_dir_duplicates(&mut loaded);
+    refuse_same_dir_duplicates(&mut loaded, rejected);
     out.extend(loaded);
 }
 
@@ -460,7 +511,18 @@ pub fn load_all_skills(
     skills_config: &SkillsConfig,
     workspace: Option<&std::path::Path>,
 ) -> Result<Vec<Skill>> {
+    load_all_skills_reporting(resolved_creds, skills_config, workspace).map(|(skills, _)| skills)
+}
+
+/// [`load_all_skills`], plus the on-disk skills that were found and not
+/// loaded, each with its reason.
+pub(super) fn load_all_skills_reporting(
+    resolved_creds: &std::collections::HashMap<String, String>,
+    skills_config: &SkillsConfig,
+    workspace: Option<&std::path::Path>,
+) -> Result<(Vec<Skill>, Vec<RejectedSkill>)> {
     let mut skills: Vec<Candidate> = Vec::new();
+    let mut rejected: Vec<RejectedSkill> = Vec::new();
 
     {
         for &(_name, content) in BUNDLED_SKILLS {
@@ -491,6 +553,7 @@ pub fn load_all_skills(
                 resolved_creds,
                 skills_config,
                 &mut skills,
+                &mut rejected,
             );
         }
     }
@@ -502,6 +565,7 @@ pub fn load_all_skills(
         resolved_creds,
         skills_config,
         &mut skills,
+        &mut rejected,
     );
 
     let (skills, shadowed) = dedup_by_name(skills);
@@ -515,7 +579,7 @@ pub fn load_all_skills(
             origin_label(s.winner.as_ref()),
         );
     }
-    Ok(skills)
+    Ok((skills, rejected))
 }
 
 /// Result of a [`reload_user_skills`] pass.
@@ -541,6 +605,8 @@ pub struct SkillsReloadReport {
     pub user_unavailable: usize,
     /// Skills explicitly disabled via per-skill config.
     pub disabled: usize,
+    /// User skills found on disk and not loaded, each with its reason.
+    pub rejected: Vec<RejectedSkill>,
 }
 
 /// Re-scan user skills on disk and return a summary report.
@@ -554,9 +620,10 @@ pub fn reload_user_skills(
     resolved_creds: &std::collections::HashMap<String, String>,
     skills_config: &SkillsConfig,
 ) -> Result<SkillsReloadReport> {
-    let skills = load_all_skills(resolved_creds, skills_config, None)?;
+    let (skills, rejected) = load_all_skills_reporting(resolved_creds, skills_config, None)?;
     let mut report = SkillsReloadReport {
         total: skills.len(),
+        rejected,
         ..SkillsReloadReport::default()
     };
     for s in &skills {

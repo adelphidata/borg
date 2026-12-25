@@ -887,41 +887,365 @@ pub fn uninstall_windows_sandbox() -> Result<()> {
     anyhow::bail!("--windows-sandbox is only supported on Windows")
 }
 
-/// Best-effort: kill any other `borg` / `borgd` processes (other than this
-/// PID). Used during uninstall to prevent a still-running daemon from
-/// recreating `~/.borg/` after we delete it.
+/// Best-effort: stop the other processes of *this* install. Used during
+/// uninstall so that a daemon or a second window that still runs cannot make
+/// `~/.borg/` again after it is deleted.
+///
+/// Two things are ours to stop: the daemon that holds this data dir's lock,
+/// and every other process that runs this same `borg` executable. A `borg` or
+/// `borgd` that only shares the name (another install, another user's build)
+/// and a daemon that serves another data dir are left alone.
 pub fn kill_other_borg_processes() {
     #[cfg(unix)]
-    {
-        let my_pid = std::process::id();
-        for name in ["borg", "borgd"] {
-            let output = match std::process::Command::new("pgrep")
-                .args(["-x", name])
-                .output()
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::debug!("pgrep not available: {e}");
-                    return;
-                }
-            };
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                if let Ok(pid) = line.trim().parse::<u32>() {
-                    if pid != my_pid {
-                        tracing::info!("Killing {name} process {pid}");
-                        // SAFETY: `libc::kill` is a pure FFI call; passing a
-                        // numeric pid + signal has no memory preconditions.
-                        unsafe {
-                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                        }
-                    }
-                }
+    stop_scope::stop_this_install();
+}
+
+/// Which processes an uninstall may stop, and how it stops them.
+#[cfg(unix)]
+mod stop_scope {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// How long a process gets to exit after SIGTERM before SIGKILL.
+    const TERM_GRACE: Duration = Duration::from_secs(2);
+
+    pub(super) fn stop_this_install() {
+        let daemon = match cortex::config::Config::data_dir() {
+            Ok(home) => live_daemon_pid(&cortex::paths::pid_path(&home)),
+            Err(e) => {
+                tracing::warn!("uninstall: data dir not known, the daemon is not stopped: {e}");
+                None
+            }
+        };
+        let own_exe = std::env::current_exe().ok().map(comparable_exe);
+        let running: Vec<(u32, PathBuf)> = pids_named("borg")
+            .into_iter()
+            .filter_map(|pid| Some((pid, process_exe(pid)?)))
+            .collect();
+        let targets = processes_to_stop(std::process::id(), own_exe.as_deref(), &running, daemon);
+        stop(&targets);
+    }
+
+    /// The executable of this process in the form the comparison uses. After
+    /// an update replaced the file this process runs, Linux reports the path
+    /// with a mark; the other windows of this install lose that mark in
+    /// [`process_exe`], so this one must lose it too.
+    fn comparable_exe(exe: PathBuf) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        let exe = without_deleted_mark(exe);
+        exe.canonicalize().unwrap_or(exe)
+    }
+
+    /// The PIDs to stop: `home_daemon`, and each entry of `running` whose
+    /// executable is `own_exe`. Never `own_pid`.
+    ///
+    /// The name alone decides nothing. A process called `borg` can be another
+    /// install or an unrelated program; only the same file on disk is this
+    /// install.
+    pub(super) fn processes_to_stop(
+        own_pid: u32,
+        own_exe: Option<&Path>,
+        running: &[(u32, PathBuf)],
+        home_daemon: Option<u32>,
+    ) -> Vec<u32> {
+        let same_binary = running
+            .iter()
+            .filter(|(_, exe)| own_exe.is_some_and(|own| same_file(own, exe)))
+            .map(|(pid, _)| *pid);
+        let mut pids: Vec<u32> = home_daemon.into_iter().chain(same_binary).collect();
+        // A number that is no process ID must never reach `kill`: 0 and a
+        // negative value (a large one after the cast) name a whole group, or
+        // every process of the user.
+        pids.retain(|pid| *pid != own_pid && *pid > 1 && libc::pid_t::try_from(*pid).is_ok());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        a == b
+            || match (a.canonicalize(), b.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+    }
+
+    /// The PID in the daemon lock file, only while a live process holds the
+    /// lock. Without the lock the number is history: the daemon is gone and
+    /// the PID can now belong to any program.
+    pub(super) fn live_daemon_pid(pid_file: &Path) -> Option<u32> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(pid_file).ok()?;
+        // SAFETY: `flock` takes a valid open descriptor and flag bits; it has
+        // no memory preconditions.
+        let got_lock = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if got_lock {
+            // Nobody held it. Give it back at once so a daemon that starts
+            // now is not refused.
+            // SAFETY: as above.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            return None;
+        }
+        // Only "another process holds it" proves a live daemon. Any other
+        // failure says nothing about the lock, and the number in the file
+        // could be any program by now.
+        let refusal = std::io::Error::last_os_error();
+        if refusal.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            tracing::warn!(
+                "uninstall: daemon lock at {} not readable, the daemon is not stopped: {refusal}",
+                pid_file.display()
+            );
+            return None;
+        }
+        std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+    }
+
+    /// PIDs of the processes with exactly this name.
+    fn pids_named(name: &str) -> Vec<u32> {
+        match std::process::Command::new("pgrep")
+            .args(["-x", name])
+            .output()
+        {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect(),
+            Err(e) => {
+                tracing::debug!("pgrep not available: {e}");
+                Vec::new()
             }
         }
-        // SIGKILL is asynchronous: give the kernel a moment to reap before the
-        // caller deletes `~/.borg/`, or a dying daemon can recreate it.
+    }
+
+    /// The executable file of a running process, when the system tells.
+    #[cfg(target_os = "linux")]
+    pub(super) fn process_exe(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(without_deleted_mark)
+    }
+
+    /// Linux reports the executable of a process whose file was replaced (an
+    /// update while a window was open) as `<path> (deleted)`. That window is
+    /// still this install, so the mark is removed before the comparison.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn without_deleted_mark(exe: PathBuf) -> PathBuf {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        const MARK: &[u8] = b" (deleted)";
+        match exe.as_os_str().as_bytes().strip_suffix(MARK) {
+            Some(path) => PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())),
+            None => exe,
+        }
+    }
+
+    /// The executable file of a running process, when the system tells.
+    #[cfg(target_os = "macos")]
+    pub(super) fn process_exe(pid: u32) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer is valid for `buf.len()` bytes and the call
+        // writes at most that many.
+        let len = unsafe {
+            libc::proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() as u32,
+            )
+        };
+        if len <= 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+    }
+
+    /// No portable way to ask on other systems. Without the path nothing is
+    /// matched by executable, and only the daemon lock names a process.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn process_exe(_pid: u32) -> Option<PathBuf> {
+        None
+    }
+
+    fn signal(pid: u32, sig: libc::c_int) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid <= 1 {
+            return false;
+        }
+        // SAFETY: `libc::kill` is a pure FFI call; a numeric pid and a signal
+        // have no memory preconditions.
+        unsafe { libc::kill(pid, sig) == 0 }
+    }
+
+    /// Ask each process to exit, wait a short time, then kill what is left.
+    fn stop(pids: &[u32]) {
+        if pids.is_empty() {
+            return;
+        }
+        for &pid in pids {
+            tracing::info!("uninstall: stopping process {pid}");
+            signal(pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + TERM_GRACE;
+        let alive = |pid: &&u32| signal(**pid, 0);
+        while pids.iter().any(|pid| alive(&pid)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let left: Vec<u32> = pids.iter().filter(alive).copied().collect();
+        if left.is_empty() {
+            return;
+        }
+        for &pid in &left {
+            tracing::warn!("uninstall: process {pid} did not exit, killing it");
+            signal(pid, libc::SIGKILL);
+        }
+        // SIGKILL is asynchronous: give the kernel a moment to reap before
+        // the caller deletes the data dir, or a dying daemon can recreate it.
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn running(rows: &[(u32, &str)]) -> Vec<(u32, PathBuf)> {
+            rows.iter()
+                .map(|(pid, exe)| (*pid, PathBuf::from(exe)))
+                .collect()
+        }
+
+        /// The uninstall once killed every process named `borg` or `borgd`
+        /// on the machine. Each row is a process it must leave alone, or one
+        /// it must stop.
+        #[test]
+        fn only_this_install_is_stopped() {
+            let own = Path::new("/opt/borg/bin/borg");
+            let table = running(&[
+                (100, "/opt/borg/bin/borg"),          // this process
+                (101, "/opt/borg/bin/borg"),          // a second window of this install
+                (102, "/usr/bin/borg"),               // another program with the same name
+                (103, "/home/dev/target/debug/borg"), // another build
+            ]);
+            // The daemon of this data dir runs from a path of its own.
+            assert_eq!(
+                processes_to_stop(100, Some(own), &table, Some(200)),
+                vec![101, 200]
+            );
+            // No daemon holds the lock: no daemon is stopped.
+            assert_eq!(processes_to_stop(100, Some(own), &table, None), vec![101]);
+            // The executable is not known: only the lock names a process.
+            assert_eq!(processes_to_stop(100, None, &table, Some(200)), vec![200]);
+            // A lock file that names this process, or pid 1, stops nothing.
+            assert_eq!(
+                processes_to_stop(100, None, &table, Some(100)),
+                Vec::<u32>::new()
+            );
+            assert_eq!(
+                processes_to_stop(100, None, &table, Some(1)),
+                Vec::<u32>::new()
+            );
+            // One process found two ways is stopped one time.
+            assert_eq!(
+                processes_to_stop(100, Some(own), &table, Some(101)),
+                vec![101]
+            );
+            // A damaged lock file: this number is -1 as a process ID, and a
+            // signal to -1 goes to every process of the user.
+            assert_eq!(
+                processes_to_stop(100, None, &table, Some(u32::MAX)),
+                Vec::<u32>::new()
+            );
+        }
+
+        /// A window that was open across an update runs a file that is gone.
+        /// Linux marks its path; it is still this install.
+        #[test]
+        fn a_window_that_runs_a_replaced_binary_is_this_install() {
+            let own = Path::new("/opt/borg/bin/borg");
+            let old_window = without_deleted_mark(PathBuf::from("/opt/borg/bin/borg (deleted)"));
+            assert_eq!(
+                processes_to_stop(100, Some(own), &[(101, old_window)], None),
+                vec![101]
+            );
+            assert_eq!(
+                without_deleted_mark(PathBuf::from("/usr/bin/borg")),
+                PathBuf::from("/usr/bin/borg")
+            );
+        }
+
+        /// A PID file with no lock on it is from a daemon that is gone. Its
+        /// number can belong to any program now and must not be used.
+        #[test]
+        fn a_pid_file_counts_only_while_its_lock_is_held() {
+            use std::os::fd::AsRawFd;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("borgd.pid");
+            assert_eq!(live_daemon_pid(&path), None, "no file");
+
+            std::fs::write(&path, "4242\n").unwrap();
+            assert_eq!(live_daemon_pid(&path), None, "stale file");
+
+            // A daemon holds the lock through its own open file.
+            let holder = std::fs::File::open(&path).unwrap();
+            // SAFETY: a valid descriptor and flag bits.
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+            assert_eq!(live_daemon_pid(&path), Some(4242));
+
+            drop(holder);
+            // A child that another test starts at this moment holds a copy
+            // of the descriptor, and with it the lock, until its exec is
+            // done. Give that a moment to pass.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while live_daemon_pid(&path).is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                live_daemon_pid(&path),
+                None,
+                "the check must not keep the lock"
+            );
+            assert_eq!(live_daemon_pid(&path), None);
+        }
+
+        /// A process that exits on SIGTERM gets to do so; one that ignores
+        /// it is killed after the grace time. Both are gone when `stop`
+        /// returns.
+        #[test]
+        fn stop_asks_first_and_kills_what_does_not_exit() {
+            use std::os::unix::process::ExitStatusExt;
+            let mut polite = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let mut stubborn = std::process::Command::new("sh")
+                .args(["-c", "trap '' TERM; while :; do sleep 0.1; done"])
+                .spawn()
+                .unwrap();
+            // Let the shell install its trap before the signal arrives.
+            std::thread::sleep(Duration::from_millis(300));
+
+            stop(&[polite.id(), stubborn.id()]);
+
+            assert_eq!(polite.wait().unwrap().signal(), Some(libc::SIGTERM));
+            assert_eq!(stubborn.wait().unwrap().signal(), Some(libc::SIGKILL));
+        }
+
+        /// The system's answer for this test process is the test binary.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn the_executable_of_a_running_process_is_found() {
+            let own = std::env::current_exe().unwrap();
+            let found = process_exe(std::process::id()).expect("own executable");
+            assert!(
+                same_file(&own, &found),
+                "{} vs {}",
+                own.display(),
+                found.display()
+            );
+            // A PID that no process has.
+            assert_eq!(process_exe(u32::MAX / 2), None);
+        }
     }
 }
 

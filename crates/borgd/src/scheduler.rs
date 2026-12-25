@@ -738,19 +738,18 @@ pub async fn run(
             }
         }
 
-        // Retries.
-        match db.get_tasks_pending_retry(now).await {
+        // Retries. Claimed like a scheduled fire, in one transaction, so a
+        // retry whose run outlasts the tick is not started again beside it.
+        match db.claim_due_retries(now).await {
             Ok(retries) => {
-                for task in retries {
-                    let run_id = match db.start_task_run(&task.id, now).await {
-                        Ok(id) => id,
-                        Err(e) => {
-                            tracing::warn!("Failed to start task run for '{}': {e}", task.name);
-                            continue;
-                        }
-                    };
-                    let fut =
-                        (hooks.spawn_task)(task, run_id, true, semaphore.clone(), config.clone());
+                for claimed in retries {
+                    let fut = (hooks.spawn_task)(
+                        claimed.task,
+                        claimed.run_id,
+                        true,
+                        semaphore.clone(),
+                        config.clone(),
+                    );
                     fut.await;
                 }
             }

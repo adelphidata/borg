@@ -47,7 +47,7 @@ const SIGNATURE_HEADER: &str = "X-Borg-Signature";
 /// Header carrying the unix timestamp bound into the signed payload.
 const TIMESTAMP_HEADER: &str = "X-Borg-Timestamp";
 
-/// Verify a Borg-signed webhook payload.
+/// Verify a Borg-signed webhook payload and return its timestamp.
 ///
 /// Signature is computed as `HMAC-SHA256(secret, "{ts}.{body}")` and
 /// passed in `X-Borg-Signature` as `v1=<hex>`. The timestamp lives in
@@ -59,7 +59,7 @@ pub fn verify_signature(
     signature_header: Option<&str>,
     timestamp_header: Option<&str>,
     now_unix: i64,
-) -> Result<(), HmacError> {
+) -> Result<i64, HmacError> {
     // Empty secret is misconfiguration — refuse rather than computing an HMAC
     // under `""` that any caller could forge.
     if secret.is_empty() {
@@ -87,7 +87,7 @@ pub fn verify_signature(
     mac.update(body);
     mac.verify_slice(&presented)
         .map_err(|_| HmacError::Mismatch)?;
-    Ok(())
+    Ok(ts)
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {

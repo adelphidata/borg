@@ -2353,3 +2353,135 @@ async fn an_exhausted_pool_hands_the_turn_to_a_healthy_fallback() {
         );
     }
 }
+
+// ── A refusal that is not about the key ────────────────────────────────────
+
+/// A 403 that names a region is about where the request came from. Read as a
+/// denied account, it removed the key, and the next request from another
+/// network had no key to send.
+#[tokio::test]
+async fn a_region_403_leaves_every_credential_in_the_pool() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _tmp = isolated_data_dir();
+    let server = MockServer::start().await;
+    let (config, _key_a, _key_b) = two_key_config(&server.uri());
+
+    // One request only: the second key gets the same answer, and so does a
+    // retry.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(403).set_body_raw(
+            r#"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported","type":"request_forbidden"}}"#,
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(&config).await.expect("client");
+    let err = client
+        .chat(&user_message("hi"), None)
+        .await
+        .expect_err("the provider refused the region");
+    assert!(err.to_string().contains("region"), "{err}");
+
+    let pool = client.primary_pool().cloned().expect("primary pool");
+    let entries = pool.entries();
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        assert!(
+            !entry.is_removed(),
+            "a region refusal must not remove a key"
+        );
+        assert!(
+            entry.last_error_reset_at_ms.is_none(),
+            "a region refusal must not bench a key"
+        );
+    }
+}
+
+/// A proxy that throttles with a 403 and names the reset window. The key
+/// works again after the window, so it cools and the next key serves.
+#[tokio::test]
+async fn a_403_with_a_reset_window_cools_the_key_and_the_next_key_serves() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _tmp = isolated_data_dir();
+    let server = MockServer::start().await;
+    let (config, key_a, key_b) = two_key_config(&server.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", format!("Bearer {key_a}").as_str()))
+        .respond_with(ResponseTemplate::new(403).set_body_string("HTTP 403 (reset after 2m)"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", format!("Bearer {key_b}").as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(chat_completion("ok"), "application/json"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(&config).await.expect("client");
+    client
+        .chat(&user_message("hi"), None)
+        .await
+        .expect("the second key serves the request");
+
+    let pool = client.primary_pool().cloned().expect("primary pool");
+    let entries = pool.entries();
+    assert!(
+        entries.iter().all(|e| !e.is_removed()),
+        "a throttle must not remove a key"
+    );
+    let cooled = entries
+        .iter()
+        .filter(|e| e.last_error_reset_at_ms.is_some())
+        .count();
+    assert_eq!(cooled, 1, "the throttled key waits for its window");
+}
+
+/// An account whose routing rules leave no upstream for the model. The key
+/// is valid, so the turn moves to the next provider slot.
+#[tokio::test]
+async fn a_404_from_account_routing_rules_reaches_the_fallback() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _tmp = isolated_data_dir();
+    let primary = MockServer::start().await;
+    let fallback = MockServer::start().await;
+    let (config, _key) = one_key_with_fallback_config(&primary.uri(), &fallback.uri());
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(404).set_body_raw(
+            r#"{"error":{"message":"No allowed providers are available for the selected model.","code":404,"metadata":{"available_providers":["fireworks","together"]}}}"#,
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&primary)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(chat_completion("fallback-ok"), "application/json"),
+        )
+        .expect(1)
+        .mount(&fallback)
+        .await;
+
+    let mut client = LlmClient::new(&config).await.expect("client");
+    let reply = client
+        .chat(&user_message("hi"), None)
+        .await
+        .expect("the fallback slot serves the turn");
+    assert_eq!(reply.text_content(), Some("fallback-ok"));
+}

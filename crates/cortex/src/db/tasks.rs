@@ -595,19 +595,87 @@ impl Database {
         Ok(out)
     }
 
-    /// Fetch tasks whose retry_after time has elapsed.
-    pub async fn get_tasks_pending_retry(&self, now: i64) -> Result<Vec<ScheduledTaskRow>> {
+    /// Atomically claim every task whose retry is due: inserts a 'running'
+    /// task_run row in a single IMMEDIATE transaction and returns the claimed
+    /// tasks with their run IDs.
+    ///
+    /// A task whose previous run is still live is not claimed. The claim also
+    /// moves `retry_after` to the moment the new run stops counting as live
+    /// (see [`Self::live_run_floor`]). The runner settles the run row and the
+    /// task row in two writes; with the old time left in place, a tick
+    /// between those writes saw a settled run and a due retry, and started
+    /// the retry a second time. The retry stays armed across a daemon crash:
+    /// the run it left behind stops counting as live at that same moment, and
+    /// the retry fires again. A run that settles first clears or moves the
+    /// time itself.
+    ///
+    /// A one-shot is `completed` from the moment its scheduled fire is
+    /// claimed, so its retry is taken in that status too. Any other status
+    /// (`paused`, or a recurring task the user completed) gets no retry.
+    pub async fn claim_due_retries(&self, now: i64) -> Result<Vec<ClaimedTask>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE").await?;
+        let result = self.claim_due_retries_inner(now).await;
+        if result.is_err() {
+            if let Err(re) = self.conn.execute_batch("ROLLBACK").await {
+                tracing::warn!("tasks: rollback after claim_due_retries failure failed: {re}");
+            }
+        }
+        result
+    }
+
+    async fn claim_due_retries_inner(&self, now: i64) -> Result<Vec<ClaimedTask>> {
         let sql = format!(
             "SELECT {TASK_COLUMNS} FROM scheduled_tasks \
-             WHERE status = 'active' AND retry_after IS NOT NULL AND retry_after <= ?1 \
+             WHERE retry_after IS NOT NULL AND retry_after <= ?1 \
+             AND (status = ?2 OR (status = ?3 AND schedule_type = ?4)) \
              ORDER BY retry_after ASC"
         );
-        let mut rows = self.conn.query(&sql, params!(now)).await?;
-        let mut out = Vec::new();
+        let mut rows = self
+            .conn
+            .query(
+                &sql,
+                params!(
+                    now,
+                    crate::tasks::TASK_STATUS_ACTIVE,
+                    crate::tasks::TASK_STATUS_COMPLETED,
+                    crate::tasks::SCHEDULE_TYPE_ONCE
+                ),
+            )
+            .await?;
+        let mut tasks = Vec::new();
         while let Some(row) = rows.next().await? {
-            out.push(map_task_row(&row)?);
+            tasks.push(map_task_row(&row)?);
         }
-        Ok(out)
+        drop(rows);
+
+        let mut claimed = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if self.has_live_run_in_tx(&task, now).await? {
+                tracing::debug!(
+                    task = %task.id,
+                    "retry is due but a run of the task is still live; it fires once that run settles"
+                );
+                continue;
+            }
+            self.conn
+                .execute(
+                    "INSERT INTO task_runs (task_id, started_at, duration_ms, status)
+                 VALUES (?1, ?2, 0, ?3)",
+                    params!(task.id.clone(), now, crate::tasks::RUN_STATUS_RUNNING),
+                )
+                .await?;
+            let run_id = self.conn.last_insert_rowid();
+            self.conn
+                .execute(
+                    "UPDATE scheduled_tasks SET retry_after = ?1 WHERE id = ?2",
+                    params!(Self::live_run_end(&task, now), task.id.clone()),
+                )
+                .await?;
+            claimed.push(ClaimedTask { task, run_id });
+        }
+
+        self.conn.execute_batch("COMMIT").await?;
+        Ok(claimed)
     }
 
     /// Atomically claim all due tasks: advances next_run and inserts a 'running' task_run
@@ -711,6 +779,13 @@ impl Database {
     fn live_run_floor(task: &ScheduledTaskRow, now: i64) -> i64 {
         let timeout_secs = (task.timeout_ms / 1000).max(0);
         now - timeout_secs - LIVE_RUN_GRACE_SECS
+    }
+
+    /// First moment a run of `task` started at `started_at` no longer counts
+    /// as live: the other side of [`Self::live_run_floor`].
+    fn live_run_end(task: &ScheduledTaskRow, started_at: i64) -> i64 {
+        let timeout_secs = (task.timeout_ms / 1000).max(0);
+        started_at + timeout_secs + LIVE_RUN_GRACE_SECS + 1
     }
 
     /// Whether `task` has a run still in flight, per [`Self::live_run_floor`].
@@ -1096,12 +1171,24 @@ impl Database {
                 stale.push((id, row.get::<String>(1)?));
             }
             let mut updated = 0u64;
+            let now = chrono::Utc::now().timestamp();
             for (run_id, task_id) in &stale {
                 self.conn
                     .execute(
                         "UPDATE scheduled_tasks SET last_error = ?1
              WHERE last_error IS NULL AND id = ?2",
                         params!(error_msg, task_id.as_str()),
+                    )
+                    .await?;
+                // A retry claim holds `retry_after` in the future for as long
+                // as its run can be live (see `claim_due_retries`). This run
+                // is known dead, so the retry is due now, not at the end of
+                // that hold.
+                self.conn
+                    .execute(
+                        "UPDATE scheduled_tasks SET retry_after = ?1
+             WHERE id = ?2 AND retry_after IS NOT NULL AND retry_after > ?1",
+                        params!(now, task_id.as_str()),
                     )
                     .await?;
                 updated += self
@@ -2549,6 +2636,171 @@ mod create_options_tests {
             min_interval_secs: None,
             continuity: false,
         }
+    }
+
+    /// A retry that is still running when the next tick comes is not started
+    /// again, and it stays armed until its run settles.
+    #[tokio::test]
+    async fn a_due_retry_is_claimed_once_while_its_run_is_live() {
+        let db = Database::test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        db.create_task_with_options(&spec("flaky", now + 3600), &TaskCreateOptions::default())
+            .await
+            .expect("create");
+        db.set_task_retry("flaky", 1, "HTTP 503", now - 5)
+            .await
+            .expect("arm retry");
+
+        let first = db.claim_due_retries(now).await.expect("claim");
+        assert_eq!(first.len(), 1, "the due retry is claimed");
+        assert_eq!(first[0].task.retry_count, 1);
+        // The next tick, 60 s on: the retry run has not finished.
+        let second = db.claim_due_retries(now + 60).await.expect("claim");
+        assert!(second.is_empty(), "the retry was started a second time");
+        assert_eq!(
+            db.task_run_history("flaky", 10)
+                .await
+                .expect("history")
+                .len(),
+            1
+        );
+
+        // The run fails again. The runner writes the run row first and the
+        // task row second; a tick between the two writes must not see a
+        // settled run beside a retry that is still due.
+        db.complete_task_run(first[0].run_id, 10, None, Some("HTTP 503"))
+            .await
+            .expect("settle");
+        assert!(
+            db.claim_due_retries(now + 61)
+                .await
+                .expect("claim")
+                .is_empty(),
+            "the retry was started again between the runner's two writes"
+        );
+        // The next retry is claimed when it is due.
+        db.set_task_retry("flaky", 2, "HTTP 503", now + 120)
+            .await
+            .expect("re-arm");
+        assert!(db
+            .claim_due_retries(now + 90)
+            .await
+            .expect("claim")
+            .is_empty());
+        let third = db.claim_due_retries(now + 121).await.expect("claim");
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].task.retry_count, 2);
+    }
+
+    /// A run that a dead daemon left `running` stops blocking the retry once
+    /// it is older than the task's timeout plus the grace period.
+    #[tokio::test]
+    async fn a_retry_fires_again_after_its_run_was_abandoned() {
+        let db = Database::test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        db.create_task_with_options(&spec("crashed", now + 3600), &TaskCreateOptions::default())
+            .await
+            .expect("create");
+        db.set_task_retry("crashed", 1, "HTTP 503", now - 5)
+            .await
+            .expect("arm retry");
+        assert_eq!(db.claim_due_retries(now).await.expect("claim").len(), 1);
+
+        let task = db.get_task_by_id("crashed").await.unwrap().unwrap();
+        let abandoned_at = Database::live_run_end(&task, now);
+        assert!(
+            db.claim_due_retries(abandoned_at - 1)
+                .await
+                .expect("claim")
+                .is_empty(),
+            "the run can still be live"
+        );
+        assert_eq!(
+            db.claim_due_retries(abandoned_at)
+                .await
+                .expect("claim")
+                .len(),
+            1,
+            "the retry stayed blocked by a run nothing is executing"
+        );
+    }
+
+    /// The daemon died in the middle of a retry run and started again. The
+    /// recovery knows that run is dead, so the retry is due at once, not at
+    /// the end of the time the claim held it for.
+    #[tokio::test]
+    async fn a_retry_whose_run_the_recovery_settles_is_due_at_once() {
+        let db = Database::test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        db.create_task_with_options(&spec("restart", now + 3600), &TaskCreateOptions::default())
+            .await
+            .expect("create");
+        db.set_task_retry("restart", 1, "HTTP 503", now - 5)
+            .await
+            .expect("arm retry");
+        assert_eq!(db.claim_due_retries(now).await.expect("claim").len(), 1);
+
+        let recovered = db
+            .recover_stale_runs("Daemon crashed during execution", &Default::default())
+            .await
+            .expect("recover");
+        assert_eq!(recovered, 1);
+
+        let again = db
+            .claim_due_retries(chrono::Utc::now().timestamp() + 1)
+            .await
+            .expect("claim");
+        assert_eq!(again.len(), 1, "the retry waits for a run that is dead");
+        assert_eq!(again[0].task.retry_count, 1);
+    }
+
+    /// A one-shot is `completed` from the moment its fire is claimed. Its
+    /// retry must still run; a paused task's must not.
+    #[tokio::test]
+    async fn a_one_shot_retry_is_claimed_after_its_fire_completed_the_task() {
+        let db = Database::test_db().await;
+        let now = chrono::Utc::now().timestamp();
+        let mut reminder = spec("reminder", now - 10);
+        reminder.schedule_type = crate::tasks::SCHEDULE_TYPE_ONCE;
+        reminder.schedule_expr = "";
+        db.create_task_with_options(&reminder, &TaskCreateOptions::default())
+            .await
+            .expect("create");
+
+        let fire = db.claim_due_tasks(now).await.expect("claim");
+        assert_eq!(fire.len(), 1);
+        let row = db.get_task_by_id("reminder").await.unwrap().unwrap();
+        assert_eq!(row.status, crate::tasks::TASK_STATUS_COMPLETED);
+        // The fire hits a transient error and arms a retry.
+        db.complete_task_run(fire[0].run_id, 10, None, Some("HTTP 429"))
+            .await
+            .expect("settle");
+        db.set_task_retry("reminder", 1, "HTTP 429", now + 30)
+            .await
+            .expect("arm retry");
+
+        let retry = db.claim_due_retries(now + 31).await.expect("claim");
+        assert_eq!(retry.len(), 1, "the one-shot's retry never fired");
+        assert_eq!(retry[0].task.id, "reminder");
+
+        // A recurring task the user paused, or completed, gets no retry.
+        for (id, status) in [
+            ("paused", crate::tasks::TASK_STATUS_PAUSED),
+            ("done", crate::tasks::TASK_STATUS_COMPLETED),
+        ] {
+            db.create_task_with_options(&spec(id, now + 3600), &TaskCreateOptions::default())
+                .await
+                .expect("create");
+            db.set_task_retry(id, 1, "HTTP 503", now - 5).await.unwrap();
+            db.update_task_status(id, status).await.unwrap();
+        }
+        let claimed = db.claim_due_retries(now + 3600).await.expect("claim");
+        assert!(
+            claimed
+                .iter()
+                .all(|c| c.task.id != "paused" && c.task.id != "done"),
+            "a retry ran for a task that is not active"
+        );
     }
 
     /// A task created with `paused` is paused in the same write: an overdue

@@ -106,29 +106,49 @@ impl DiscordChannel {
         if !mime.starts_with("audio/") {
             return None;
         }
-        let resp = match self.client.http().get(&att.url).send().await {
-            Ok(resp) if resp.status().is_success() => resp,
-            Ok(resp) => {
-                tracing::warn!(status = %resp.status(), "discord: attachment fetch returned non-success");
-                return None;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "discord: attachment fetch failed");
-                return None;
-            }
-        };
-        let bytes = match resp.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::warn!(error = %e, "discord: read attachment bytes failed");
-                return None;
-            }
-        };
+        let bytes = fetch_attachment_capped(
+            self.client.http(),
+            &att.url,
+            crate::constants::ATTACHMENT_DOWNLOAD_MAX_BYTES,
+        )
+        .await?;
         let fname = att
             .filename
             .clone()
             .unwrap_or_else(|| "discord-voice.audio".to_string());
         voice::transcribe_or_warn(transcriber, &bytes, mime, &fname, "discord").await
+    }
+}
+
+/// Fetch one attachment into memory, at most `max_bytes` of it. `None`, with
+/// a warning, on a failed request, an error status or a larger body: the
+/// history line is then shown without its transcript.
+///
+/// The cap is enforced while the body streams. Channel history is read for
+/// context on every guild interaction, so without it one large "audio" file
+/// posted in a channel is buffered whole on each of them.
+async fn fetch_attachment_capped(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let resp = match http.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            tracing::warn!(status = %resp.status(), "discord: attachment fetch returned non-success");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "discord: attachment fetch failed");
+            return None;
+        }
+    };
+    match cortex::media::read_body_capped(resp, max_bytes, "Discord attachment").await {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            tracing::warn!(error = %e, "discord: read attachment bytes failed");
+            None
+        }
     }
 }
 
@@ -409,6 +429,36 @@ mod tests {
             cortex::config::Config::default(),
         );
         assert_eq!(channel.names(), vec!["discord"]);
+    }
+
+    #[tokio::test]
+    async fn attachment_fetch_stops_at_the_size_cap() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/voice.ogg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 4096]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gone.ogg"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let url = format!("{}/voice.ogg", server.uri());
+
+        let bytes = fetch_attachment_capped(&http, &url, 4096).await;
+        assert_eq!(
+            bytes.map(|b| b.len()),
+            Some(4096),
+            "a body at the cap is read"
+        );
+        assert!(
+            fetch_attachment_capped(&http, &url, 4095).await.is_none(),
+            "a body over the cap is refused"
+        );
+        let gone = format!("{}/gone.ogg", server.uri());
+        assert!(fetch_attachment_capped(&http, &gone, 4096).await.is_none());
     }
 
     #[tokio::test]

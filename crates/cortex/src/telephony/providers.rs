@@ -477,7 +477,7 @@ static PROVIDERS: &[TelephonyProviderDef] = &[
                 bail!("Twilio needs your Account SID. Add it under Settings → Advanced → Voice & phone.");
             }
             Ok(Box::new(TwilioProvider {
-                client: crate::http::shared().clone(),
+                client: crate::http::credentialed().clone(),
                 default_caller_id: cx.setting_or_credential("", "TWILIO_PHONE_NUMBER"),
                 account_sid,
                 auth_token: cx.api_key,
@@ -498,7 +498,7 @@ static PROVIDERS: &[TelephonyProviderDef] = &[
         uses_account_id: false,
         build: |cx| {
             Ok(Box::new(VapiProvider {
-                client: crate::http::shared().clone(),
+                client: crate::http::credentialed().clone(),
                 default_caller_id: cx.setting_or_credential("", "VAPI_PHONE_NUMBER_ID"),
                 api_key: cx.api_key,
                 base_url: cx.base_url,
@@ -518,7 +518,7 @@ static PROVIDERS: &[TelephonyProviderDef] = &[
         uses_account_id: false,
         build: |cx| {
             Ok(Box::new(BlandProvider {
-                client: crate::http::shared().clone(),
+                client: crate::http::credentialed().clone(),
                 api_key: cx.api_key,
                 base_url: cx.base_url,
             }))
@@ -537,7 +537,7 @@ static PROVIDERS: &[TelephonyProviderDef] = &[
         uses_account_id: false,
         build: |cx| {
             Ok(Box::new(ElevenLabsAgentProvider {
-                client: crate::http::shared().clone(),
+                client: crate::http::credentialed().clone(),
                 api_key: cx.api_key,
                 base_url: cx.base_url,
             }))

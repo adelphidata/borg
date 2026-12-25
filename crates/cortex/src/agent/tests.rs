@@ -449,6 +449,76 @@ async fn compaction_retries_with_primary_model_when_override_fails() {
     );
 }
 
+/// A compaction pass must buy room for the turns that follow. One that only
+/// gets back under the trigger keeps a tail as large as the budget, so the
+/// next message is over it again and every turn pays for a new summary.
+#[tokio::test]
+async fn a_compaction_pass_leaves_room_for_the_next_turns() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _mirror = super::prompt_assembly::lock_compaction_outage_mirror().await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"summary of earlier work\"}}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    std::env::set_var("BORG_COMPACTION_HEADROOM_TEST_KEY", "headroom-test-key");
+    let mut config = Config::default();
+    config.llm.provider = Some("openai".into());
+    config.llm.model = "summarizer-model".into();
+    config.llm.base_url = Some(format!("{}/v1/chat/completions", server.uri()));
+    config.llm.api_key_env = "BORG_COMPACTION_HEADROOM_TEST_KEY".into();
+    config.llm.max_retries = 0;
+    config.conversation.max_history_tokens = 2000;
+    config.memory.flush_before_compaction = false;
+
+    let mut agent = minimal_test_agent(config);
+    let filler = |i: usize| {
+        crate::types::Message::user(format!(
+            "message {i}: {}",
+            "long filler text about ongoing work ".repeat(10)
+        ))
+    };
+    let budget = agent.effective_history_budget();
+    let mut i = 0;
+    while crate::conversation::history_tokens(&agent.history) <= budget {
+        agent.history.push(filler(i));
+        i += 1;
+    }
+
+    let (tx, _rx) = mpsc::channel(64);
+    agent
+        .compact_history_if_needed(&tx)
+        .await
+        .expect("compaction");
+    let after = crate::conversation::history_tokens(&agent.history);
+    assert!(
+        after <= budget * 7 / 10,
+        "a pass must end well below the trigger: {after} of {budget} tokens"
+    );
+
+    // The next few turns fit; none of them pays for another summary.
+    for _ in 0..3 {
+        agent.history.push(filler(i));
+        i += 1;
+        agent
+            .compact_history_if_needed(&tx)
+            .await
+            .expect("no second pass");
+    }
+    let calls = server.received_requests().await.expect("recorded").len();
+    assert_eq!(calls, 1, "the turns after a pass must not summarize again");
+}
+
 /// Mount a dead `[compaction]` override model and a live primary model on
 /// one mock endpoint, keyed on the model name in the request body.
 async fn mount_dead_override_live_primary(server: &wiremock::MockServer) {
@@ -1827,7 +1897,7 @@ async fn dispatch_parallel_safe_tool_read_file_returns_content() {
     let (tx, _rx) = mpsc::channel(8);
 
     let args = serde_json::json!({"path": path.to_str().unwrap()}).to_string();
-    let out = dispatch_parallel_safe_tool("read_file", &args, &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", &args, &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1844,7 +1914,7 @@ async fn dispatch_parallel_safe_tool_rejects_unsafe_tool_name() {
     // silently misbehaving.
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
-    let result = dispatch_parallel_safe_tool("run_shell", "{}", &config, &tx, None).await;
+    let result = dispatch_parallel_safe_tool("run_shell", "{}", &config, &tx, None, None).await;
     assert!(result.is_err(), "unsafe tool must return Err");
     let msg = format!("{}", result.unwrap_err());
     assert!(
@@ -1857,7 +1927,7 @@ async fn dispatch_parallel_safe_tool_rejects_unsafe_tool_name() {
 async fn dispatch_parallel_safe_tool_invalid_json_returns_text() {
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
-    let out = dispatch_parallel_safe_tool("read_file", "not json", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", "not json", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1876,7 +1946,7 @@ async fn dispatch_parallel_safe_tool_rejects_non_object_args() {
     let config = Config::default();
     let (tx, _rx) = mpsc::channel(8);
     for bad in ["\"/etc/passwd\"", "42", "[1,2,3]", "true"] {
-        let out = dispatch_parallel_safe_tool("read_file", bad, &config, &tx, None)
+        let out = dispatch_parallel_safe_tool("read_file", bad, &config, &tx, None, None)
             .await
             .unwrap();
         let text = match out {
@@ -1901,7 +1971,7 @@ async fn dispatch_parallel_safe_tool_recovers_double_encoded_object_args() {
     let (tx, _rx) = mpsc::channel(8);
     // args_json is a JSON *string* whose contents are the real argument object.
     let double_encoded = serde_json::to_string(&r#"{"path":"/etc/hostname"}"#).unwrap();
-    let out = dispatch_parallel_safe_tool("read_file", &double_encoded, &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", &double_encoded, &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1924,7 +1994,7 @@ async fn dispatch_parallel_safe_tool_null_args_normalize_to_empty_object() {
     let (tx, _rx) = mpsc::channel(8);
 
     // list_skills takes no args → null-as-{} must not be rejected as non-object.
-    let out = dispatch_parallel_safe_tool("list_skills", "null", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("list_skills", "null", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {
@@ -1937,7 +2007,7 @@ async fn dispatch_parallel_safe_tool_null_args_normalize_to_empty_object() {
     );
 
     // read_file requires `path` → null-as-{} reaches parse and fails there.
-    let out = dispatch_parallel_safe_tool("read_file", "null", &config, &tx, None)
+    let out = dispatch_parallel_safe_tool("read_file", "null", &config, &tx, None, None)
         .await
         .unwrap();
     let text = match out {

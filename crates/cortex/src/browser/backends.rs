@@ -251,10 +251,10 @@ async fn close_firecrawl(cfg: &BrowserConfig, id: &str) -> Result<()> {
 /// Per-call timeouts are applied on the request builder (see [`req_timeout`]),
 /// not baked into the client, so each call still honors `startup_timeout_ms`.
 fn http_client() -> &'static reqwest::Client {
-    // This backend set no options of its own, so it uses the workspace client
-    // and inherits its timeouts. Every call below still applies its own
-    // per-request budget from `req_timeout`.
-    crate::http::shared()
+    // The workspace client that stops at a cross-origin redirect: these calls
+    // carry the backend's API key in a custom header. Every call below still
+    // applies its own per-request budget from `req_timeout`.
+    crate::http::credentialed()
 }
 
 /// Per-request timeout for a remote-backend control-plane call.

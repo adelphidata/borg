@@ -135,6 +135,35 @@ pub(super) fn sanitize_user_text(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// One line of shell output. A progress bar redraws its row with `\r`; the
+/// row shows the last frame, as a terminal does, not every frame joined into
+/// one line.
+///
+/// Only for shell output. The text of any other tool is shown whole: the
+/// model reads all of it, and text before a `\r` must not be out of the
+/// person's view.
+fn parse_shell_line(text: &str, fallback_style: Style) -> Line<'static> {
+    parse_ansi_line(cortex::util::ansi::last_redraw(text), fallback_style)
+}
+
+/// Text that is safe to print in the transcript. ESC is removed, so a
+/// sequence that ansi-to-tui did not parse cannot repaint the screen. Each
+/// other control character except tab becomes its visible picture (`\r`
+/// shows as `␍`): printed raw, a carriage return or a backspace makes the
+/// terminal write later text over earlier text, and the person would not see
+/// words that the model reads.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\x1b' => None,
+            '\t' => Some(c),
+            '\x7f' => Some('\u{2421}'),
+            c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32),
+            c => Some(c),
+        })
+        .collect()
+}
+
 /// Parse a single line of tool output, honoring embedded ANSI escape
 /// sequences (colors / bold / etc.) so output from `cargo`, `git`,
 /// `pytest`, etc. retains its meaning. `fallback_style` is applied to
@@ -180,12 +209,12 @@ fn parse_ansi_line(text: &str, fallback_style: Style) -> Line<'static> {
                     // passes non-SGR control sequences (clear-screen, cursor
                     // moves, OSC) through to span text. Strip ESC bytes so a
                     // hostile tool can't repaint or wreck the transcript.
-                    let safe: String = s.content.chars().filter(|&c| c != '\x1b').collect();
+                    let safe = printable(&s.content);
                     Span::styled(safe, merged)
                 })
                 .collect();
             if spans.is_empty() {
-                let safe: String = text.chars().filter(|&c| c != '\x1b').collect();
+                let safe = printable(text);
                 Line::from(Span::styled(safe, fallback_style))
             } else {
                 Line::from(spans)
@@ -193,7 +222,7 @@ fn parse_ansi_line(text: &str, fallback_style: Style) -> Line<'static> {
         }
         Err(e) => {
             tracing::warn!("ansi-to-tui parse failed: {e}; falling back to plain text");
-            let safe: String = text.chars().filter(|&c| c != '\x1b').collect();
+            let safe = printable(text);
             Line::from(Span::styled(safe, fallback_style))
         }
     }
@@ -768,7 +797,7 @@ fn render_shell_result(
         let body_lines: Vec<Line<'static>> = trimmed
             .lines()
             .map(|l| {
-                let parsed = parse_ansi_line(l, dim);
+                let parsed = parse_shell_line(l, dim);
                 line_utils::truncate_line_with_ellipsis(parsed, hard_cap)
             })
             .collect();
@@ -1629,7 +1658,7 @@ fn render_tool_streaming(
         } else {
             theme::dim()
         };
-        let parsed = parse_ansi_line(line_text, style);
+        let parsed = parse_shell_line(line_text, style);
         let truncated = line_utils::truncate_line_with_ellipsis(parsed, hard_cap);
         let prefix = if *is_stderr { "! " } else { "\u{2502} " };
         let mut spans = vec![Span::styled(format!("  {prefix}"), style)];
