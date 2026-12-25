@@ -2043,7 +2043,12 @@ mod tests {
         // always part of the effective list.
         assert_eq!(
             config.security.blocked_paths,
-            vec![".ssh", ".env", ".codex/auth.json", ".claude/.credentials.json"]
+            vec![
+                ".ssh",
+                ".env",
+                ".codex/auth.json",
+                ".claude/.credentials.json"
+            ]
         );
     }
 
