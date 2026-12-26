@@ -1881,10 +1881,12 @@ pub(crate) struct SkippedActions {
 }
 
 impl SkippedActions {
-    /// Record the action an approval request asked about.
+    /// Record the action an approval request asked about. The line is kept
+    /// in the run's result and can go out to a channel, and a tool call's
+    /// arguments are in it, so secrets are masked here.
     pub(crate) fn note(&mut self, request: &str) {
         self.private |= cortex::approval::is_protected_read(request);
-        let action = skipped_action_line(request);
+        let action = cortex::security::secrets::redact_secrets(&skipped_action_line(request));
         if !self.actions.contains(&action) {
             self.actions.push(action);
         }
@@ -1893,6 +1895,19 @@ impl SkippedActions {
     /// Whether the run took every action it wanted to.
     pub(crate) fn is_empty(&self) -> bool {
         self.actions.is_empty()
+    }
+
+    /// The action asked about last.
+    pub(crate) fn last(&self) -> Option<&str> {
+        self.actions.last().map(String::as_str)
+    }
+
+    /// How many actions were left undone, in words for a status line.
+    pub(crate) fn count_words(&self) -> String {
+        match self.actions.len() {
+            1 => "1 step was not run: it needs approval.".to_string(),
+            n => format!("{n} steps were not run: they need approval."),
+        }
     }
 }
 

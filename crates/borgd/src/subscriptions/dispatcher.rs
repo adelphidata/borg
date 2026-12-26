@@ -327,6 +327,12 @@ mod tests {
         defer: std::sync::atomic::AtomicBool,
         /// `borg pause` is on.
         stopped: std::sync::atomic::AtomicBool,
+        /// Something that is not a turn holds the session: a turn is refused.
+        held: std::sync::atomic::AtomicBool,
+        /// An action every turn asks approval for, before it replies.
+        asks: Option<String>,
+        /// A window has the conversation open.
+        watched: std::sync::atomic::AtomicBool,
         deferrals: std::sync::atomic::AtomicUsize,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
         peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -368,6 +374,8 @@ mod tests {
             self.turns.lock().unwrap().push(turn);
             let (tx, rx) = mpsc::channel(4);
             let reply = self.reply.clone();
+            let asks = self.asks.clone();
+            let held = self.held.load(Ordering::SeqCst);
             let turn_ms = self.turn_ms;
             let (in_flight, peak) = (self.in_flight.clone(), self.peak.clone());
             let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -375,10 +383,15 @@ mod tests {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(turn_ms)).await;
                 let evt = match reply {
+                    _ if held => AgentEvent::Error(crate::session::backend::TURN_OVERLAP.into()),
                     Some(text) => AgentEvent::TextDelta(text),
                     None => AgentEvent::Error("provider down".into()),
                 };
                 in_flight.fetch_sub(1, Ordering::SeqCst);
+                if let Some(text) = asks {
+                    let category = crate::session::convert::PROMPT_REQUEST_APPROVAL.to_string();
+                    let _ = tx.send(AgentEvent::SystemNotice { category, text }).await;
+                }
                 let _ = tx.send(evt).await;
             });
             Ok((rx, CancellationToken::new()))
@@ -389,7 +402,7 @@ mod tests {
         }
 
         fn is_watched(&self, _session_key: &str) -> bool {
-            false
+            self.watched.load(Ordering::SeqCst)
         }
 
         async fn emergency_stopped(&self) -> bool {
@@ -693,6 +706,62 @@ mod tests {
             events[0].status, "succeeded",
             "it runs once turns start again"
         );
+    }
+
+    /// Seen in review: a compaction or a shell command typed in the
+    /// subscription's conversation holds the session without a turn, the
+    /// run's turn is refused, and the events were closed as failed.
+    #[tokio::test]
+    async fn a_run_whose_session_is_held_hands_its_events_back() {
+        let _home = crate::test_env::IsolatedHome::new();
+        let db = Database::open().await.unwrap();
+        let sub = active_sub(&db, None).await;
+        add_event(&db, &sub, "a", None).await;
+        let host = RecordingHost::with(Some("done"), |h| h.held = true.into());
+        let running = start(host.clone(), Config::default());
+        assert!(eventually(|| host.turn_count() >= 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(statuses(&db, &sub).await, vec!["pending"], "not failed");
+        assert!(host.turn_count() <= 5, "held back, not tried in a loop");
+
+        host.held.store(false, Ordering::SeqCst);
+        wake::poke();
+        let events = settled(&db, &sub).await;
+        stop(running).await;
+        assert_eq!(events[0].status, "succeeded");
+    }
+
+    /// An approval asked with nobody there is left undone and listed; the
+    /// subscription shows it needs a person. With a window open on the
+    /// conversation the card is the person's to answer, and nothing is
+    /// listed as skipped.
+    #[tokio::test]
+    async fn a_skipped_approval_is_listed_only_when_nobody_was_there() {
+        let _home = crate::test_env::IsolatedHome::new();
+        let db = Database::open().await.unwrap();
+        let sub = active_sub(&db, None).await;
+        add_event(&db, &sub, "a", None).await;
+        let host = RecordingHost::with(Some("Found the cause."), |h| {
+            h.asks = Some("gh run view 7 --log".into());
+        });
+        let running = start(host.clone(), Config::default());
+        let events = settled(&db, &sub).await;
+        assert_eq!(events[0].status, "succeeded");
+        let reply = events[0].result.clone().unwrap();
+        assert!(reply.starts_with("Found the cause.\n\nNot run,"), "{reply}");
+        assert!(reply.contains("- gh run view 7 --log"), "{reply}");
+        assert_eq!(
+            events[0].error.as_deref(),
+            Some("1 step was not run: it needs approval.")
+        );
+
+        host.watched.store(true, Ordering::SeqCst);
+        add_event(&db, &sub, "b", None).await;
+        wake::poke();
+        let events = settled(&db, &sub).await;
+        stop(running).await;
+        assert_eq!(events[0].result.as_deref(), Some("Found the cause."));
+        assert_eq!(events[0].error, None);
     }
 
     #[tokio::test]

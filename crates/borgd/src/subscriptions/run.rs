@@ -19,6 +19,7 @@ use gateway::{InboundTurn, TurnKind};
 use super::bus::{kind, SubscriptionActivity, SubscriptionBus};
 use super::RunHost;
 use crate::heartbeat::{collect_turn, CollectOutcome};
+use crate::session::backend::TURN_OVERLAP;
 use crate::task_runner::{with_skipped_actions, SkippedActions};
 
 /// Events handled by one run, the first one included. The rest wait for the
@@ -46,17 +47,30 @@ pub(crate) struct RunOutcome {
 /// How a subscription gets its skipped steps run.
 const SKIPPED_WAY_OUT: &str = "Turn off \"Ask before making changes\" in Settings to let subscription runs act on their own, or run these steps from a chat.";
 
+/// The approvals one run asked for, by whether anybody could answer.
+#[derive(Debug, Default)]
+pub(crate) struct Approvals {
+    /// Asked with nobody there: the turn went on without these actions.
+    pub skipped: SkippedActions,
+    /// Asked while a window had the conversation open: the card was there,
+    /// and the turn waited for the person.
+    pub awaited: SkippedActions,
+}
+
 /// Map how the turn ended to a run outcome. Pure, so the mapping is tested
 /// without an agent.
 ///
-/// `skipped` holds the actions the turn went on without. They are reported
-/// even when the reply is the silence marker: a run that could not do what
-/// it tried is not one where nothing needed attention.
+/// The actions the turn went on without are reported even when the reply is
+/// the silence marker: a run that could not do what it tried is not one
+/// where nothing needed attention. They are the run's error too, so the
+/// subscription shows that it needs a person, run after run, and not a row
+/// of runs that are done.
 pub(crate) fn outcome_of(
     collected: CollectOutcome,
     timeout_secs: u64,
-    skipped: &SkippedActions,
+    approvals: &Approvals,
 ) -> RunOutcome {
+    let skipped = &approvals.skipped;
     match collected {
         CollectOutcome::Completed(text) => {
             let text = text.trim();
@@ -72,16 +86,23 @@ pub(crate) fn outcome_of(
                 RunOutcome {
                     status: event_status::SUCCEEDED,
                     result: Some(with_skipped_actions(reply, skipped, SKIPPED_WAY_OUT)),
-                    error: None,
+                    error: (!skipped.is_empty()).then(|| skipped.count_words()),
                 }
             }
         }
         CollectOutcome::Timeout => RunOutcome {
             status: event_status::FAILED,
             result: None,
-            error: Some(format!(
-                "Took longer than {timeout_secs} seconds and was stopped. Give it more time in Advanced, or narrow the instruction."
-            )),
+            // More time would not have helped a run that sat on a card
+            // nobody answered.
+            error: Some(match approvals.awaited.last() {
+                Some(action) => format!(
+                    "Took longer than {timeout_secs} seconds and was stopped. It asked for approval in the open conversation and nobody answered there: {action}"
+                ),
+                None => format!(
+                    "Took longer than {timeout_secs} seconds and was stopped. Give it more time in Advanced, or narrow the instruction."
+                ),
+            }),
         },
         CollectOutcome::Failed(error) => RunOutcome {
             status: event_status::FAILED,
@@ -270,7 +291,7 @@ pub(crate) async fn execute(
         images: Vec::new(),
         kind: TurnKind::Internal,
     };
-    let mut skipped = SkippedActions::default();
+    let mut approvals = Approvals::default();
     let collected = match host.start_turn(turn).await {
         // A pre-cancelled token is the executor's "deferred": the emergency
         // stop holds, or the user started a turn in the session after the
@@ -292,8 +313,10 @@ pub(crate) async fn execute(
             // without that action. With the session open in a window the
             // card is there, and the run waits for the answer.
             let collected = collect_turn(rx, cancel, Duration::from_secs(timeout_secs), |ask| {
-                if !host.is_watched(&key) {
-                    skipped.note(ask);
+                if host.is_watched(&key) {
+                    approvals.awaited.note(ask);
+                } else {
+                    approvals.skipped.note(ask);
                 }
                 true
             })
@@ -306,7 +329,15 @@ pub(crate) async fn execute(
             CollectOutcome::Failed(format!("Borg could not start the run: {e}"))
         }
     };
-    let mut outcome = outcome_of(collected, timeout_secs, &skipped);
+    // Something that is not a turn held the session past the turn's short
+    // wait: a compaction, or a shell command typed there. No turn ran, so
+    // the events wait again; failing the run would use them up.
+    if matches!(&collected, CollectOutcome::Failed(why) if why == TURN_OVERLAP) {
+        db.release_subscription_run(&run_id).await?;
+        tracing::info!(subscription = %sub.id, "subscription run found its session held; events wait again");
+        return Ok(Ended::Deferred);
+    }
+    let mut outcome = outcome_of(collected, timeout_secs, &approvals);
 
     if outcome.status == event_status::SUCCEEDED {
         if let Some(reply) = outcome.result.as_deref() {
@@ -472,10 +503,10 @@ mod tests {
         assert!(!prompt_view(github, "not json").urgent);
     }
 
-    fn skipped(requests: &[&str]) -> SkippedActions {
-        let mut skipped = SkippedActions::default();
-        requests.iter().for_each(|r| skipped.note(r));
-        skipped
+    fn skipped(requests: &[&str]) -> Approvals {
+        let mut approvals = Approvals::default();
+        requests.iter().for_each(|r| approvals.skipped.note(r));
+        approvals
     }
 
     /// A run that could not take an action still reports: what it found, then
@@ -504,7 +535,28 @@ mod tests {
             reply.contains("subscription runs act on their own"),
             "{reply}"
         );
-        assert_eq!(got.error, None);
+        // The subscription shows that it needs a person.
+        assert_eq!(
+            got.error.as_deref(),
+            Some("1 step was not run: it needs approval.")
+        );
+        assert_eq!(
+            done("Done.", &["rm a", "rm b"]).error.as_deref(),
+            Some("2 steps were not run: they need approval.")
+        );
+        assert_eq!(done("Done.", &[]).error, None);
+
+        // A secret in a skipped action is masked before it is stored or sent.
+        let reply = done(
+            "Done.",
+            &["curl -H 'Authorization: Bearer sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' x"],
+        )
+        .result
+        .expect("a reply");
+        assert!(
+            !reply.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{reply}"
+        );
 
         // Silence with an action left undone is not "nothing needed
         // attention": the note goes out, without the marker.
@@ -526,6 +578,27 @@ mod tests {
         let failed = outcome_of(CollectOutcome::Timeout, 300, &skipped(&["rm -rf build"]));
         assert_eq!(failed.status, event_status::FAILED);
         assert_eq!(failed.result, None);
+        assert!(failed.error.unwrap().contains("Give it more time"));
+    }
+
+    /// With the conversation open the card waits for a person. A run that
+    /// ran out of time there says so, and does not advise more time.
+    #[test]
+    fn a_run_that_timed_out_on_an_open_approval_card_says_what_it_waited_for() {
+        let mut approvals = Approvals::default();
+        approvals.awaited.note("gh run view 7 --log");
+        let failed = outcome_of(CollectOutcome::Timeout, 300, &approvals);
+        assert_eq!(failed.status, event_status::FAILED);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("Took longer than 300 seconds and was stopped. It asked for approval in the open conversation and nobody answered there: gh run view 7 --log")
+        );
+        // An approval that was answered is not something left undone.
+        let done = outcome_of(CollectOutcome::Completed("Done.".into()), 300, &approvals);
+        assert_eq!(
+            (done.status, done.result.as_deref(), done.error),
+            (event_status::SUCCEEDED, Some("Done."), None)
+        );
     }
 
     #[test]
@@ -560,7 +633,7 @@ mod tests {
         ];
         for (collected, want, has_result) in cases {
             let label = format!("{collected:?}");
-            let got = outcome_of(collected, 300, &SkippedActions::default());
+            let got = outcome_of(collected, 300, &Approvals::default());
             assert_eq!(got.status, want, "{label}");
             assert_eq!(got.result.is_some(), has_result, "{label}");
             assert_eq!(got.error.is_some(), want == event_status::FAILED, "{label}");
@@ -569,14 +642,14 @@ mod tests {
             outcome_of(
                 CollectOutcome::Completed(" ok ".into()),
                 1,
-                &SkippedActions::default()
+                &Approvals::default()
             )
             .result
             .as_deref(),
             Some("ok")
         );
         assert!(
-            outcome_of(CollectOutcome::Timeout, 42, &SkippedActions::default())
+            outcome_of(CollectOutcome::Timeout, 42, &Approvals::default())
                 .error
                 .unwrap()
                 .contains("42 seconds")

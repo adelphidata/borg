@@ -105,10 +105,15 @@ admits (Slack allowlist, approved Telegram senders) and never Borg's own
 messages.
 
 A Slack reaction (`reaction_added`, with the `reactions:read` scope) is a
-`reaction` event. It never starts a chat turn. Its text is the message it is
-on, so a phrase filter applies to that message, and a reply to "where it came
-from" goes in that message's thread. The same emoji on the same message again
-is a repeat. Borg's own reactions are ignored.
+`reaction` event. It never starts a chat turn, and it reaches only a
+subscription that asks for reactions: one whose filter names a `reaction`, or
+the kind `reaction`. A filter written for messages does not get the same
+message again for every emoji put on it. A reaction's text is the message it
+is on, so a phrase filter applies to that message, and a reply to "where it
+came from" goes in that message's thread. A mention in that message does not
+make the reaction a mention. The same emoji on the same message again is a
+repeat. Borg's own reactions are ignored. Borg reads the message from Slack
+only for a reaction a subscription can take.
 
 ### Microsoft 365
 
@@ -128,6 +133,8 @@ Borg reads the shape:
 A `kind` field the flow adds itself wins. `importance` maps to severity: high
 is error, urgent (Teams) is critical, so `severity_min` keeps only the marked
 ones. Phrase filters and the run read the body as text, not as Outlook's HTML.
+A mail too large to store whole is stored with its body as text, so the
+message is kept and the markup is not.
 
 ## Bursts and loops
 
@@ -165,8 +172,10 @@ instruction did not cover the events, or left the choice to Borg and nothing
 needed attention; it is recorded and not delivered.
 
 With "Ask before making changes" on, a step that needs approval is skipped
-when nobody has the subscription's conversation open. The run finishes, and
-its reply ends with the list of what was not run. See
+when nobody has the subscription's conversation open. The run finishes, its
+reply ends with the list of what was not run, and the subscription shows that
+it needs you. With the conversation open the approval card waits there for
+your answer; a run that times out on it says which step it waited for. See
 [approvals](approvals.md).
 
 ## Delivery

@@ -29,6 +29,23 @@ const SESSION_LEASE_TTL_SECS: i64 = 3600;
 /// that only reads it.
 const AGENT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// What a turn reports when the agent stays held past [`AGENT_LOCK_WAIT`].
+/// A caller that can run its turn later (a subscription run) knows the
+/// refusal by this text.
+pub const TURN_OVERLAP: &str =
+    "Another turn is still running in this session. Wait for it to finish, or stop it first.";
+
+/// `held`, waiting at most `wait` for whoever has it.
+async fn lock_within<T>(
+    held: &Mutex<T>,
+    wait: std::time::Duration,
+) -> Option<tokio::sync::MutexGuard<'_, T>> {
+    if let Ok(guard) = held.try_lock() {
+        return Some(guard);
+    }
+    tokio::time::timeout(wait, held.lock()).await.ok()
+}
+
 /// Outcome of taking the per-session lease for a turn.
 enum LeaseStatus {
     /// This worker owns the session — proceed.
@@ -409,22 +426,16 @@ impl AgentBackend {
         &self,
         event_tx: &mpsc::Sender<AgentEvent>,
     ) -> Option<tokio::sync::MutexGuard<'_, Agent>> {
-        if let Ok(agent) = self.agent.try_lock() {
-            return Some(agent);
-        }
         let asked = std::time::Instant::now();
-        if let Ok(agent) = tokio::time::timeout(AGENT_LOCK_WAIT, self.agent.lock()).await {
-            tracing::debug!(
-                session_id = %self.session_id,
-                waited_ms = asked.elapsed().as_millis() as u64,
-                "turn waited for the agent"
-            );
+        if let Some(agent) = lock_within(&self.agent, AGENT_LOCK_WAIT).await {
+            let waited_ms = asked.elapsed().as_millis() as u64;
+            if waited_ms > 0 {
+                tracing::debug!(session_id = %self.session_id, waited_ms, "turn waited for the agent");
+            }
             return Some(agent);
         }
-        let msg =
-            "Another turn is still running in this session. Wait for it to finish, or stop it first.";
-        tracing::warn!(session_id = %self.session_id, "{msg}");
-        if let Err(e) = event_tx.send(AgentEvent::Error(msg.into())).await {
+        tracing::warn!(session_id = %self.session_id, "{TURN_OVERLAP}");
+        if let Err(e) = event_tx.send(AgentEvent::Error(TURN_OVERLAP.into())).await {
             tracing::warn!(error = %e, "failed to surface concurrent-turn error");
         }
         None
@@ -841,7 +852,7 @@ impl SessionBackend for AgentBackend {
         // connection) drops this call. The work must not stop with it and
         // leave the folder between two states.
         let work = tokio::spawn(async move {
-            let Ok(mut agent) = tokio::time::timeout(AGENT_LOCK_WAIT, held_by.lock()).await else {
+            let Some(mut agent) = lock_within(&held_by, AGENT_LOCK_WAIT).await else {
                 return Ok(RollbackReply {
                     report: "A turn is still running. Wait for it to finish, or stop it first."
                         .to_string(),
@@ -1280,6 +1291,42 @@ mod tests {
     /// thread mid-turn. Symptom in production: `/poke` shows the local
     /// "*poked Borggundy*" line but no heartbeat response — the panic
     /// aborts the worker that was streaming bus events back to the TUI.
+    /// Seen live: a window reading the conversation as a turn ended held
+    /// the agent for 150 ms, and the subscription run queued behind that
+    /// turn was refused. A short holder is waited out; one that stays is
+    /// not, so a second `Send` never hangs.
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_is_waited_for_a_moment_and_no_longer() {
+        let held = std::sync::Arc::new(Mutex::new(7i64));
+        let wait = std::time::Duration::from_millis(750);
+        let hold_for = |ms: u64| {
+            let held = held.clone();
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let holder = tokio::spawn(async move {
+                let _guard = held.lock().await;
+                let _ = locked_tx.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            });
+            (holder, locked_rx)
+        };
+
+        assert_eq!(lock_within(&held, wait).await.as_deref(), Some(&7), "free");
+
+        let (holder, locked) = hold_for(700);
+        locked.await.expect("the holder has the lock");
+        let asked = tokio::time::Instant::now();
+        assert_eq!(lock_within(&held, wait).await.as_deref(), Some(&7));
+        assert_eq!(asked.elapsed().as_millis(), 700, "as soon as it is free");
+        holder.await.expect("join");
+
+        let (holder, locked) = hold_for(5_000);
+        locked.await.expect("the holder has the lock");
+        let asked = tokio::time::Instant::now();
+        assert!(lock_within(&held, wait).await.is_none());
+        assert_eq!(asked.elapsed().as_millis(), 750, "given up after the wait");
+        holder.await.expect("join");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lock_agent_does_not_panic_inside_runtime() {
         // Models the production failure mode: a sync function using
