@@ -1,6 +1,6 @@
 {
   "name": "@borg/pbt",
-  "version": "0.6.0",
+  "version": "0.7.1",
   "private": true,
   "description": "Property-based browser tests for the web and desktop surfaces (Bombadil)",
   "license": "MIT",
