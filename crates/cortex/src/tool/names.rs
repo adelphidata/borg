@@ -46,6 +46,10 @@ pub const UPDATE_GOAL: &str = "update_goal";
 // ── Meetings ──
 pub const MEETINGS: &str = "meetings";
 
+// ── Artifacts ──
+/// Make a view for the user, change it, or read it back.
+pub const ARTIFACT: &str = "artifact";
+
 // ── Filesystem aliases ──
 pub const APPLY_SKILL_PATCH: &str = "apply_skill_patch";
 pub const CREATE_CHANNEL: &str = "create_channel";
@@ -124,6 +128,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     CREATE_GOAL,
     UPDATE_GOAL,
     MEETINGS,
+    ARTIFACT,
 ];
 
 /// Helper macro for action-based tool dispatch.

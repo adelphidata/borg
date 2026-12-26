@@ -99,6 +99,10 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
         tool_names::MEETINGS,
         "Read the user's recorded meetings: notes, summaries, transcripts",
     ),
+    (
+        tool_names::ARTIFACT,
+        "Show the user an interactive view (charts, tables, stats, forms) beside the conversation",
+    ),
 ];
 
 /// Build the core tool definitions sent to the LLM.
@@ -520,6 +524,29 @@ pub(crate) async fn core_tool_definitions_for(
                     "query": {"type": "string", "description": "Words to find, for search."},
                     "limit": {"type": "integer", "description": "Rows for list/search (default 10, max 50)."},
                     "max_chars": {"type": "integer", "description": "Transcript budget for get (default 20000)."}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        ));
+    }
+
+    // Views shown beside the conversation. Gated by `artifacts.enabled`. The
+    // schema stays small on purpose: the widget catalog is in the
+    // `generative-ui` skill, which loads when a request is about one.
+    if config.artifacts.enabled {
+        defs.push(ToolDefinition::new(
+            tool_names::ARTIFACT,
+            "Show the user an interactive view beside the conversation: charts, tables, headline numbers, forms. Use it when a result is easier to see or use than to read, such as a dashboard, a comparison, a report with numbers, or questions to answer in a form. action='create' makes a view from `datasets` and `widgets`; action='update' changes one by `id` and keeps whatever it does not name, so change a layout without sending the data again; action='read' returns a view's layout and columns, or with no id lists the views. Every change is a new version the user can step back from. The `generative-ui` skill has the widget catalog; read it before the first view. A fault in a view comes back as a list to fix.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "update", "read"]},
+                    "id": {"type": "string", "description": "The artifact, for update and read."},
+                    "title": {"type": "string", "description": "A short name the user sees."},
+                    "datasets": {"type": "object", "description": "Data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred."},
+                    "widgets": {"type": "array", "items": {"type": "object"}, "description": "The layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out, each data set is shown as a table."},
+                    "filters": {"type": "array", "items": {"type": "object"}, "description": "Controls that narrow every widget of a data set: [{\"dataset\":\"sales\",\"column\":\"region\"}]."}
                 },
                 "required": ["action"],
                 "additionalProperties": false

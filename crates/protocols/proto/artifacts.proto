@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package borg.artifacts.v1;
+
+// Artifacts: what Borg made for the person to look at and use, beside the
+// conversation it was made in. The agent makes and changes them with its
+// `artifact` tool; this service is how a surface lists them, reads one
+// version, and removes one. Every change is a new version and no version is
+// rewritten, so a surface can show any state an artifact has been in.
+service Artifacts {
+  // Artifacts, the most recently changed first: one conversation's, or all.
+  rpc ListArtifacts(ListArtifactsRequest) returns (ArtifactList);
+  // One artifact with the versions that are still kept.
+  rpc GetArtifact(ArtifactId) returns (Artifact);
+  // The content of one version.
+  rpc GetArtifactContent(ArtifactContentRequest) returns (ArtifactContent);
+  // Remove an artifact and every version of it.
+  rpc DeleteArtifact(ArtifactId) returns (Empty);
+}
+
+message Empty {}
+
+message ArtifactId {
+  string id = 1;
+}
+
+message ListArtifactsRequest {
+  // Only this conversation's. Empty lists every artifact.
+  string session_id = 1;
+  // Rows to return (default 50, max 200).
+  int32 limit = 2;
+}
+
+message ArtifactSummary {
+  string id = 1;
+  // The conversation it was made in.
+  string session_id = 2;
+  // "view": data sets and a layout of widgets, as JSON.
+  string kind = 3;
+  string title = 4;
+  // The newest version; versions count up from 1.
+  int64 version = 5;
+  int64 created_at = 6;
+  int64 updated_at = 7;
+}
+
+message ArtifactList {
+  repeated ArtifactSummary artifacts = 1;
+}
+
+message ArtifactVersion {
+  int64 version = 1;
+  // The title the artifact had at this version.
+  string title = 2;
+  int64 bytes = 3;
+  int64 created_at = 4;
+}
+
+message Artifact {
+  ArtifactSummary summary = 1;
+  // Newest first. Old versions past the cap are gone.
+  repeated ArtifactVersion versions = 2;
+}
+
+message ArtifactContentRequest {
+  string id = 1;
+  // 0 asks for the newest version.
+  int64 version = 2;
+}
+
+message ArtifactContent {
+  string id = 1;
+  int64 version = 2;
+  string kind = 3;
+  // The title at this version.
+  string title = 4;
+  // For a view, the checked view as JSON.
+  string content = 5;
+}

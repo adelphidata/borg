@@ -1,0 +1,19 @@
+{
+  "widget_types": ["stat", "chart", "table", "text", "form", "section"],
+  "chart_kinds": ["bar", "line", "area", "donut"],
+  "aggs": ["sum", "avg", "min", "max", "count"],
+  "sizes": ["small", "half", "full"],
+  "buckets": ["day", "week", "month", "quarter", "year"],
+  "chart_sorts": ["x", "value", "-value"],
+  "sort_dirs": ["asc", "desc"],
+  "column_types": ["text", "number", "date", "bool"],
+  "field_types": ["text", "textarea", "number", "date", "select", "checkbox"],
+  "limits": {
+    "rows": 5000,
+    "columns": 50,
+    "datasets": 12,
+    "widgets": 40,
+    "filters": 8,
+    "form_fields": 20
+  }
+}

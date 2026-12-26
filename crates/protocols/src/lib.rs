@@ -70,6 +70,12 @@ pub mod meetings {
     tonic::include_proto!("borg.meetings.v1");
 }
 
+/// Artifacts: views Borg made for the person, kept by version.
+pub mod artifacts {
+    #![allow(missing_docs, clippy::all)]
+    tonic::include_proto!("borg.artifacts.v1");
+}
+
 /// Re-export tonic for downstream crates so they don't have to pin a version.
 pub use tonic;
 

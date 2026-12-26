@@ -128,6 +128,7 @@ pub const APPROVAL_UNAVAILABLE: &str = "This action needs the user's approval an
 /// about each one would bury the questions that matter.
 const INTERNAL_TOOLS: &[&str] = &[
     tn::WRITE_MEMORY,
+    tn::ARTIFACT,
     tn::CREATE_GOAL,
     tn::UPDATE_GOAL,
     tn::SPAWN_AGENT,

@@ -31,6 +31,7 @@ const SNAPSHOT_BUDGET: Duration = Duration::from_secs(30);
 /// so a new tool gets an undo point by default.
 const NEVER_TOUCHES_WORKSPACE_FILES: &[&str] = &[
     names::APPLY_SKILL_PATCH,
+    names::ARTIFACT,
     names::BROWSER,
     names::CLOSE_AGENT,
     names::CREATE_CHANNEL,

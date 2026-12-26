@@ -1,4 +1,5 @@
 pub mod apns;
+pub mod artifacts;
 pub mod checkpoints;
 pub mod computer_use;
 pub mod consolidation;
@@ -49,6 +50,7 @@ pub(crate) fn creds_file_env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub use apns::ApnsConfig;
+pub use artifacts::ArtifactsConfig;
 pub use checkpoints::CheckpointsConfig;
 pub use computer_use::*;
 pub use consolidation::*;
@@ -303,6 +305,9 @@ pub struct Config {
     /// Meeting notes: detection, recording, transcripts and summaries.
     #[serde(default)]
     pub meetings: MeetingsConfig,
+    /// Views Borg makes for the person, shown beside the conversation.
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
     /// Subprocess process registry — orphan thresholds and auto-reap
     /// whitelist. Consumed by the maintenance sweep.
     #[serde(default)]

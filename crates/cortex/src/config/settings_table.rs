@@ -444,6 +444,7 @@ define_settings! {
 
         // ── Per-session goals (/goal) ──
         "goals.enabled" => goals.enabled, parsed(bool);
+        "artifacts.enabled" => artifacts.enabled, parsed(bool);
         "meetings.enabled" => meetings.enabled, parsed(bool);
         "meetings.dir" => meetings.dir, opt_string;
         "meetings.keep_audio" => meetings.keep_audio, parsed(bool);
@@ -1084,6 +1085,9 @@ define_settings! {
         "voice.max_wait_secs" => "No-speech timeout (s)", Float, "Voice";
         "voice.no_speech_limit" => "Silent-cycle limit", Uint, "Voice";
         "voice.sample_rate_hz" => "Sample rate (Hz)", Uint, "Voice";
+
+        // — Generated UI — views Borg makes and shows beside the conversation.
+        "artifacts.enabled" => "Let Borg build views", Bool, "Generated UI";
 
         // — Meetings — recording happens in the desktop app; these rows are
         // the feature's whole configuration on every surface.

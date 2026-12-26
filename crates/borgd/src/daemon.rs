@@ -911,6 +911,7 @@ async fn serve_transports(
             .add_service(services.telemetry.clone())
             .add_service(services.voice.clone())
             .add_service(services.meetings.clone())
+            .add_service(services.artifacts.clone())
             .add_service(PkiServer::new(PkiSvc::new(
                 pki_db.clone(),
                 audit.clone(),
@@ -976,6 +977,10 @@ async fn serve_transports(
             ))
             .add_service(InterceptedService::new(
                 services.meetings.clone(),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                services.artifacts.clone(),
                 interceptor.clone(),
             ))
             .add_service(InterceptedService::new(tcp_pki, interceptor));

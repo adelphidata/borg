@@ -12,6 +12,7 @@ sandbox = { path = "../sandbox" }
 plugins = { path = "../plugins" }
 mcp = { path = "../mcp" }
 lru = "0.19"
+csv = "1"
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 url = { workspace = true }

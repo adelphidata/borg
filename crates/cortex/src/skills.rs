@@ -105,6 +105,7 @@ bundled_skills! {
     "browser"        => "browser"        { category: "core",      default_enabled: true,  hidden: false },
     "email"          => "email"          { category: "core",      default_enabled: true,  hidden: false },
     "scheduler"      => "scheduler"      { category: "core",      default_enabled: true,  hidden: false },
+    "generative-ui"  => "generative-ui"  { category: "core",      default_enabled: true,  hidden: false },
     "paperclip"      => "paperclip"      { category: "developer", default_enabled: false, hidden: false },
     "pdf"            => "pdf"            { category: "utilities", default_enabled: true,  hidden: false },
     "reminders"      => "reminders"      { category: "productivity", default_enabled: false, hidden: false },

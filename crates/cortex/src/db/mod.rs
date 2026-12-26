@@ -1,4 +1,5 @@
 mod activity;
+mod artifacts;
 mod audit_chain;
 mod audit_writer;
 mod calendar_events;
@@ -39,6 +40,7 @@ pub mod web_search_cache;
 #[cfg(all(test, feature = "phase9-tests-disabled"))]
 mod tests;
 
+pub use artifacts::{ArtifactRow, ArtifactVersionRow};
 pub use audit_chain::{compute_row_hash, AuditChainOutcome, AuditChainRow, GENESIS_PREV_HASH};
 pub use audit_writer::{audit_events, install_global_audit, try_emit_global, AuditWriter};
 pub use device_pairing::{hash_pairing_code, ConsumeOutcome};
@@ -1199,7 +1201,7 @@ impl Database {
     }
 
     /// Current schema version. Bump this when adding new migrations.
-    const CURRENT_VERSION: u32 = 13;
+    const CURRENT_VERSION: u32 = 14;
 
     /// True when the stamp matches this binary exactly, so migrations can be
     /// skipped.
@@ -1302,8 +1304,9 @@ impl Database {
         self.migrate_v11().await?;
         self.migrate_v12().await?;
         self.migrate_v13().await?;
+        self.migrate_v14().await?;
         const _: () = assert!(
-            Database::CURRENT_VERSION == 13,
+            Database::CURRENT_VERSION == 14,
             "add the new migrate_vN call above and bump this constant",
         );
 

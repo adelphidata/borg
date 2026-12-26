@@ -409,6 +409,19 @@ impl Database {
         Ok(())
     }
 
+    /// v14: artifacts (`artifacts`, `artifact_versions`, `artifact_shares`).
+    /// Same shape as v9: the baseline re-emits `SCHEMA_SQL` on the stamp
+    /// bump, so this step only asserts the tables arrived.
+    pub(super) async fn migrate_v14(&self) -> Result<()> {
+        for table in ["artifacts", "artifact_versions", "artifact_shares"] {
+            anyhow::ensure!(
+                self.table_exists(table).await?,
+                "migration v14: `{table}` missing after the baseline"
+            );
+        }
+        Ok(())
+    }
+
     /// Remove `tools.include` from every server whose list is empty; returns
     /// the names of the servers that changed.
     fn drop_empty_include_lists(servers: &mut serde_json::Value) -> Vec<String> {
@@ -1818,6 +1831,48 @@ CREATE TABLE IF NOT EXISTS calendar_events (
     synced_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_unix);
+
+-- Artifacts: what Borg made for the person to look at and use ---------------
+-- kind: view | page. current_version counts up from 1; the content of each
+-- version is a file under the data dir, never a column here.
+CREATE TABLE IF NOT EXISTS artifacts (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    title           TEXT NOT NULL DEFAULT '',
+    current_version INTEGER NOT NULL DEFAULT 1,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON artifacts(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS artifact_versions (
+    artifact_id TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (artifact_id, version)
+);
+
+-- A link that opens an artifact for someone outside. token_hash is the
+-- SHA-256 of the token in the link; the token itself is never stored.
+-- version NULL follows the newest version.
+CREATE TABLE IF NOT EXISTS artifact_shares (
+    id             TEXT PRIMARY KEY,
+    artifact_id    TEXT NOT NULL,
+    token_hash     TEXT NOT NULL UNIQUE,
+    version        INTEGER,
+    password_hash  TEXT,
+    allow_requests INTEGER NOT NULL DEFAULT 0,
+    expires_at     INTEGER,
+    revoked_at     INTEGER,
+    created_at     INTEGER NOT NULL,
+    last_opened_at INTEGER,
+    open_count     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_artifact_shares_artifact ON artifact_shares(artifact_id);
 "#
     )
 });
