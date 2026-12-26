@@ -88,9 +88,11 @@ paste the key as the webhook secret.
 | GitHub | webhook | `X-Hub-Signature-256` | body hash | kinds, repos, branch, labels, author, exclude_drafts |
 | Linear | webhook | `Linear-Signature` + 60 s age | `webhookId` | kinds, severity_min |
 | Stripe | webhook | `Stripe-Signature`, 300 s tolerance | `id` | kinds |
+| Microsoft 365 | webhook | bearer (Power Automate "HTTP" action) | mail: `internetMessageId`; Teams: channel + `id` + `etag`; calendar: `id` + `changeKey` | kinds (`email.received`, `teams.message`, `calendar`), severity_min, phrase |
 | Postmark | email | bearer / Basic | `MessageID` | phrase |
 | AgentMail | email | Svix signature | `event_id` | phrase |
-| Slack, Discord, Telegram | channel | the channel's own checks | message id | channel_id, phrase, mention_only, reaction, sender |
+| Slack | channel | the channel's own checks | message id | channel_id, phrase, mention_only, reaction, sender |
+| Discord, Telegram | channel | the channel's own checks | message id | channel_id, phrase, mention_only, sender |
 | Borg | internal | none | event id | kinds (`goal.completed`, `goal.blocked`, `goal.budget_limited`, `task.failed`, `task.succeeded`, `heartbeat.failed`) |
 | Custom webhook | webhook | bearer / Basic | `Idempotency-Key`, `id`, `event_id`, else body hash | kinds, severity_min |
 
@@ -101,6 +103,31 @@ and a filter entry matches the kinds under it (`pull_request` matches
 `pull_request.opened`). Channel sources see only messages the channel already
 admits (Slack allowlist, approved Telegram senders) and never Borg's own
 messages.
+
+A Slack reaction (`reaction_added`, with the `reactions:read` scope) is a
+`reaction` event. It never starts a chat turn. Its text is the message it is
+on, so a phrase filter applies to that message, and a reply to "where it came
+from" goes in that message's thread. The same emoji on the same message again
+is a repeat. Borg's own reactions are ignored.
+
+### Microsoft 365
+
+Outlook mail, Teams messages and calendar events arrive through a Power
+Automate flow: a trigger ("When a new email arrives (V3)", "When a new channel
+message is added", "When an event is added, updated or deleted (V3)") and one
+"HTTP" action that posts the trigger's output to the endpoint with the key.
+Borg reads the shape:
+
+| Payload | Kind | Summary |
+|---|---|---|
+| Outlook message (the trigger's output or a Graph `message`) | `email.received` | `ap@contoso.com: Invoice 4471 overdue` |
+| Teams channel or chat message (Graph `chatMessage`) | `teams.message` | `Adele Vance: Deploy blocked` |
+| Calendar event | `calendar.added`, `.updated`, `.deleted`, `.cancelled`, or `calendar.event` | `Calendar updated: Q1 planning (2027-01-05T15:00)` |
+| Graph change notification forwarded by a flow | `graph.created`, `graph.updated`, … | `Mail created` |
+
+A `kind` field the flow adds itself wins. `importance` maps to severity: high
+is error, urgent (Teams) is critical, so `severity_min` keeps only the marked
+ones. Phrase filters and the run read the body as text, not as Outlook's HTML.
 
 ## Bursts and loops
 
@@ -190,7 +217,9 @@ after a day; the budgets and breakers still count them until then.
 | SendGrid Inbound Parse | Multipart body, no JSON | Postmark or AgentMail |
 | Mailgun | Three-field signature scheme | Postmark, or custom webhook with a bearer key |
 | IMAP polling | No inbound mail reader | Forward to Postmark or AgentMail |
-| Microsoft Teams, Google Chat, WhatsApp, iMessage, Signal taps | Not wired into the channel tap | Custom webhook from the platform's own automation |
+| Microsoft Teams tap | Not wired into the channel tap | The Microsoft 365 source, from a Power Automate flow |
+| Microsoft Graph change notifications sent straight to Borg | Graph cannot send a key, wants a validation token echoed, and sends ids without content | The Microsoft 365 source, from a Power Automate flow |
+| Google Chat, WhatsApp, iMessage, Signal taps | Not wired into the channel tap | Custom webhook from the platform's own automation |
 | Jira, Opsgenie, Grafana, Notion, SMS (Twilio) | No preset | Custom webhook with `Authorization: Bearer <key>` |
 | Keychain wrapping of keys | Keys are stored in the database | Rotate a key you think leaked |
 | Auto-resume after a storm | Deliberate: a human looks first | Resume in the app or chat |

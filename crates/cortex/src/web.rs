@@ -729,6 +729,12 @@ fn html_to_text(html: &str) -> String {
     collapse_whitespace(&text)
 }
 
+/// The readable text of an HTML message body (an email, a chat message): all
+/// of it, without markup, scripts and styles.
+pub(crate) fn html_body_text(html: &str) -> String {
+    extract_text(&Html::parse_document(html).root_element())
+}
+
 /// Extract text from an element, skipping script/style/noscript content.
 fn extract_text(element: &scraper::ElementRef<'_>) -> String {
     use scraper::node::Node;
