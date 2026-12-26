@@ -23,8 +23,11 @@ use tokio_util::sync::CancellationToken;
 /// the lease lapse under a healthy daemon.
 const SESSION_LEASE_TTL_SECS: i64 = 3600;
 
-/// How long a rollback waits for the agent before it reports a running turn.
-const ROLLBACK_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
+/// How long a turn or a rollback waits for the agent before it reports a
+/// running turn. A turn that has just ended on screen can hold the agent a
+/// little longer (its auto-save, its hooks), and so does every short call
+/// that only reads it.
+const AGENT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(750);
 
 /// Outcome of taking the per-session lease for a turn.
 enum LeaseStatus {
@@ -391,6 +394,42 @@ fn snapshot_of(agent: &Agent) -> SessionStateSnapshot {
 }
 
 impl AgentBackend {
+    /// The agent for a new turn; `None`, with the error sent on `event_tx`,
+    /// when another turn holds it.
+    ///
+    /// Overlapping turns are refused, not queued: a second `Send` that hangs
+    /// looks like a crashed daemon. SessionHost serializes turns at a higher
+    /// level, so a turn only overlaps another when the protocol is misused
+    /// (concurrent Send to the same session_id). But a call that only reads
+    /// the agent holds it for an instant too, and one arrives exactly here:
+    /// a window showing the conversation reads its title as a turn ends,
+    /// which is when the next queued turn starts. So the turn waits a moment
+    /// before it gives up.
+    async fn agent_for_turn(
+        &self,
+        event_tx: &mpsc::Sender<AgentEvent>,
+    ) -> Option<tokio::sync::MutexGuard<'_, Agent>> {
+        if let Ok(agent) = self.agent.try_lock() {
+            return Some(agent);
+        }
+        let asked = std::time::Instant::now();
+        if let Ok(agent) = tokio::time::timeout(AGENT_LOCK_WAIT, self.agent.lock()).await {
+            tracing::debug!(
+                session_id = %self.session_id,
+                waited_ms = asked.elapsed().as_millis() as u64,
+                "turn waited for the agent"
+            );
+            return Some(agent);
+        }
+        let msg =
+            "Another turn is still running in this session. Wait for it to finish, or stop it first.";
+        tracing::warn!(session_id = %self.session_id, "{msg}");
+        if let Err(e) = event_tx.send(AgentEvent::Error(msg.into())).await {
+            tracing::warn!(error = %e, "failed to surface concurrent-turn error");
+        }
+        None
+    }
+
     /// Record the state a turn starts from, for `GetState` to serve while
     /// the turn holds the agent.
     fn remember_snapshot(&self, agent: &Agent) {
@@ -597,21 +636,8 @@ impl SessionBackend for AgentBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        // Reject overlapping turns explicitly rather than silently queuing on
-        // an async lock — a hung second `Send` is indistinguishable from a
-        // crashed daemon for the user. SessionHost serializes turns at a
-        // higher level, so this branch only fires when the protocol is
-        // misused (concurrent Send to the same session_id).
-        let mut agent = match self.agent.try_lock() {
-            Ok(a) => a,
-            Err(_) => {
-                let msg = "Another turn is still running in this session. Wait for it to finish, or stop it first.";
-                tracing::warn!(session_id = %self.session_id, "{msg}");
-                if let Err(e) = event_tx.send(AgentEvent::Error(msg.into())).await {
-                    tracing::warn!(error = %e, "failed to surface concurrent-turn error");
-                }
-                return;
-            }
+        let Some(mut agent) = self.agent_for_turn(&event_tx).await else {
+            return;
         };
         self.remember_snapshot(&agent);
 
@@ -709,16 +735,8 @@ impl SessionBackend for AgentBackend {
         // Same two guards `run_turn` applies, and for the same reasons: a
         // resume is a turn, so it must not overlap another one and must not
         // advance a session this worker does not own.
-        let mut agent = match self.agent.try_lock() {
-            Ok(a) => a,
-            Err(_) => {
-                let msg = "Another turn is still running in this session. Wait for it to finish, or stop it first.";
-                tracing::warn!(session_id = %self.session_id, "{msg}");
-                if let Err(e) = event_tx.send(AgentEvent::Error(msg.into())).await {
-                    tracing::warn!(error = %e, "failed to surface concurrent-turn error");
-                }
-                return;
-            }
+        let Some(mut agent) = self.agent_for_turn(&event_tx).await else {
+            return;
         };
         self.remember_snapshot(&agent);
 
@@ -823,8 +841,7 @@ impl SessionBackend for AgentBackend {
         // connection) drops this call. The work must not stop with it and
         // leave the folder between two states.
         let work = tokio::spawn(async move {
-            let Ok(mut agent) = tokio::time::timeout(ROLLBACK_LOCK_WAIT, held_by.lock()).await
-            else {
+            let Ok(mut agent) = tokio::time::timeout(AGENT_LOCK_WAIT, held_by.lock()).await else {
                 return Ok(RollbackReply {
                     report: "A turn is still running. Wait for it to finish, or stop it first."
                         .to_string(),
