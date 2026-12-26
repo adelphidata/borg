@@ -108,6 +108,26 @@ fn defang_bot_mention(text: &str, bot_user_id: &str) -> String {
     out
 }
 
+/// A reaction added to a message, for subscriptions that triage what gets a
+/// given emoji. It has no text and never starts a turn; the channel fills in
+/// the text of the message it is on. `message_id` is that message, so a
+/// reply lands in its thread, and the same emoji on it again is a repeat.
+fn parse_reaction(event: &super::types::SlackEvent) -> Option<InboundMessage> {
+    let item = event.item.as_ref().filter(|i| i.item_type == "message")?;
+    Some(InboundMessage {
+        sender_id: event.user.clone()?,
+        text: String::new(),
+        channel_id: Some(item.channel.clone()?),
+        thread_id: None,
+        message_id: Some(item.ts.clone()?),
+        thread_ts: None,
+        attachments: Vec::new(),
+        reaction: Some(event.reaction.clone().filter(|r| !r.is_empty())?),
+        metadata: serde_json::json!({ "event_type": "reaction_added" }),
+        peer_kind: None,
+    })
+}
+
 /// A forwarded message (an `is_share` attachment) is appended to the text as
 /// a fenced block — see [`forwarded_section`]. It never takes part in
 /// mention or command handling: it is added after the bot mention is
@@ -124,7 +144,8 @@ fn defang_bot_mention(text: &str, bot_user_id: &str) -> String {
 ///   subtype Slack adds later are dropped. Edits and deletes are surfaced
 ///   with `metadata.event_type` set to the subtype.
 /// - Events without text, files, or a forwarded message
-/// - Unrecognized event types (not `message` or `app_mention`)
+/// - Unrecognized event types (not `message`, `app_mention` or
+///   `reaction_added`)
 pub async fn parse_event(
     callback: &EventCallback,
     bot_user_id: Option<&str>,
@@ -142,6 +163,10 @@ pub async fn parse_event(
         if sender == bot_id {
             return None;
         }
+    }
+
+    if event.event_type == "reaction_added" {
+        return parse_reaction(event);
     }
 
     // Only handle message and app_mention events
@@ -437,6 +462,8 @@ mod tests {
             previous_message: None,
             deleted_ts: None,
             attachments: None,
+            reaction: None,
+            item: None,
         }
     }
 
@@ -544,8 +571,60 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_event_type_returns_none() {
-        let cb = make_event(make_slack_event("reaction_added"));
+        let cb = make_event(make_slack_event("channel_created"));
         assert!(parse_event(&cb, None, None).await.is_none());
+    }
+
+    /// Slack's own `reaction_added` shape: the channel and timestamp are
+    /// inside `item`, and there is no text.
+    fn reaction_event(json: serde_json::Value) -> EventCallback {
+        make_event(serde_json::from_value(json).expect("a Slack event"))
+    }
+
+    #[tokio::test]
+    async fn a_reaction_to_a_message_is_read_for_subscriptions() {
+        let cb = reaction_event(serde_json::json!({
+            "type": "reaction_added", "user": "U024BE7LH", "reaction": "eyes", "item_user": "U0G9QF9C6",
+            "item": {"type": "message", "channel": "C0G9QF9GZ", "ts": "1360782400.498405"},
+            "event_ts": "1360782804.083113"
+        }));
+        let msg = parse_event(&cb, Some("UBOT"), None)
+            .await
+            .expect("a reaction");
+        assert_eq!(msg.reaction.as_deref(), Some("eyes"));
+        assert_eq!(msg.sender_id, "U024BE7LH");
+        assert_eq!(msg.channel_id.as_deref(), Some("C0G9QF9GZ"));
+        assert_eq!(msg.message_id.as_deref(), Some("1360782400.498405"));
+        assert!(msg.text.is_empty());
+        assert_eq!(msg.thread_ts, None);
+    }
+
+    #[tokio::test]
+    async fn reactions_borg_adds_or_that_are_not_on_a_message_are_dropped() {
+        let on_message = |user: &str| {
+            serde_json::json!({
+                "type": "reaction_added", "user": user, "reaction": "eyes",
+                "item": {"type": "message", "channel": "C1", "ts": "1.2"}
+            })
+        };
+        // Borg's own acknowledgement reaction must not wake a subscription.
+        let own = reaction_event(on_message("UBOT"));
+        assert!(parse_event(&own, Some("UBOT"), None).await.is_none());
+        let on_file = reaction_event(serde_json::json!({
+            "type": "reaction_added", "user": "U1", "reaction": "eyes",
+            "item": {"type": "file", "file": "F1"}
+        }));
+        assert!(parse_event(&on_file, Some("UBOT"), None).await.is_none());
+        let mut nameless = on_message("U1");
+        nameless["reaction"] = serde_json::json!("");
+        assert!(parse_event(&reaction_event(nameless), None, None)
+            .await
+            .is_none());
+        let removed = reaction_event(serde_json::json!({
+            "type": "reaction_removed", "user": "U1", "reaction": "eyes",
+            "item": {"type": "message", "channel": "C1", "ts": "1.2"}
+        }));
+        assert!(parse_event(&removed, None, None).await.is_none());
     }
 
     #[tokio::test]

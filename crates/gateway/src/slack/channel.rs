@@ -46,6 +46,22 @@ impl SlackChannel {
     }
 }
 
+impl SlackChannel {
+    /// Give a reaction the text of the message it is on, so a phrase filter
+    /// and the run can read what was reacted to. Best effort: without the
+    /// history scope the reaction still arrives, with no text.
+    async fn fill_reacted_text(&self, inbound: &mut crate::handler::InboundMessage) {
+        let (Some(channel), Some(ts)) = (&inbound.channel_id, &inbound.message_id) else {
+            return;
+        };
+        match self.client.fetch_message(channel, ts).await {
+            Ok(Some(text)) => inbound.text = text,
+            Ok(None) => {}
+            Err(e) => tracing::debug!("Slack: could not read the message a reaction is on: {e}"),
+        }
+    }
+}
+
 #[async_trait]
 impl NativeChannel for SlackChannel {
     fn names(&self) -> Vec<&str> {
@@ -94,6 +110,21 @@ impl NativeChannel for SlackChannel {
                 "Slack message from channel {:?} dropped: not in gateway.slack_channel_allowlist",
                 inbound.channel_id
             );
+            return Ok(WebhookOutcome::Skip);
+        }
+
+        // A reaction has no text to answer: it goes to subscriptions and
+        // never starts a turn.
+        if inbound.reaction.is_some() {
+            if cortex::subscriptions::wake::is_channel_tapped("slack") {
+                self.fill_reacted_text(&mut inbound).await;
+                crate::handler::tap_subscriptions(
+                    "slack",
+                    &inbound,
+                    &self.config,
+                    self.bot_mention().as_deref(),
+                );
+            }
             return Ok(WebhookOutcome::Skip);
         }
 
@@ -882,6 +913,114 @@ mod tests {
                 .filter(|r| r.url.path() == "/reactions.add")
                 .count();
             assert_eq!(reactions, 1, "an addressed message gets the ack reaction");
+        }
+
+        fn reaction_envelope() -> String {
+            serde_json::json!({
+                "type": "event_callback", "team_id": "T1", "event_id": "EvR1",
+                "event": {
+                    "type": "reaction_added", "user": "U_USER", "reaction": "eyes", "item_user": "U_ALERTS",
+                    "item": {"type": "message", "channel": "C1", "ts": "1700000000.000100"},
+                    "event_ts": "1700000009.000200"
+                }
+            })
+            .to_string()
+        }
+
+        /// A reaction has nothing to answer: it never becomes a turn, and with
+        /// no subscription on Slack nothing is read from Slack for it.
+        #[tokio::test]
+        async fn a_reaction_never_starts_a_turn() {
+            let config = cortex::config::Config::default();
+            let health = Arc::new(RwLock::new(ChannelHealthRegistry::new()));
+            let ctx = WebhookContext {
+                config: &config,
+                health: &health,
+            };
+            let server = MockServer::start().await;
+            let channel = make_channel(&server.uri(), Some("UBOT"));
+            let body = reaction_envelope();
+            let outcome = channel
+                .handle_webhook(&signed_headers(&body), &body, &ctx)
+                .await
+                .expect("webhook must be accepted");
+            assert!(matches!(outcome, WebhookOutcome::Skip));
+            assert!(server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty());
+        }
+
+        /// The run and a phrase filter read the message the reaction is on.
+        /// An alert an app posted has no `text`; its attachment stands in.
+        #[tokio::test]
+        async fn a_reaction_is_given_the_text_of_the_message_it_is_on() {
+            use wiremock::matchers::query_param;
+            let reacted = |ts: &str| crate::handler::InboundMessage {
+                sender_id: "U_USER".into(),
+                text: String::new(),
+                channel_id: Some("C1".into()),
+                thread_id: None,
+                message_id: Some(ts.into()),
+                thread_ts: None,
+                attachments: Vec::new(),
+                reaction: Some("eyes".into()),
+                metadata: serde_json::Value::Null,
+                peer_kind: None,
+            };
+            let server = MockServer::start().await;
+            // A reply in a thread: Slack returns the parent beside it.
+            Mock::given(method("GET"))
+                .and(path("/conversations.replies"))
+                .and(query_param("channel", "C1"))
+                .and(query_param("ts", "2.2"))
+                .and(query_param("inclusive", "true"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "messages": [
+                        {"user": "U1", "text": "parent message", "ts": "2.0"},
+                        {"user": "U2", "text": "checkout fails for EU cards", "ts": "2.2"}
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/conversations.replies"))
+                .and(query_param("ts", "3.3"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true,
+                    "messages": [{
+                        "bot_id": "B1", "text": "", "ts": "3.3",
+                        "attachments": [{"fallback": "[Triggered] CPU above 90% on web-3"}]
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/conversations.replies"))
+                .and(query_param("ts", "4.4"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok": false, "error": "missing_scope"})),
+                )
+                .mount(&server)
+                .await;
+            let channel = make_channel(&server.uri(), Some("UBOT"));
+
+            let mut reply = reacted("2.2");
+            channel.fill_reacted_text(&mut reply).await;
+            assert_eq!(reply.text, "checkout fails for EU cards");
+
+            let mut alert = reacted("3.3");
+            channel.fill_reacted_text(&mut alert).await;
+            assert_eq!(alert.text, "[Triggered] CPU above 90% on web-3");
+
+            // Without the history scope the reaction still goes on, bare.
+            let mut unread = reacted("4.4");
+            channel.fill_reacted_text(&mut unread).await;
+            assert!(unread.text.is_empty());
+            assert_eq!(unread.reaction.as_deref(), Some("eyes"));
         }
 
         /// A threaded @mention already carries its own conversation context;

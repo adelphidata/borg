@@ -281,6 +281,207 @@ mod tests {
         assert_eq!(p["kind"], "mention");
     }
 
+    /// Slack's own event bodies, signed, through the Slack webhook reader
+    /// and into Slack subscriptions: what each filter keeps, what a stored
+    /// event carries, and where its reply goes.
+    #[tokio::test]
+    async fn signed_slack_events_reach_the_slack_subscriptions_their_filters_admit() {
+        use crate::slack::{handle_slack_webhook, SlackWebhookResult};
+        use axum::http::{HeaderMap, HeaderValue};
+        use hmac::{Hmac, KeyInit, Mac};
+
+        const SECRET: &str = "qa-signing-secret";
+        fn signed(body: &str) -> HeaderMap {
+            let ts = chrono::Utc::now().timestamp().to_string();
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+            mac.update(format!("v0:{ts}:{body}").as_bytes());
+            let sig = format!("v0={}", hex::encode(mac.finalize().into_bytes()));
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-slack-request-timestamp",
+                HeaderValue::from_str(&ts).unwrap(),
+            );
+            headers.insert("x-slack-signature", HeaderValue::from_str(&sig).unwrap());
+            headers
+        }
+        fn envelope(id: &str, event: serde_json::Value) -> String {
+            json!({"type": "event_callback", "team_id": "T1", "event_id": id, "event": event})
+                .to_string()
+        }
+
+        let db = Database::test_db().await;
+        let mut subs = std::collections::BTreeMap::new();
+        for (name, filter) in [
+            ("all", "{}"),
+            ("ops channel", r#"{"channel_id":"C0OPS"}"#),
+            ("phrase", r#"{"phrase":"needs repro"}"#),
+            ("mentions", r#"{"mention_only":true}"#),
+            ("eyes", r#"{"reaction":"eyes"}"#),
+            ("from ana", r#"{"sender":"UANA"}"#),
+        ] {
+            let row = db
+                .create_subscription(&NewSubscription {
+                    name,
+                    source: "channel",
+                    provider: "slack",
+                    auth_scheme: "none",
+                    secret_ref: None,
+                    filter,
+                    instruction: "x",
+                    delivery_channel: Some("origin"),
+                    delivery_target: None,
+                    status: "active",
+                    rate_limit_per_hour: 60,
+                    timeout_secs: 60,
+                })
+                .await
+                .unwrap();
+            subs.insert(name, row.id);
+        }
+        let mut config = Config::default();
+        config.gateway.dm_policy = DmPolicy::Open;
+        let dedup = tokio::sync::Mutex::new(crate::slack::dedup::EventDeduplicator::new());
+
+        // What the Slack channel does with a delivery, as far as the tap.
+        let deliver = |body: String| {
+            let (db, config, dedup) = (&db, &config, &dedup);
+            async move {
+                let read = handle_slack_webhook(
+                    &signed(&body),
+                    &body,
+                    Some(SECRET),
+                    Some(dedup),
+                    Some("UBORG"),
+                    None,
+                )
+                .await
+                .expect("a signed delivery is read");
+                let SlackWebhookResult::Message(mut msg) = read else {
+                    return 0;
+                };
+                if msg.reaction.is_some() {
+                    // The channel fills this in from Slack's history.
+                    msg.text = "checkout fails for EU cards".to_string();
+                }
+                let addressed = crate::handler::inbound_addressed_to_bot(&msg, Some("<@UBORG>"));
+                let payload = channel_payload(Some("<@UBORG>"), addressed, &msg);
+                let origin = EventOrigin {
+                    channel: "slack".into(),
+                    sender: msg.sender_id.clone(),
+                    chat: msg.channel_id.clone(),
+                    thread_id: reply_thread("slack", &msg),
+                    session_key: Some("slack:s".into()),
+                };
+                store_if_admitted(db, config, "slack", &payload, &origin)
+                    .await
+                    .unwrap()
+            }
+        };
+        let message = |user: &str, channel: &str, ts: &str, text: &str| json!({"type": "message", "user": user, "text": text, "ts": ts, "channel": channel, "channel_type": "channel"});
+
+        // A plain message in the ops channel.
+        let stored = deliver(envelope(
+            "Ev1",
+            message("UANA", "C0OPS", "100.1", "needs repro: checkout fails"),
+        ))
+        .await;
+        assert_eq!(stored, 4, "all, ops channel, phrase, from ana");
+        // Slack's retry of the same event is dropped by the channel.
+        assert_eq!(
+            deliver(envelope(
+                "Ev1",
+                message("UANA", "C0OPS", "100.1", "needs repro: checkout fails")
+            ))
+            .await,
+            0
+        );
+        // A mention elsewhere, from someone else, in a thread.
+        let mut mention = message("UBEN", "C0DEV", "200.2", "<@UBORG> can you look at this");
+        mention["thread_ts"] = json!("200.0");
+        assert_eq!(deliver(envelope("Ev2", mention)).await, 2, "all, mentions");
+        // Slack sends the same mention again as `app_mention`: one event.
+        let mut again = message("UBEN", "C0DEV", "200.2", "<@UBORG> can you look at this");
+        again["type"] = json!("app_mention");
+        assert_eq!(deliver(envelope("Ev3", again)).await, 0);
+        // A reaction on the first message.
+        let reaction = json!({"type": "reaction_added", "user": "UBEN", "reaction": "eyes",
+            "item": {"type": "message", "channel": "C0OPS", "ts": "100.1"}});
+        assert_eq!(
+            deliver(envelope("Ev4", reaction.clone())).await,
+            3,
+            "all, ops channel, eyes"
+        );
+        // The same emoji on the same message from someone else is a repeat
+        // for the subscriptions that have it, and new for the one that
+        // listens to that person only.
+        let mut second = reaction.clone();
+        second["user"] = json!("UANA");
+        assert_eq!(deliver(envelope("Ev5", second)).await, 1, "from ana");
+        // Another emoji matches no reaction filter but is still an event.
+        let mut thumbs = reaction;
+        thumbs["reaction"] = json!("+1");
+        assert_eq!(
+            deliver(envelope("Ev6", thumbs)).await,
+            2,
+            "all, ops channel"
+        );
+        // Borg's own message and its own reaction wake nothing.
+        assert_eq!(
+            deliver(envelope(
+                "Ev7",
+                message("UBORG", "C0OPS", "300.3", "needs repro")
+            ))
+            .await,
+            0
+        );
+        let own = json!({"type": "reaction_added", "user": "UBORG", "reaction": "eyes",
+            "item": {"type": "message", "channel": "C0OPS", "ts": "100.1"}});
+        assert_eq!(deliver(envelope("Ev8", own)).await, 0);
+        // A forged signature is refused before anything is read.
+        let body = envelope("Ev9", message("UANA", "C0OPS", "400.4", "needs repro"));
+        let mut forged = signed(&body);
+        forged.insert("x-slack-signature", HeaderValue::from_static("v0=00"));
+        assert!(
+            handle_slack_webhook(&forged, &body, Some(SECRET), None, None, None)
+                .await
+                .is_err()
+        );
+
+        let events = |name: &str| {
+            let (db, id) = (&db, subs[name].clone());
+            async move { db.list_subscription_events(&id, 50).await.unwrap() }
+        };
+        let all = events("all").await;
+        let kinds: Vec<_> = all.iter().rev().filter_map(|e| e.kind.clone()).collect();
+        assert_eq!(kinds, ["message", "mention", "reaction", "reaction"]);
+        let eyes = events("eyes").await;
+        assert_eq!(eyes.len(), 1);
+        assert_eq!(eyes[0].summary, ":eyes: on: checkout fails for EU cards");
+        // A reply to the reaction goes in the thread of the message it is on.
+        let origin: EventOrigin = serde_json::from_str(eyes[0].origin.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (origin.chat.as_deref(), origin.thread_id.as_deref()),
+            (Some("C0OPS"), Some("100.1"))
+        );
+        assert_eq!(origin.sender, "UBEN");
+        let mentions = events("mentions").await;
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(
+            mentions[0].summary, "can you look at this",
+            "the bot's token is stripped"
+        );
+        let origin: EventOrigin =
+            serde_json::from_str(mentions[0].origin.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            origin.thread_id.as_deref(),
+            Some("200.0"),
+            "a threaded message keeps its thread"
+        );
+        assert_eq!(events("phrase").await.len(), 1);
+        assert_eq!(events("from ana").await.len(), 2);
+        assert_eq!(events("ops channel").await.len(), 3);
+    }
+
     #[tokio::test]
     async fn an_unapproved_sender_wakes_nothing_under_pairing() {
         let db = Database::test_db().await;

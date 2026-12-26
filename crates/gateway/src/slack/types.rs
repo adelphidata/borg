@@ -60,6 +60,25 @@ pub struct SlackEvent {
     /// without a note) arrives here as an entry flagged `is_share`.
     #[serde(default)]
     pub attachments: Option<Vec<SlackAttachment>>,
+    /// Emoji name of a `reaction_added` event, without the colons.
+    #[serde(default)]
+    pub reaction: Option<String>,
+    /// What a `reaction_added` event reacted to.
+    #[serde(default)]
+    pub item: Option<SlackReactionItem>,
+}
+
+/// The target of a reaction. Only a message in a conversation is read; a
+/// reaction to a file has no channel.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackReactionItem {
+    /// `message`, `file` or `file_comment`.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    /// Conversation the message is in.
+    pub channel: Option<String>,
+    /// Timestamp of the message.
+    pub ts: Option<String>,
 }
 
 /// One legacy `attachments[]` entry: the subset a forwarded message carries.

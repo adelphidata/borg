@@ -729,6 +729,48 @@ impl SlackClient {
         Ok(messages)
     }
 
+    /// The one message at `ts`, top-level or in a thread, via
+    /// `conversations.replies` narrowed to that timestamp. `None` when Slack
+    /// does not return it. A message an app posted (an alert) often has no
+    /// `text`, so its attachments stand in.
+    pub async fn fetch_message(&self, channel: &str, ts: &str) -> Result<Option<String>> {
+        let resp = self
+            .client
+            .get(format!("{}/conversations.replies", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[
+                ("channel", channel),
+                ("ts", ts),
+                ("oldest", ts),
+                ("latest", ts),
+                ("inclusive", "true"),
+                // The thread's parent can come back beside a reply.
+                ("limit", "2"),
+            ])
+            .send()
+            .await
+            .context("Failed to call conversations.replies")?;
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .context("Failed to parse conversations.replies response")?;
+        if body.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let error = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            bail!("conversations.replies failed: {error}");
+        }
+        let message = body
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .and_then(|all| {
+                all.iter()
+                    .find(|m| m.get("ts").and_then(|t| t.as_str()) == Some(ts))
+            });
+        Ok(message.map(message_text).filter(|t| !t.is_empty()))
+    }
+
     /// List reactions on a message via `reactions.get`.
     pub async fn list_reactions(&self, channel: &str, ts: &str) -> Result<Vec<ReactionInfo>> {
         let resp = self
@@ -1069,6 +1111,32 @@ impl SlackClient {
 
         bail!("{method} failed ({}): {error_str}{hint}", status.as_u16());
     }
+}
+
+/// A message's words: its `text`, or else what its legacy attachments say.
+fn message_text(message: &serde_json::Value) -> String {
+    let field = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(|t| t.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(text) = field(message, "text") {
+        return text;
+    }
+    message
+        .get("attachments")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            ["fallback", "text", "title", "pretext"]
+                .iter()
+                .find_map(|key| field(a, key))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A message from `conversations.history` for channel context injection.

@@ -1231,6 +1231,31 @@ async fn enforce_access_control_with_db(
     }
 }
 
+/// Copy `inbound` to subscriptions without starting a turn: for an event
+/// with nothing to answer, such as a reaction. The route's config and
+/// session key are the ones a message from the same sender would get.
+pub(crate) fn tap_subscriptions(
+    channel_name: &str,
+    inbound: &InboundMessage,
+    config: &Config,
+    bot_identifier: Option<&str>,
+) {
+    let route = crate::channel::routing::resolve_route(
+        config,
+        channel_name,
+        &inbound.sender_id,
+        inbound.peer_kind.as_deref(),
+    );
+    crate::subscriptions::tap::on_channel_message(
+        channel_name,
+        bot_identifier,
+        false,
+        inbound,
+        &build_session_key(inbound, &route.binding_id),
+        &route.config,
+    );
+}
+
 async fn invoke_agent_inner(
     channel_name: &str,
     inbound: &InboundMessage,
