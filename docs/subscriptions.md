@@ -66,6 +66,9 @@ tunnel. A quick tunnel gets a new address each time it starts, so set
 | `429` + `Retry-After: 60` | Over the per-minute burst cap. |
 | `503` | Subscriptions are off, or Borg could not read or store. Safe to retry. |
 
+**Body.** JSON, or a form whose `payload` field is JSON (GitHub's default
+content type). Anything else is kept as text.
+
 **Authentication.** Borg's key as `Authorization: Bearer <key>` (or the
 password of HTTP Basic) works for every source. When the provider's own
 signature header is present it must verify; a bad signature is never rescued
@@ -126,8 +129,18 @@ A paused-itself subscription stays paused until you click *Resume* or say
 `subscribe resume`. A run is not retried; providers retry and dedup absorbs it.
 
 The event payload goes into the prompt as untrusted data (cut to 16 KiB), with
-an injection warning when the scan finds one. A reply of `[SILENT]` means
-nothing needed attention; it is recorded and not delivered.
+an injection warning when the scan finds one. GitHub payloads go in without
+their API links and empty fields, which is most of their size. A digest shows
+ten events in full, the failures first; the rest are one line each.
+
+The instruction decides what gets a reply. A reply of `[SILENT]` means the
+instruction did not cover the events, or left the choice to Borg and nothing
+needed attention; it is recorded and not delivered.
+
+With "Ask before making changes" on, a step that needs approval is skipped
+when nobody has the subscription's conversation open. The run finishes, and
+its reply ends with the list of what was not run. See
+[approvals](approvals.md).
 
 ## Delivery
 

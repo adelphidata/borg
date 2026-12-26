@@ -1857,6 +1857,9 @@ async fn name_task_session(session_key: &str, task_name: &str) {
 /// Most skipped actions a run's reply lists by name.
 const SKIPPED_ACTIONS_SHOWN: usize = 5;
 
+/// How a scheduled task gets its skipped steps run.
+const TASK_WAY_OUT: &str = "Run the task's steps from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own.";
+
 /// One skipped action as a line of the run's reply: its first line, cut short.
 fn skipped_action_line(detail: &str) -> String {
     let first = detail.lines().next().unwrap_or_default().trim();
@@ -1867,32 +1870,59 @@ fn skipped_action_line(detail: &str) -> String {
     line
 }
 
+/// The actions an unattended run could not take: each needed approval and
+/// nobody had the conversation open to give it.
+#[derive(Debug, Default)]
+pub(crate) struct SkippedActions {
+    /// One line per action, in the order asked, each once.
+    actions: Vec<String>,
+    /// One of them reads a file Borg keeps private.
+    private: bool,
+}
+
+impl SkippedActions {
+    /// Record the action an approval request asked about.
+    pub(crate) fn note(&mut self, request: &str) {
+        self.private |= cortex::approval::is_protected_read(request);
+        let action = skipped_action_line(request);
+        if !self.actions.contains(&action) {
+            self.actions.push(action);
+        }
+    }
+
+    /// Whether the run took every action it wanted to.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+}
+
 /// The run's reply, followed by the actions it could not take. The agent is
 /// told to name them too, but what a run left undone should not depend on the
 /// model remembering to say so.
-/// `private` says one of them read a file Borg keeps private: that question
-/// is asked with "Ask before making changes" off too, so the setting is not
-/// offered as the way out.
-fn with_skipped_actions(reply: String, skipped: &[String], private: bool) -> String {
+/// `way_out` says how to get them run. A skipped read of a file Borg keeps
+/// private is asked about with "Ask before making changes" off too, so that
+/// case names a chat instead.
+pub(crate) fn with_skipped_actions(reply: &str, skipped: &SkippedActions, way_out: &str) -> String {
     if skipped.is_empty() {
-        return reply;
+        return reply.to_string();
     }
     let mut note =
         String::from("Not run, because these need approval and nobody was there to give it:");
-    for action in skipped.iter().take(SKIPPED_ACTIONS_SHOWN) {
+    for action in skipped.actions.iter().take(SKIPPED_ACTIONS_SHOWN) {
         note.push_str("\n- ");
         note.push_str(action);
     }
-    if skipped.len() > SKIPPED_ACTIONS_SHOWN {
+    if skipped.actions.len() > SKIPPED_ACTIONS_SHOWN {
         note.push_str(&format!(
             "\n- and {} more",
-            skipped.len() - SKIPPED_ACTIONS_SHOWN
+            skipped.actions.len() - SKIPPED_ACTIONS_SHOWN
         ));
     }
-    note.push_str(if private {
-        "\nA step reads a file Borg keeps private, which always needs someone to approve it. Run that step from a chat."
+    note.push('\n');
+    note.push_str(if skipped.private {
+        "A step reads a file Borg keeps private, which always needs someone to approve it. Run that step from a chat."
     } else {
-        "\nRun the task's steps from a chat, or turn off \"Ask before making changes\" in Settings to let scheduled work act on its own."
+        way_out
     });
     let reply = reply.trim_end();
     if reply.is_empty() {
@@ -1923,8 +1953,7 @@ async fn collect_task_turn(
     let deadline = tokio::time::Instant::now() + timeout;
     let mut reply = String::new();
     let mut error: Option<String> = None;
-    let mut skipped: Vec<String> = Vec::new();
-    let mut skipped_private = false;
+    let mut skipped = SkippedActions::default();
     loop {
         let event = match tokio::time::timeout_at(deadline, event_rx.recv()).await {
             Err(_) => {
@@ -1944,11 +1973,7 @@ async fn collect_task_turn(
             AgentEvent::SystemNotice { category, text }
                 if category == PROMPT_REQUEST_APPROVAL && !watched() =>
             {
-                skipped_private |= cortex::approval::is_protected_read(&text);
-                let action = skipped_action_line(&text);
-                if !skipped.contains(&action) {
-                    skipped.push(action);
-                }
+                skipped.note(&text)
             }
             AgentEvent::SystemNotice { category, text }
                 if category == PROMPT_REQUEST_USER_INPUT && !watched() =>
@@ -1966,7 +1991,7 @@ async fn collect_task_turn(
     }
     match error {
         Some(message) => Err(message),
-        None => Ok(with_skipped_actions(reply, &skipped, skipped_private)),
+        None => Ok(with_skipped_actions(&reply, &skipped, TASK_WAY_OUT)),
     }
 }
 
@@ -4912,8 +4937,9 @@ mod task_session_tests {
 
     #[test]
     fn a_long_list_of_skipped_actions_is_counted_not_spelled_out() {
-        let skipped: Vec<String> = (1..=8).map(|n| format!("touch f{n}")).collect();
-        let reply = with_skipped_actions(String::new(), &skipped, false);
+        let mut skipped = SkippedActions::default();
+        (1..=8).for_each(|n| skipped.note(&format!("touch f{n}")));
+        let reply = with_skipped_actions("", &skipped, TASK_WAY_OUT);
         assert!(reply.contains("- touch f5"), "{reply}");
         assert!(!reply.contains("- touch f6"), "{reply}");
         assert!(reply.contains("- and 3 more"), "{reply}");
@@ -4923,11 +4949,17 @@ mod task_session_tests {
     /// off is not offered as the way to let the task run.
     #[test]
     fn a_skipped_private_read_does_not_suggest_turning_asking_off() {
-        let skipped = vec!["cat .env".to_string()];
-        let private = with_skipped_actions(String::new(), &skipped, true);
+        let mut skipped = SkippedActions::default();
+        skipped.note(&format!(
+            "cat .env\n(.env {})",
+            cortex::approval::PROTECTED_READ_NOTE
+        ));
+        let private = with_skipped_actions("", &skipped, TASK_WAY_OUT);
         assert!(!private.contains("Ask before making changes"), "{private}");
         assert!(private.contains("Run that step from a chat"), "{private}");
-        let change = with_skipped_actions(String::new(), &skipped, false);
+        let mut skipped = SkippedActions::default();
+        skipped.note("rm -rf build");
+        let change = with_skipped_actions("", &skipped, TASK_WAY_OUT);
         assert!(change.contains("Ask before making changes"), "{change}");
     }
 

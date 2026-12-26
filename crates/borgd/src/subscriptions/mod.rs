@@ -40,6 +40,9 @@ pub(crate) trait RunHost: Send + Sync + 'static {
     /// Whether a turn is in flight in `session_key` (the user chatting in
     /// the subscription's session).
     fn is_busy(&self, session_key: &str) -> bool;
+    /// Whether someone has `session_key` open in a window while its turn
+    /// runs, and so can answer what the turn asks.
+    fn is_watched(&self, session_key: &str) -> bool;
     /// Whether the emergency stop (`borg pause`) refuses new turns.
     async fn emergency_stopped(&self) -> bool;
     /// Send `text` along a stored `(channel, target)` route.
@@ -69,6 +72,11 @@ impl RunHost for DaemonRunHost {
 
     fn is_busy(&self, session_key: &str) -> bool {
         self.executor.is_session_busy(session_key)
+    }
+
+    fn is_watched(&self, session_key: &str) -> bool {
+        // The turn's own event bridge is one of the watchers.
+        self.executor.watchers(session_key) > 1
     }
 
     async fn emergency_stopped(&self) -> bool {

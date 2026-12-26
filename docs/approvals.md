@@ -98,12 +98,11 @@ question.
 A question needs a person at the conversation. Where there is none, the action
 does not run:
 
-- **Scheduled tasks** skip the action and finish the rest. The run's result
-  ends with the list of what was not run, so a report that only needed to
-  read still arrives. Run the skipped steps from a chat, or turn the setting
-  off to let scheduled work make changes.
-- **Heartbeat check-ins and subscription runs** stop there. A subscription
-  run is recorded as failed, with the reason.
+- **Scheduled tasks and subscription runs** skip the action and finish the
+  rest. The run's result ends with the list of what was not run, so a report
+  that only needed to read still arrives. Run the skipped steps from a chat,
+  or turn the setting off to let unattended work make changes.
+- **Heartbeat check-ins** stop there, with nothing sent.
 - **Messaging channels, webhooks and the HTTP API** have no buttons. Borg
   skips the action and says in its reply which one needed approval.
 - **`borg ask` and `borg send`** print the action that was not run and how

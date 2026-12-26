@@ -67,9 +67,23 @@ pub(crate) enum CollectOutcome {
 /// request. Returns immediately on cancel-worthy conditions and triggers
 /// the cancel token so the executor's backend can wind down its turn.
 pub(crate) async fn collect_heartbeat_response(
+    event_rx: mpsc::Receiver<AgentEvent>,
+    cancel: CancellationToken,
+    timeout: Duration,
+) -> CollectOutcome {
+    collect_turn(event_rx, cancel, timeout, |_| false).await
+}
+
+/// [`collect_heartbeat_response`] with a say over approval requests:
+/// `goes_on` is given each request's text and returns whether the turn goes
+/// on without that action (the turn's bridge has answered it by then, or a
+/// person at the conversation will). A question for input always stops the
+/// turn.
+pub(crate) async fn collect_turn(
     mut event_rx: mpsc::Receiver<AgentEvent>,
     cancel: CancellationToken,
     timeout: Duration,
+    mut goes_on: impl FnMut(&str) -> bool,
 ) -> CollectOutcome {
     let deadline = Instant::now() + timeout;
     let mut response = String::new();
@@ -116,21 +130,15 @@ pub(crate) async fn collect_heartbeat_response(
                 cortex::agent::retract_text_tail(&mut response, bytes);
             }
             Ok(Some(AgentEvent::SystemNotice { category, text }))
+                if category == PROMPT_REQUEST_APPROVAL && goes_on(&text) => {}
+            Ok(Some(AgentEvent::SystemNotice { category, text }))
                 if category == PROMPT_REQUEST_USER_INPUT || category == PROMPT_REQUEST_APPROVAL =>
             {
                 cancel.cancel();
                 drain_briefly(&mut event_rx).await;
                 // Cap at 200 chars (mirrors `log_heartbeat_activity`) so a
                 // pathological shell command can't bloat the activity log.
-                let mut snippet: String = text.chars().take(200).collect();
-                // Keep the private-read marker the cap may have cut off: the
-                // subscription runner words its error by it.
-                if cortex::approval::is_protected_read(&text)
-                    && !cortex::approval::is_protected_read(&snippet)
-                {
-                    snippet.push_str(" … ");
-                    snippet.push_str(cortex::approval::PROTECTED_READ_NOTE);
-                }
+                let snippet: String = text.chars().take(200).collect();
                 return CollectOutcome::InteractivePromptRequested(format!(
                     "{category}: {snippet}"
                 ));
@@ -1577,6 +1585,50 @@ mod tests {
             }
             other => panic!("expected InteractivePromptRequested, got {other:?}"),
         }
+        assert!(cancel.is_cancelled());
+        drop(tx);
+    }
+
+    /// A caller that lets approvals pass sees each one and gets the reply
+    /// that came after it; a question for input still stops the turn.
+    #[tokio::test]
+    async fn collect_turn_goes_on_past_an_approval_the_caller_lets_pass() {
+        let notice = |category: &str, text: &str| AgentEvent::SystemNotice {
+            category: category.into(),
+            text: text.into(),
+        };
+        let (tx, rx) = mpsc::channel::<AgentEvent>(8);
+        for event in [
+            notice(PROMPT_REQUEST_APPROVAL, "rm -rf /tmp/foo"),
+            AgentEvent::TextDelta("Read the logs.".into()),
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        let cancel = CancellationToken::new();
+        let mut asked = Vec::new();
+        let outcome = collect_turn(rx, cancel.clone(), Duration::from_secs(30), |ask| {
+            asked.push(ask.to_string());
+            true
+        })
+        .await;
+        assert!(
+            matches!(&outcome, CollectOutcome::Completed(text) if text == "Read the logs."),
+            "{outcome:?}"
+        );
+        assert_eq!(asked, ["rm -rf /tmp/foo"]);
+        assert!(!cancel.is_cancelled(), "the turn was left to finish");
+
+        let (tx, rx) = mpsc::channel::<AgentEvent>(8);
+        tx.send(notice(PROMPT_REQUEST_USER_INPUT, "1 pending"))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let outcome = collect_turn(rx, cancel.clone(), Duration::from_secs(30), |_| true).await;
+        assert!(
+            matches!(outcome, CollectOutcome::InteractivePromptRequested(_)),
+            "{outcome:?}"
+        );
         assert!(cancel.is_cancelled());
         drop(tx);
     }

@@ -178,6 +178,7 @@ impl Filter {
                     [
                         "pull_request.base.ref",
                         "workflow_run.head_branch",
+                        "workflow_job.head_branch",
                         "check_suite.head_branch",
                         "check_run.check_suite.head_branch",
                     ]

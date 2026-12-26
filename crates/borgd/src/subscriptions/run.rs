@@ -18,7 +18,8 @@ use gateway::{InboundTurn, TurnKind};
 
 use super::bus::{kind, SubscriptionActivity, SubscriptionBus};
 use super::RunHost;
-use crate::heartbeat::{collect_heartbeat_response, CollectOutcome};
+use crate::heartbeat::{collect_turn, CollectOutcome};
+use crate::task_runner::{with_skipped_actions, SkippedActions};
 
 /// Events handled by one run, the first one included. The rest wait for the
 /// next run; they are never dropped here.
@@ -42,22 +43,35 @@ pub(crate) struct RunOutcome {
     pub error: Option<String>,
 }
 
+/// How a subscription gets its skipped steps run.
+const SKIPPED_WAY_OUT: &str = "Turn off \"Ask before making changes\" in Settings to let subscription runs act on their own, or run these steps from a chat.";
+
 /// Map how the turn ended to a run outcome. Pure, so the mapping is tested
 /// without an agent.
-pub(crate) fn outcome_of(collected: CollectOutcome, timeout_secs: u64) -> RunOutcome {
+///
+/// `skipped` holds the actions the turn went on without. They are reported
+/// even when the reply is the silence marker: a run that could not do what
+/// it tried is not one where nothing needed attention.
+pub(crate) fn outcome_of(
+    collected: CollectOutcome,
+    timeout_secs: u64,
+    skipped: &SkippedActions,
+) -> RunOutcome {
     match collected {
         CollectOutcome::Completed(text) => {
             let text = text.trim();
-            if text.is_empty() || cortex::agent::silence::is_silent_autonomous(text) {
+            let silent = text.is_empty() || cortex::agent::silence::is_silent_autonomous(text);
+            if silent && skipped.is_empty() {
                 RunOutcome {
                     status: event_status::SILENT,
                     result: None,
                     error: None,
                 }
             } else {
+                let reply = if silent { "" } else { text };
                 RunOutcome {
                     status: event_status::SUCCEEDED,
-                    result: Some(text.to_string()),
+                    result: Some(with_skipped_actions(reply, skipped, SKIPPED_WAY_OUT)),
                     error: None,
                 }
             }
@@ -74,18 +88,14 @@ pub(crate) fn outcome_of(collected: CollectOutcome, timeout_secs: u64) -> RunOut
             result: None,
             error: Some(error),
         },
-        CollectOutcome::InteractivePromptRequested(detail) => RunOutcome {
+        // Only a question for input ends a run here: an approval nobody can
+        // give is skipped and the turn goes on (see `execute`).
+        CollectOutcome::InteractivePromptRequested(_) => RunOutcome {
             status: event_status::FAILED,
             result: None,
             error: Some(
-                if !detail.starts_with(crate::session::convert::PROMPT_REQUEST_APPROVAL) {
-                    "Stopped to ask a question, but nobody answers a subscription run. Say in the instruction what to do instead of asking."
-                } else if cortex::approval::is_protected_read(&detail) {
-                    "Stopped: a step reads a file Borg keeps private, which always needs someone to approve it. Leave that step out of the instruction, or run it from a chat."
-                } else {
-                    "Stopped for approval to make a change, but nobody answers a subscription run. Turn off \"Ask before making changes\" in Settings to let it act on its own."
-                }
-                .to_string(),
+                "Stopped to ask a question, but nobody answers a subscription run. Say in the instruction what to do instead of asking."
+                    .to_string(),
             ),
         },
     }
@@ -227,7 +237,8 @@ pub(crate) async fn execute(
 
     let started = Instant::now();
     materialize_session(&key, &sub.name);
-    let label = presets::get(&sub.provider).map_or(sub.provider.as_str(), |p| p.label);
+    let preset = presets::get(&sub.provider);
+    let label = preset.map_or(sub.provider.as_str(), |p| p.label);
     let delivery = delivery_words(&sub);
     let ctx = PromptContext {
         name: &sub.name,
@@ -235,13 +246,19 @@ pub(crate) async fn execute(
         instruction: &sub.instruction,
         delivery: &delivery,
     };
+    let views: Vec<PromptView> = events
+        .iter()
+        .map(|e| prompt_view(preset, &e.payload))
+        .collect();
     let prompt_events: Vec<PromptEvent<'_>> = events
         .iter()
-        .map(|e| PromptEvent {
+        .zip(&views)
+        .map(|(e, view)| PromptEvent {
             kind: e.kind.as_deref(),
             summary: &e.summary,
-            payload: &e.payload,
+            payload: view.payload.as_deref().unwrap_or(&e.payload),
             received_at: e.received_at,
+            urgent: view.urgent,
         })
         .collect();
     let prompt = build_run_prompt(&ctx, &prompt_events);
@@ -253,6 +270,7 @@ pub(crate) async fn execute(
         images: Vec::new(),
         kind: TurnKind::Internal,
     };
+    let mut skipped = SkippedActions::default();
     let collected = match host.start_turn(turn).await {
         // A pre-cancelled token is the executor's "deferred": the emergency
         // stop holds, or the user started a turn in the session after the
@@ -269,8 +287,17 @@ pub(crate) async fn execute(
             // its turn too. Left running, the turn would keep acting while
             // the boot reset hands the same events to a second run.
             let stop_turn = cancel.clone().drop_guard();
-            let collected =
-                collect_heartbeat_response(rx, cancel, Duration::from_secs(timeout_secs)).await;
+            // An approval nobody can give does not end the run: the turn's
+            // bridge has answered it "nobody here" and the agent goes on
+            // without that action. With the session open in a window the
+            // card is there, and the run waits for the answer.
+            let collected = collect_turn(rx, cancel, Duration::from_secs(timeout_secs), |ask| {
+                if !host.is_watched(&key) {
+                    skipped.note(ask);
+                }
+                true
+            })
+            .await;
             stop_turn.disarm();
             collected
         }
@@ -279,7 +306,7 @@ pub(crate) async fn execute(
             CollectOutcome::Failed(format!("Borg could not start the run: {e}"))
         }
     };
-    let mut outcome = outcome_of(collected, timeout_secs);
+    let mut outcome = outcome_of(collected, timeout_secs, &skipped);
 
     if outcome.status == event_status::SUCCEEDED {
         if let Some(reply) = outcome.result.as_deref() {
@@ -337,6 +364,33 @@ pub(crate) async fn execute(
     Ok(Ended::Ran)
 }
 
+/// How one stored event is shown to the run.
+struct PromptView {
+    /// The payload cut down by its source's preset; `None` shows it as stored.
+    payload: Option<String>,
+    /// The source rates the event an error or worse.
+    urgent: bool,
+}
+
+/// Read a stored payload the way its source's preset does. A payload the
+/// storage cap already cut is no longer the source's JSON, so it is shown as
+/// stored and never rated.
+fn prompt_view(preset: Option<&presets::Preset>, payload: &str) -> PromptView {
+    let parsed = preset.zip(serde_json::from_str::<serde_json::Value>(payload).ok());
+    let Some((preset, value)) = parsed.filter(|(_, v)| v.get("_truncated").is_none()) else {
+        return PromptView {
+            payload: None,
+            urgent: false,
+        };
+    };
+    PromptView {
+        payload: preset.for_prompt(&value).map(|v| v.to_string()),
+        urgent: preset
+            .severity(&value)
+            .is_some_and(|s| s >= presets::Severity::Error),
+    }
+}
+
 fn publish_started(
     bus: &SubscriptionBus,
     sub: &SubscriptionRow,
@@ -389,24 +443,89 @@ pub(crate) async fn failure_breaker(
 mod tests {
     use super::*;
 
-    /// A stop for a private read must not send the user to a setting that
-    /// would not let the run go ahead; a stop for a change still does.
     #[test]
-    fn a_stop_for_a_private_read_does_not_suggest_turning_asking_off() {
-        let approval = crate::session::convert::PROMPT_REQUEST_APPROVAL;
-        let error = |detail: String| {
-            outcome_of(CollectOutcome::InteractivePromptRequested(detail), 300)
-                .error
-                .expect("a stop is an error")
+    fn a_run_sees_github_payloads_cut_down_and_failed_runs_rated_urgent() {
+        let github = presets::get("github");
+        let failed = r#"{"action":"completed","workflow_run":{"name":"CI","conclusion":"failure","jobs_url":"https://api.github.com/x"}}"#;
+        let view = prompt_view(github, failed);
+        assert!(view.urgent, "a failed workflow run is urgent");
+        let shown = view.payload.expect("github payloads are cut down");
+        assert!(shown.contains("\"conclusion\":\"failure\""), "{shown}");
+        assert!(!shown.contains("jobs_url"), "{shown}");
+
+        let passed = r#"{"workflow_run":{"conclusion":"success"}}"#;
+        assert!(!prompt_view(github, passed).urgent);
+
+        // A payload the storage cap cut is no longer GitHub's JSON.
+        let cut = r#"{"_truncated":true,"_original_bytes":90000,"_head":"{\"workflow_run\":{\"conclusion\":\"failure\""}"#;
+        let view = prompt_view(github, cut);
+        assert!(view.payload.is_none() && !view.urgent);
+
+        // Other sources show the payload as stored, and still rate it.
+        let custom = prompt_view(
+            presets::get("custom"),
+            r#"{"severity":"critical","hook_url":"x"}"#,
+        );
+        assert!(custom.payload.is_none() && custom.urgent);
+        let unknown = prompt_view(None, r#"{"severity":"critical"}"#);
+        assert!(unknown.payload.is_none() && !unknown.urgent);
+        assert!(!prompt_view(github, "not json").urgent);
+    }
+
+    fn skipped(requests: &[&str]) -> SkippedActions {
+        let mut skipped = SkippedActions::default();
+        requests.iter().for_each(|r| skipped.note(r));
+        skipped
+    }
+
+    /// A run that could not take an action still reports: what it found, then
+    /// what it left undone and how to let it act.
+    #[test]
+    fn a_run_names_the_actions_it_went_on_without() {
+        let done = |text: &str, requests: &[&str]| {
+            outcome_of(
+                CollectOutcome::Completed(text.into()),
+                300,
+                &skipped(requests),
+            )
         };
-        let private = error(format!(
-            "{approval}: cat .env\n(.env {})",
-            cortex::approval::PROTECTED_READ_NOTE
-        ));
-        assert!(!private.contains("Ask before making changes"), "{private}");
-        assert!(private.contains("keeps private"), "{private}");
-        let change = error(format!("{approval}: rm -rf build"));
-        assert!(change.contains("Ask before making changes"), "{change}");
+        let got = done(
+            "The build broke on a missing import.",
+            &["gh run view 7 --log"],
+        );
+        assert_eq!(got.status, event_status::SUCCEEDED);
+        let reply = got.result.expect("a reply");
+        assert!(
+            reply.starts_with("The build broke on a missing import.\n\nNot run,"),
+            "{reply}"
+        );
+        assert!(reply.contains("- gh run view 7 --log"), "{reply}");
+        assert!(
+            reply.contains("subscription runs act on their own"),
+            "{reply}"
+        );
+        assert_eq!(got.error, None);
+
+        // Silence with an action left undone is not "nothing needed
+        // attention": the note goes out, without the marker.
+        for quiet in ["[SILENT]", "   "] {
+            let got = done(quiet, &["rm -rf build"]);
+            assert_eq!(got.status, event_status::SUCCEEDED, "{quiet:?}");
+            let reply = got.result.expect("a reply");
+            assert!(reply.starts_with("Not run,"), "{reply}");
+            assert!(!reply.contains("SILENT"), "{reply}");
+        }
+
+        // A private read is asked about with the setting off too.
+        let private = format!("cat .env\n(.env {})", cortex::approval::PROTECTED_READ_NOTE);
+        let reply = done("Done.", &[&private]).result.expect("a reply");
+        assert!(!reply.contains("Ask before making changes"), "{reply}");
+        assert!(reply.contains("keeps private"), "{reply}");
+
+        // A failed run stays failed, whatever it skipped on the way.
+        let failed = outcome_of(CollectOutcome::Timeout, 300, &skipped(&["rm -rf build"]));
+        assert_eq!(failed.status, event_status::FAILED);
+        assert_eq!(failed.result, None);
     }
 
     #[test]
@@ -441,21 +560,27 @@ mod tests {
         ];
         for (collected, want, has_result) in cases {
             let label = format!("{collected:?}");
-            let got = outcome_of(collected, 300);
+            let got = outcome_of(collected, 300, &SkippedActions::default());
             assert_eq!(got.status, want, "{label}");
             assert_eq!(got.result.is_some(), has_result, "{label}");
             assert_eq!(got.error.is_some(), want == event_status::FAILED, "{label}");
         }
         assert_eq!(
-            outcome_of(CollectOutcome::Completed(" ok ".into()), 1)
-                .result
-                .as_deref(),
+            outcome_of(
+                CollectOutcome::Completed(" ok ".into()),
+                1,
+                &SkippedActions::default()
+            )
+            .result
+            .as_deref(),
             Some("ok")
         );
-        assert!(outcome_of(CollectOutcome::Timeout, 42)
-            .error
-            .unwrap()
-            .contains("42 seconds"));
+        assert!(
+            outcome_of(CollectOutcome::Timeout, 42, &SkippedActions::default())
+                .error
+                .unwrap()
+                .contains("42 seconds")
+        );
     }
 
     fn sub_row(channel: Option<&str>, target: Option<&str>) -> SubscriptionRow {

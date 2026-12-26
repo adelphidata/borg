@@ -388,6 +388,10 @@ mod tests {
             self.busy.lock().unwrap().contains(session_key)
         }
 
+        fn is_watched(&self, _session_key: &str) -> bool {
+            false
+        }
+
         async fn emergency_stopped(&self) -> bool {
             self.stopped.load(Ordering::SeqCst)
         }

@@ -157,6 +157,9 @@ pub struct Preset {
     normalize: fn(HeaderFn<'_>, &Value) -> Normalized,
     severity: fn(&Value) -> Option<Severity>,
     text: fn(&Value) -> Option<String>,
+    /// Cuts the payload down for a run's prompt, for sources that send far
+    /// more than the agent reads.
+    for_prompt: Option<fn(&Value) -> Value>,
 }
 
 impl Preset {
@@ -182,6 +185,12 @@ impl Preset {
     /// The event's free text (message text, email body), for phrase filters.
     pub fn text(&self, payload: &Value) -> Option<String> {
         (self.text)(payload)
+    }
+
+    /// The payload as a run's prompt shows it, when this source's payloads
+    /// are cut down first. `None`: show the payload as stored.
+    pub fn for_prompt(&self, payload: &Value) -> Option<Value> {
+        self.for_prompt.map(|cut| cut(payload))
     }
 
     /// The sample payload as JSON.
@@ -365,59 +374,10 @@ fn github(h: HeaderFn<'_>, v: &Value) -> Normalized {
         Some(a) => format!("{event}.{a}"),
         None => event.clone(),
     };
-    let repo = s(v, "repository.full_name").unwrap_or_default();
-    let summary = match event.as_str() {
-        "pull_request" => format!(
-            "PR #{} {}: {} ({repo})",
-            s(v, "pull_request.number").unwrap_or_default(),
-            action.as_deref().unwrap_or("updated"),
-            s(v, "pull_request.title").unwrap_or_default()
-        ),
-        "issues" => format!(
-            "Issue #{} {}: {} ({repo})",
-            s(v, "issue.number").unwrap_or_default(),
-            action.as_deref().unwrap_or("updated"),
-            s(v, "issue.title").unwrap_or_default()
-        ),
-        "issue_comment" => format!(
-            "Comment on #{} by {}: {} ({repo})",
-            s(v, "issue.number").unwrap_or_default(),
-            s(v, "comment.user.login").unwrap_or_default(),
-            s(v, "issue.title").unwrap_or_default()
-        ),
-        "push" => {
-            let branch = s(v, "ref").unwrap_or_default();
-            let count = lookup(v, "commits")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            format!(
-                "Push to {} by {}: {count} commit{} ({repo})",
-                branch.strip_prefix("refs/heads/").unwrap_or(&branch),
-                s(v, "pusher.name")
-                    .or_else(|| s(v, "sender.login"))
-                    .unwrap_or_default(),
-                if count == 1 { "" } else { "s" }
-            )
-        }
-        "workflow_run" => format!(
-            "Workflow {} {}: {} ({repo})",
-            s(v, "workflow_run.name").unwrap_or_default(),
-            s(v, "workflow_run.conclusion")
-                .or_else(|| action.clone())
-                .unwrap_or_default(),
-            s(v, "workflow_run.head_branch").unwrap_or_default()
-        ),
-        "release" => format!(
-            "Release {} {} ({repo})",
-            s(v, "release.tag_name").unwrap_or_default(),
-            action.as_deref().unwrap_or("updated")
-        ),
-        "check_suite" => format!(
-            "Check suite {} on {} ({repo})",
-            s(v, "check_suite.conclusion").unwrap_or_default(),
-            s(v, "check_suite.head_branch").unwrap_or_default()
-        ),
-        _ => format!("{kind} ({repo})"),
+    let line = github_line(&event, action.as_deref(), &kind, v);
+    let summary = match s(v, "repository.full_name") {
+        Some(repo) => format!("{line} ({repo})"),
+        None => line,
     };
     Normalized {
         kind: Some(kind),
@@ -431,10 +391,168 @@ fn github(h: HeaderFn<'_>, v: &Value) -> Normalized {
     }
 }
 
+/// What a GitHub event says, without the repository. The events a
+/// repository sends most name what changed and who did it; the rest fall
+/// back to the kind and the sender.
+fn github_line(event: &str, action: Option<&str>, kind: &str, v: &Value) -> String {
+    let get = |path: &str| s(v, path).unwrap_or_default();
+    let flag = |path: &str| lookup(v, path).and_then(Value::as_bool) == Some(true);
+    // GitHub's words, readable: `ready_for_review`, `in_progress`, `timed_out`.
+    let did = action.unwrap_or("updated").replace('_', " ");
+    let did = did.as_str();
+    let ended = |path: &str| s(v, path).map_or_else(|| did.to_string(), |c| c.replace('_', " "));
+    let sender = get("sender.login");
+    // "Comment on #1" when it is new, "Comment edited on #1" otherwise.
+    let comment = |what: &str| match did {
+        "created" => what.to_string(),
+        other => format!("{what} {other}"),
+    };
+    match event {
+        "pull_request" => {
+            // A merge arrives as `closed`, a draft as `opened`.
+            let did = match did {
+                "closed" if flag("pull_request.merged") => "merged",
+                "opened" if flag("pull_request.draft") => "opened as a draft",
+                other => other,
+            };
+            format!(
+                "PR #{} {did}: {}",
+                get("pull_request.number"),
+                get("pull_request.title")
+            )
+        }
+        "pull_request_review" => {
+            // `submitted` says nothing; the review's state is the news.
+            let did = match (did, get("review.state").as_str()) {
+                ("submitted", "approved") => "approved".to_string(),
+                ("submitted", "changes_requested") => "changes requested".to_string(),
+                ("submitted", _) => "reviewed".to_string(),
+                (other, _) => format!("review {other}"),
+            };
+            format!(
+                "PR #{} {did} by {}: {}",
+                get("pull_request.number"),
+                get("review.user.login"),
+                get("pull_request.title")
+            )
+        }
+        "pull_request_review_comment" => format!(
+            "{} on PR #{} by {}: {}",
+            comment("Review comment"),
+            get("pull_request.number"),
+            get("comment.user.login"),
+            get("pull_request.title")
+        ),
+        "issues" => format!(
+            "Issue #{} {did}: {}",
+            get("issue.number"),
+            get("issue.title")
+        ),
+        "issue_comment" => format!(
+            "{} on #{} by {}: {}",
+            comment("Comment"),
+            get("issue.number"),
+            get("comment.user.login"),
+            get("issue.title")
+        ),
+        "push" => {
+            let git_ref = get("ref");
+            let who = s(v, "pusher.name").unwrap_or(sender);
+            if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
+                let did = if flag("deleted") { "deleted" } else { "pushed" };
+                return format!("Tag {tag} {did} by {who}");
+            }
+            let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(&git_ref);
+            let count = lookup(v, "commits")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            // A new or removed branch is a push with no commits in it.
+            if flag("deleted") {
+                format!("Branch {branch} deleted by {who}")
+            } else if flag("created") && count == 0 {
+                format!("Branch {branch} created by {who}")
+            } else {
+                format!(
+                    "{} to {branch} by {who}: {count} commit{}",
+                    if flag("forced") { "Force-push" } else { "Push" },
+                    if count == 1 { "" } else { "s" }
+                )
+            }
+        }
+        "create" | "delete" => format!(
+            "{} {} {event}d by {sender}",
+            match get("ref_type").as_str() {
+                "tag" => "Tag",
+                "repository" => "Repository",
+                _ => "Branch",
+            },
+            get("ref")
+        ),
+        "workflow_run" => format!(
+            "Workflow {} {}: {}",
+            get("workflow_run.name"),
+            ended("workflow_run.conclusion"),
+            get("workflow_run.head_branch")
+        ),
+        "workflow_job" => format!(
+            "Job {} {}: {} on {}",
+            get("workflow_job.name"),
+            ended("workflow_job.conclusion"),
+            get("workflow_job.workflow_name"),
+            get("workflow_job.head_branch")
+        ),
+        "check_run" => format!(
+            "Check {} {} on {}",
+            get("check_run.name"),
+            ended("check_run.conclusion"),
+            get("check_run.check_suite.head_branch")
+        ),
+        "check_suite" => format!(
+            "Check suite {} on {}",
+            ended("check_suite.conclusion"),
+            get("check_suite.head_branch")
+        ),
+        "release" => format!("Release {} {did}", get("release.tag_name")),
+        "star" if did == "deleted" => format!("Unstarred by {sender}"),
+        "star" => format!("Starred by {sender}"),
+        "fork" => format!("Forked by {sender} to {}", get("forkee.full_name")),
+        "label" => format!("Label {} {did}", get("label.name")),
+        "milestone" => format!("Milestone {} {did}", get("milestone.title")),
+        "discussion" => format!(
+            "Discussion #{} {did}: {}",
+            get("discussion.number"),
+            get("discussion.title")
+        ),
+        "discussion_comment" => format!(
+            "{} on discussion #{} by {}: {}",
+            comment("Comment"),
+            get("discussion.number"),
+            get("comment.user.login"),
+            get("discussion.title")
+        ),
+        "deployment_status" => format!(
+            "Deployment to {} {}",
+            get("deployment.environment"),
+            get("deployment_status.state")
+        ),
+        _ if sender.is_empty() => kind.to_string(),
+        _ => format!("{kind} by {sender}"),
+    }
+}
+
 fn github_severity(v: &Value) -> Option<Severity> {
-    let conclusion = first(v, &["workflow_run.conclusion", "check_suite.conclusion"])?;
+    let conclusion = first(
+        v,
+        &[
+            "workflow_run.conclusion",
+            "check_suite.conclusion",
+            "check_run.conclusion",
+            "workflow_job.conclusion",
+            "deployment_status.state",
+        ],
+    )?;
     Some(match conclusion.as_str() {
-        "failure" | "timed_out" | "startup_failure" => Severity::Error,
+        "failure" | "timed_out" | "startup_failure" | "error" => Severity::Error,
         "cancelled" | "action_required" => Severity::Warning,
         _ => Severity::Info,
     })
@@ -445,11 +563,52 @@ fn github_text(v: &Value) -> Option<String> {
         v,
         &[
             "comment.body",
+            "review.body",
             "pull_request.body",
             "issue.body",
+            "release.body",
+            "discussion.body",
             "head_commit.message",
         ],
     )
+}
+
+/// Keys of a GitHub payload that only a program reads. `html_url` (the page)
+/// and a pull request's `diff_url` and `patch_url` are kept.
+fn github_noise_key(key: &str, value: &Value) -> bool {
+    match key {
+        "html_url" | "diff_url" | "patch_url" => false,
+        "node_id" | "gravatar_id" => true,
+        "url" => value
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://api.github.com/")),
+        _ => key.ends_with("_url"),
+    }
+}
+
+/// A GitHub payload as a run's prompt shows it: without the API link
+/// templates (`forks_url`, `keys_url`, …, two thirds of every delivery),
+/// node ids and empty values. A pull request's size and merge state sit at
+/// the end of its payload, behind two full repository objects, so without
+/// this the prompt's cut removes them.
+fn github_for_prompt(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, x)| !github_noise_key(k, x))
+                .map(|(k, x)| (k.clone(), github_for_prompt(x)))
+                .filter(|(_, x)| match x {
+                    Value::Null => false,
+                    Value::String(text) => !text.is_empty(),
+                    Value::Array(items) => !items.is_empty(),
+                    Value::Object(fields) => !fields.is_empty(),
+                    _ => true,
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(github_for_prompt).collect()),
+        other => other.clone(),
+    }
 }
 
 fn linear(_: HeaderFn<'_>, v: &Value) -> Normalized {
@@ -647,6 +806,7 @@ static PRESETS: &[Preset] = &[
         normalize: datadog,
         severity: datadog_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "sentry",
@@ -669,6 +829,7 @@ static PRESETS: &[Preset] = &[
         normalize: sentry,
         severity: sentry_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "pagerduty",
@@ -690,6 +851,7 @@ static PRESETS: &[Preset] = &[
         normalize: pagerduty,
         severity: pagerduty_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "github",
@@ -705,6 +867,7 @@ static PRESETS: &[Preset] = &[
             "issues.opened",
             "issues.labeled",
             "issue_comment.created",
+            "pull_request_review.submitted",
             "push",
             "workflow_run.completed",
             "check_suite.completed",
@@ -724,6 +887,7 @@ static PRESETS: &[Preset] = &[
         normalize: github,
         severity: github_severity,
         text: github_text,
+        for_prompt: Some(github_for_prompt),
     },
     Preset {
         id: "linear",
@@ -745,6 +909,7 @@ static PRESETS: &[Preset] = &[
         normalize: linear,
         severity: linear_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "stripe",
@@ -766,6 +931,7 @@ static PRESETS: &[Preset] = &[
         normalize: stripe,
         severity: none_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "slack",
@@ -783,6 +949,7 @@ static PRESETS: &[Preset] = &[
         normalize: channel,
         severity: none_severity,
         text: channel_text,
+        for_prompt: None,
     },
     Preset {
         id: "discord",
@@ -800,6 +967,7 @@ static PRESETS: &[Preset] = &[
         normalize: channel,
         severity: none_severity,
         text: channel_text,
+        for_prompt: None,
     },
     Preset {
         id: "telegram",
@@ -817,6 +985,7 @@ static PRESETS: &[Preset] = &[
         normalize: channel,
         severity: none_severity,
         text: channel_text,
+        for_prompt: None,
     },
     Preset {
         id: "postmark",
@@ -838,6 +1007,7 @@ static PRESETS: &[Preset] = &[
         normalize: postmark,
         severity: none_severity,
         text: postmark_text,
+        for_prompt: None,
     },
     Preset {
         id: "agentmail",
@@ -859,6 +1029,7 @@ static PRESETS: &[Preset] = &[
         normalize: agentmail,
         severity: none_severity,
         text: agentmail_text,
+        for_prompt: None,
     },
     Preset {
         id: "borg",
@@ -876,6 +1047,7 @@ static PRESETS: &[Preset] = &[
         normalize: borg,
         severity: borg_severity,
         text: no_text,
+        for_prompt: None,
     },
     Preset {
         id: "custom",
@@ -896,6 +1068,7 @@ static PRESETS: &[Preset] = &[
         normalize: custom,
         severity: custom_severity,
         text: custom_text,
+        for_prompt: None,
     },
 ];
 
@@ -976,6 +1149,341 @@ mod tests {
         assert_eq!(n.kind.as_deref(), Some("workflow_run.completed"));
         assert_eq!(n.summary, "Workflow CI failure: main (octo/app)");
         assert_eq!(p.severity(&run), Some(Severity::Error));
+    }
+
+    /// Each row is the shape of a real delivery from a repository webhook
+    /// set to "Send me everything". Before, reviews, branches, tags, jobs
+    /// and checks were listed as their bare kind, a merge read as "closed",
+    /// and a deleted branch as "Push to …: 0 commits".
+    #[test]
+    fn github_summaries_name_what_changed_for_the_events_a_repository_sends() {
+        let p = get("github").unwrap();
+        let repo = json!({"full_name": "octo/app"});
+        let pr = json!({"number": 2, "title": "Fix checkout", "draft": false, "merged": false});
+        type Case = (
+            &'static [(&'static str, &'static str)],
+            Value,
+            &'static str,
+            &'static str,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                &[("X-GitHub-Event", "pull_request")],
+                json!({"action": "closed", "pull_request": {"number": 2, "title": "Fix checkout", "merged": true}}),
+                "pull_request.closed",
+                "PR #2 merged: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request")],
+                json!({"action": "closed", "pull_request": pr}),
+                "pull_request.closed",
+                "PR #2 closed: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request")],
+                json!({"action": "opened", "pull_request": {"number": 2, "title": "Fix checkout", "draft": true}}),
+                "pull_request.opened",
+                "PR #2 opened as a draft: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request_review")],
+                json!({"action": "submitted", "review": {"state": "approved", "user": {"login": "mona"}}, "pull_request": pr}),
+                "pull_request_review.submitted",
+                "PR #2 approved by mona: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request_review")],
+                json!({"action": "submitted", "review": {"state": "changes_requested", "user": {"login": "mona"}}, "pull_request": pr}),
+                "pull_request_review.submitted",
+                "PR #2 changes requested by mona: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request_review")],
+                json!({"action": "submitted", "review": {"state": "commented", "user": {"login": "mona"}}, "pull_request": pr}),
+                "pull_request_review.submitted",
+                "PR #2 reviewed by mona: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request_review")],
+                json!({"action": "dismissed", "review": {"state": "dismissed", "user": {"login": "mona"}}, "pull_request": pr}),
+                "pull_request_review.dismissed",
+                "PR #2 review dismissed by mona: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "pull_request_review_comment")],
+                json!({"action": "created", "comment": {"user": {"login": "mona"}}, "pull_request": pr}),
+                "pull_request_review_comment.created",
+                "Review comment on PR #2 by mona: Fix checkout (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "issue_comment")],
+                json!({"action": "edited", "comment": {"user": {"login": "mona"}}, "issue": {"number": 1, "title": "EU cards"}}),
+                "issue_comment.edited",
+                "Comment edited on #1 by mona: EU cards (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "push")],
+                json!({"ref": "refs/heads/fix/eu", "created": true, "deleted": false, "commits": [], "pusher": {"name": "mona"}}),
+                "push",
+                "Branch fix/eu created by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "push")],
+                json!({"ref": "refs/heads/fix/eu", "created": false, "deleted": true, "commits": [], "pusher": {"name": "mona"}}),
+                "push",
+                "Branch fix/eu deleted by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "push")],
+                json!({"ref": "refs/heads/fix/eu", "created": true, "commits": [{}], "pusher": {"name": "mona"}}),
+                "push",
+                "Push to fix/eu by mona: 1 commit (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "push")],
+                json!({"ref": "refs/heads/main", "forced": true, "commits": [{}, {}], "sender": {"login": "mona"}}),
+                "push",
+                "Force-push to main by mona: 2 commits (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "push")],
+                json!({"ref": "refs/tags/v0.1.0", "created": true, "commits": [], "pusher": {"name": "mona"}}),
+                "push",
+                "Tag v0.1.0 pushed by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "create")],
+                json!({"ref": "fix/eu", "ref_type": "branch", "sender": {"login": "mona"}}),
+                "create",
+                "Branch fix/eu created by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "delete")],
+                json!({"ref": "v0.1.0", "ref_type": "tag", "sender": {"login": "mona"}}),
+                "delete",
+                "Tag v0.1.0 deleted by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "workflow_job")],
+                json!({"action": "completed", "workflow_job": {"name": "fail", "conclusion": "failure", "workflow_name": "CI", "head_branch": "main"}}),
+                "workflow_job.completed",
+                "Job fail failure: CI on main (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "workflow_job")],
+                json!({"action": "queued", "workflow_job": {"name": "pass", "conclusion": null, "workflow_name": "CI", "head_branch": "main"}}),
+                "workflow_job.queued",
+                "Job pass queued: CI on main (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "check_run")],
+                json!({"action": "completed", "check_run": {"name": "fail", "conclusion": "failure", "check_suite": {"head_branch": "main"}}}),
+                "check_run.completed",
+                "Check fail failure on main (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "check_suite")],
+                json!({"action": "requested", "check_suite": {"conclusion": null, "head_branch": "main"}}),
+                "check_suite.requested",
+                "Check suite requested on main (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "star")],
+                json!({"action": "created", "sender": {"login": "mona"}}),
+                "star.created",
+                "Starred by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "star")],
+                json!({"action": "deleted", "sender": {"login": "mona"}}),
+                "star.deleted",
+                "Unstarred by mona (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "fork")],
+                json!({"forkee": {"full_name": "mona/app"}, "sender": {"login": "mona"}}),
+                "fork",
+                "Forked by mona to mona/app (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "label")],
+                json!({"action": "created", "label": {"name": "qa-urgent"}}),
+                "label.created",
+                "Label qa-urgent created (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "milestone")],
+                json!({"action": "created", "milestone": {"title": "QA milestone"}}),
+                "milestone.created",
+                "Milestone QA milestone created (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "discussion")],
+                json!({"action": "created", "discussion": {"number": 7, "title": "Roadmap"}}),
+                "discussion.created",
+                "Discussion #7 created: Roadmap (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "deployment_status")],
+                json!({"action": "created", "deployment": {"environment": "production"}, "deployment_status": {"state": "failure"}}),
+                "deployment_status.created",
+                "Deployment to production failure (octo/app)",
+            ),
+            (
+                &[("X-GitHub-Event", "repository")],
+                json!({"action": "edited", "sender": {"login": "mona"}}),
+                "repository.edited",
+                "repository.edited by mona (octo/app)",
+            ),
+        ];
+        for (hdrs, mut payload, kind, summary) in cases {
+            payload["repository"] = repo.clone();
+            let n = p.normalize(&headers(hdrs), &payload);
+            assert_eq!(n.kind.as_deref(), Some(kind));
+            assert_eq!(n.summary, summary, "{kind}");
+        }
+        // An organization-level event has no repository: no empty "()".
+        let org = p.normalize(
+            &headers(&[("X-GitHub-Event", "member")]),
+            &json!({"action": "added"}),
+        );
+        assert_eq!(org.summary, "member.added");
+        for kind in p.kinds {
+            assert!(!kind.is_empty());
+        }
+        assert!(p.kinds.contains(&"pull_request_review.submitted"));
+    }
+
+    #[test]
+    fn github_summaries_spell_actions_and_conclusions_as_words() {
+        let p = get("github").unwrap();
+        let line = |hdrs: &'static [(&'static str, &'static str)], body: Value| {
+            p.normalize(&headers(hdrs), &body).summary
+        };
+        assert_eq!(
+            line(
+                &[("X-GitHub-Event", "pull_request")],
+                json!({"action": "ready_for_review", "pull_request": {"number": 2, "title": "Fix"}})
+            ),
+            "PR #2 ready for review: Fix"
+        );
+        assert_eq!(
+            line(
+                &[("X-GitHub-Event", "workflow_job")],
+                json!({"action": "in_progress", "workflow_job": {"name": "test", "workflow_name": "CI", "head_branch": "main"}})
+            ),
+            "Job test in progress: CI on main"
+        );
+        assert_eq!(
+            line(
+                &[("X-GitHub-Event", "check_run")],
+                json!({"action": "completed", "check_run": {"name": "lint", "conclusion": "timed_out", "check_suite": {"head_branch": "main"}}})
+            ),
+            "Check lint timed out on main"
+        );
+    }
+
+    #[test]
+    fn github_failed_jobs_checks_and_deployments_are_errors_and_passes_are_not() {
+        let p = get("github").unwrap();
+        let cases = [
+            (
+                json!({"workflow_job": {"conclusion": "failure"}}),
+                Some(Severity::Error),
+            ),
+            (
+                json!({"check_run": {"conclusion": "timed_out"}}),
+                Some(Severity::Error),
+            ),
+            (
+                json!({"deployment_status": {"state": "error"}}),
+                Some(Severity::Error),
+            ),
+            (
+                json!({"check_run": {"conclusion": "cancelled"}}),
+                Some(Severity::Warning),
+            ),
+            (
+                json!({"workflow_job": {"conclusion": "success"}}),
+                Some(Severity::Info),
+            ),
+            (json!({"workflow_job": {"conclusion": null}}), None),
+            (json!({"issue": {"number": 1}}), None),
+        ];
+        for (payload, want) in cases {
+            assert_eq!(p.severity(&payload), want, "{payload}");
+        }
+        assert_eq!(
+            p.text(&json!({"review": {"body": "Needs a test"}}))
+                .as_deref(),
+            Some("Needs a test"),
+            "a phrase filter reads a review's text"
+        );
+    }
+
+    /// A real `issues.opened` delivery is 9.7 KB, a pull request 26 KB, and
+    /// two thirds of each is API link templates. A run's prompt cuts every
+    /// payload at 16 KiB, which removed a pull request's `merged`,
+    /// `additions` and `changed_files`: they follow two repository objects.
+    #[test]
+    fn github_prompt_payload_drops_api_links_and_keeps_what_the_agent_reads() {
+        let p = get("github").unwrap();
+        let repo = json!({
+            "id": 1, "node_id": "R_kgDO", "full_name": "octo/app", "private": true,
+            "html_url": "https://github.com/octo/app",
+            "url": "https://api.github.com/repos/octo/app",
+            "forks_url": "https://api.github.com/repos/octo/app/forks",
+            "keys_url": "https://api.github.com/repos/octo/app/keys{/key_id}",
+            "description": null, "homepage": "", "topics": [], "license": null
+        });
+        let payload = json!({
+            "action": "opened",
+            "pull_request": {
+                "url": "https://api.github.com/repos/octo/app/pulls/2",
+                "html_url": "https://github.com/octo/app/pull/2",
+                "diff_url": "https://github.com/octo/app/pull/2.diff",
+                "patch_url": "https://github.com/octo/app/pull/2.patch",
+                "issue_url": "https://api.github.com/repos/octo/app/issues/2",
+                "number": 2, "title": "Fix checkout", "draft": false, "body": "Fixes #1",
+                "user": {"login": "mona", "avatar_url": "https://avatars/u/1", "gravatar_id": "", "site_admin": false},
+                "labels": [{"name": "bug", "url": "https://api.github.com/repos/octo/app/labels/bug"}],
+                "assignees": [], "milestone": null,
+                "head": {"ref": "fix/eu", "repo": repo},
+                "base": {"ref": "main", "repo": repo},
+                "merged": false, "additions": 3, "deletions": 0, "changed_files": 1
+            },
+            "link": {"url": "https://example.com/not-the-api"},
+            "repository": repo,
+            "sender": {"login": "mona", "events_url": "https://api.github.com/users/mona/events{/privacy}"}
+        });
+        let cut = p.for_prompt(&payload).expect("github cuts its payload");
+        assert_eq!(
+            cut,
+            json!({
+                "action": "opened",
+                "pull_request": {
+                    "html_url": "https://github.com/octo/app/pull/2",
+                    "diff_url": "https://github.com/octo/app/pull/2.diff",
+                    "patch_url": "https://github.com/octo/app/pull/2.patch",
+                    "number": 2, "title": "Fix checkout", "draft": false, "body": "Fixes #1",
+                    "user": {"login": "mona", "site_admin": false},
+                    "labels": [{"name": "bug"}],
+                    "head": {"ref": "fix/eu", "repo": {"id": 1, "full_name": "octo/app", "private": true, "html_url": "https://github.com/octo/app"}},
+                    "base": {"ref": "main", "repo": {"id": 1, "full_name": "octo/app", "private": true, "html_url": "https://github.com/octo/app"}},
+                    "merged": false, "additions": 3, "deletions": 0, "changed_files": 1
+                },
+                "link": {"url": "https://example.com/not-the-api"},
+                "repository": {"id": 1, "full_name": "octo/app", "private": true, "html_url": "https://github.com/octo/app"},
+                "sender": {"login": "mona"}
+            })
+        );
+        assert!(cut.to_string().len() * 2 < payload.to_string().len());
+        for id in ["sentry", "stripe", "custom", "slack", "borg"] {
+            assert!(
+                get(id).unwrap().for_prompt(&payload).is_none(),
+                "{id} shows its payload as stored: a Stripe receipt_url is data"
+            );
+        }
     }
 
     #[test]
