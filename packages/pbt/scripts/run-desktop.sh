@@ -29,7 +29,9 @@ fi
 
 ensure_binaries
 prepare_home
+start_stub_llm
 start_daemon
+seed_rows
 
 if [[ "${PBT_BUILD:-0}" == 1 || ! -f "$app/dist/index.html" || ! -f "$app/dist-electron/main.js" ]]; then
   log "building the desktop app"
@@ -47,7 +49,9 @@ fi
 
 # Own profile, so the single-instance lock and window state never touch the
 # user's app; BORG_HOME points the socket probe at the scratch daemon, and the
-# global hotkey stays unregistered so the user's instance keeps it.
+# global hotkey stays unregistered so the user's instance keeps it. The
+# switches keep the window drawing while other windows cover it: a covered
+# window renders no frames, and each step then waits out a timeout.
 # shellcheck disable=SC2046
 env $(credential_unsets) \
   BORG_HOME="$PBT_HOME" \
@@ -55,6 +59,8 @@ env $(credential_unsets) \
   BORG_DAEMON_BIN="$(borgd_bin)" \
   BORG_DESKTOP_NO_GLOBAL_HOTKEY=1 \
   "$electron" "$app" --remote-debugging-port="$port" \
+  --disable-backgrounding-occluded-windows --disable-renderer-backgrounding \
+  --disable-background-timer-throttling \
   --user-data-dir="$PBT_ROOT/electron-data" >"$PBT_ROOT/electron.log" 2>&1 &
 ELECTRON_PID=$!
 for _ in $(seq 1 60); do

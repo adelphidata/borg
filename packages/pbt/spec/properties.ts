@@ -137,7 +137,9 @@ export const draftSurvivesReload = always(() => {
  */
 export const noDomLeak = noResourceLeak({
   metric: "dom_nodes",
-  growthLimit: 15_000,
+  // One mount of the long seeded conversation is about 5,000 nodes, and a few
+  // jumps in and out of it fit between two collections.
+  growthLimit: 40_000,
   windowMillis: 10_000,
 });
 
