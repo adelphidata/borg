@@ -367,8 +367,32 @@ fn pagerduty_severity(v: &Value) -> Option<Severity> {
 
 // ── Code ────────────────────────────────────────────────────────────────
 
+/// The event a GitHub payload is, read from its shape. For a delivery that
+/// arrives without `X-GitHub-Event`: the *Test* sample, or a relay that
+/// forwards the body only.
+fn github_event_of(v: &Value) -> Option<&'static str> {
+    let has = |key: &str| v.get(key).is_some();
+    Some(match () {
+        () if has("zen") && has("hook_id") => "ping",
+        () if has("pull_request") && has("review") => "pull_request_review",
+        () if has("pull_request") && has("comment") => "pull_request_review_comment",
+        () if has("pull_request") => "pull_request",
+        () if has("issue") && has("comment") => "issue_comment",
+        () if has("issue") => "issues",
+        () if has("workflow_job") => "workflow_job",
+        () if has("workflow_run") => "workflow_run",
+        () if has("check_run") => "check_run",
+        () if has("check_suite") => "check_suite",
+        () if has("release") => "release",
+        () if has("ref") && has("commits") => "push",
+        () => return None,
+    })
+}
+
 fn github(h: HeaderFn<'_>, v: &Value) -> Normalized {
-    let event = h("x-github-event").unwrap_or_else(|| "event".to_string());
+    let event = h("x-github-event")
+        .or_else(|| github_event_of(v).map(str::to_string))
+        .unwrap_or_else(|| "event".to_string());
     let action = s(v, "action");
     let kind = match action.as_deref() {
         Some(a) => format!("{event}.{a}"),
@@ -1805,6 +1829,69 @@ mod tests {
             );
         }
         assert!(p.filter_fields.contains(&"reaction"));
+    }
+
+    /// Seen live: *Test* sends the sample with no headers, and the list
+    /// showed "event.opened by mona".
+    #[test]
+    fn a_github_payload_without_its_event_header_is_read_by_its_shape() {
+        let p = get("github").unwrap();
+        let n = p.normalize(&|_| None, &p.sample());
+        assert_eq!(n.kind.as_deref(), Some("pull_request.opened"));
+        assert_eq!(
+            n.summary,
+            "PR #42 opened: Fix login redirect loop (octo/app)"
+        );
+        let cases = [
+            (
+                json!({"zen": "Keep it logically awesome.", "hook_id": 1}),
+                "ping",
+            ),
+            (
+                json!({"action": "submitted", "pull_request": {}, "review": {}}),
+                "pull_request_review.submitted",
+            ),
+            (
+                json!({"action": "created", "pull_request": {}, "comment": {}}),
+                "pull_request_review_comment.created",
+            ),
+            (
+                json!({"action": "created", "issue": {}, "comment": {}}),
+                "issue_comment.created",
+            ),
+            (json!({"action": "opened", "issue": {}}), "issues.opened"),
+            (
+                json!({"action": "completed", "workflow_run": {}, "workflow": {}}),
+                "workflow_run.completed",
+            ),
+            (
+                json!({"action": "completed", "workflow_job": {}}),
+                "workflow_job.completed",
+            ),
+            (
+                json!({"action": "completed", "check_run": {"check_suite": {}}}),
+                "check_run.completed",
+            ),
+            (
+                json!({"action": "published", "release": {}}),
+                "release.published",
+            ),
+            (json!({"ref": "refs/heads/main", "commits": []}), "push"),
+            (json!({"action": "started"}), "event.started"),
+        ];
+        for (payload, kind) in cases {
+            assert_eq!(p.normalize(&|_| None, &payload).kind.as_deref(), Some(kind));
+        }
+        assert!(
+            p.normalize(&|_| None, &json!({"zen": "x", "hook_id": 1}))
+                .handshake
+        );
+        // The header, when present, is what names the event.
+        let named = p.normalize(
+            &headers(&[("X-GitHub-Event", "star")]),
+            &json!({"action": "created", "issue": {}}),
+        );
+        assert_eq!(named.kind.as_deref(), Some("star.created"));
     }
 
     #[test]
