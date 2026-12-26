@@ -488,8 +488,12 @@ async fn authenticate(
     Err(refuse(code, &e.to_string()))
 }
 
-/// JSON bodies are kept as JSON; anything else (a form post, plain text) is
-/// kept as text so the agent can still read it.
+/// JSON bodies are kept as JSON. A form post whose `payload` field is JSON is
+/// read as that JSON: GitHub's webhook form starts on
+/// `application/x-www-form-urlencoded`, and a webhook left on it would
+/// otherwise arrive with no action, repository or title, so every filter
+/// would miss it. Anything else (another form, plain text) is kept as text
+/// so the agent can still read it.
 fn parse_body(headers: &HeaderMap, body: &[u8]) -> serde_json::Value {
     if body.is_empty() {
         return json!({});
@@ -501,6 +505,18 @@ fn parse_body(headers: &HeaderMap, body: &[u8]) -> serde_json::Value {
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    const FORM: &str = "application/x-www-form-urlencoded";
+    let is_form = content_type
+        .get(..FORM.len())
+        .is_some_and(|t| t.eq_ignore_ascii_case(FORM));
+    if is_form {
+        let payload = url::form_urlencoded::parse(body)
+            .find(|(name, _)| name == "payload")
+            .and_then(|(_, value)| serde_json::from_str::<serde_json::Value>(&value).ok());
+        if let Some(v) = payload {
+            return v;
+        }
+    }
     json!({ "raw": String::from_utf8_lossy(body), "content_type": content_type })
 }
 
@@ -794,6 +810,73 @@ mod tests {
             Admit::Yes { dropped } => assert_eq!(dropped, 3, "a new minute hands the drops back"),
             Admit::No { .. } => panic!("a new minute must admit again"),
         }
+    }
+
+    /// Seen live: GitHub's "Add webhook" form starts on
+    /// `application/x-www-form-urlencoded`. A webhook left on it arrived as
+    /// `PR # updated: ()` with the kind `pull_request`, so a filter on
+    /// `pull_request.opened`, a repository or a branch never matched.
+    #[tokio::test]
+    async fn a_form_encoded_github_delivery_is_read_like_the_json_one() {
+        use hmac::{Hmac, KeyInit, Mac};
+        let filter = r#"{"kinds":["pull_request.opened"],"repos":["octo/app"],"branch":"main"}"#;
+        let (app, db, id, _tmp) = setup_with("github", "github", "active", filter).await;
+        let json = r#"{"action":"opened","pull_request":{"number":42,"title":"Fix login & logout","base":{"ref":"main"}},"repository":{"full_name":"octo/app"}}"#;
+        let form: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("payload", json)
+            .finish();
+        let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+        mac.update(form.as_bytes());
+        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let (code, body) = send(
+            &app,
+            post(
+                &id,
+                &[
+                    ("x-github-event", "pull_request"),
+                    ("x-hub-signature-256", &sig),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+                &form,
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+        let events = db.list_subscription_events(&id, 10).await.unwrap();
+        assert_eq!(events[0].kind.as_deref(), Some("pull_request.opened"));
+        assert_eq!(
+            events[0].summary,
+            "PR #42 opened: Fix login & logout (octo/app)"
+        );
+        let stored: serde_json::Value = serde_json::from_str(&events[0].payload).unwrap();
+        assert_eq!(stored["pull_request"]["number"], 42);
+    }
+
+    #[test]
+    fn a_form_without_a_json_payload_field_is_kept_as_text() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded; charset=utf-8"),
+        );
+        let plain = parse_body(&headers, b"a=1&b=two");
+        assert_eq!(plain["raw"], "a=1&b=two");
+        let not_json = parse_body(&headers, b"payload=hello");
+        assert_eq!(not_json["raw"], "payload=hello");
+        let with_charset = parse_body(&headers, b"token=x&payload=%7B%22id%22%3A7%7D");
+        assert_eq!(with_charset, json!({"id": 7}));
+        // Media types are not case-sensitive.
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("Application/X-WWW-Form-Urlencoded"),
+        );
+        assert_eq!(
+            parse_body(&headers, b"payload=%7B%22id%22%3A7%7D"),
+            json!({"id": 7})
+        );
+        // The same body under another content type is not a form.
+        let text = parse_body(&HeaderMap::new(), b"payload=%7B%22id%22%3A7%7D");
+        assert_eq!(text["raw"], "payload=%7B%22id%22%3A7%7D");
     }
 
     #[tokio::test]

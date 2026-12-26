@@ -796,7 +796,7 @@ impl Database {
                          AND h.started_at > ?1 AND (h.kind IS NULL OR h.kind != 'test')) \
                          < s.rate_limit_per_hour) \
                      AND e.subscription_id NOT IN (SELECT value FROM json_each(?2)) \
-                     ORDER BY e.received_at, e.id LIMIT 1",
+                     ORDER BY e.received_at, e.rowid LIMIT 1",
                 params!(now - 3600, skip_json, i64::from(tests_only)),
             )
             .await?;
@@ -835,7 +835,7 @@ impl Database {
                          AND COALESCE(json_extract(origin, '$.chat'), json_extract(origin, '$.sender')) \
                              IS COALESCE(json_extract(?5, '$.chat'), json_extract(?5, '$.sender')) \
                          AND json_extract(origin, '$.thread_id') IS json_extract(?5, '$.thread_id'))) \
-                     ORDER BY received_at, id LIMIT ?4)",
+                     ORDER BY received_at, rowid LIMIT ?4)",
                 params!(subscription_id, run_id, now, i64::from(limit), same_origin),
             )
             .await?;
@@ -845,7 +845,7 @@ impl Database {
     /// Every event in a run, oldest first.
     pub async fn run_events(&self, run_id: &str) -> Result<Vec<SubscriptionEventRow>> {
         let sql = format!(
-            "SELECT {EVENT_COLS} FROM subscription_events WHERE run_id = ?1 ORDER BY received_at, id"
+            "SELECT {EVENT_COLS} FROM subscription_events WHERE run_id = ?1 ORDER BY received_at, rowid"
         );
         let mut rows = self.conn.query(&sql, params!(run_id)).await?;
         let mut out = Vec::new();
@@ -1047,7 +1047,7 @@ impl Database {
     ) -> Result<Vec<SubscriptionEventRow>> {
         let sql = format!(
             "SELECT {EVENT_COLS} FROM subscription_events WHERE subscription_id = ?1 \
-             ORDER BY received_at DESC, id DESC LIMIT ?2"
+             ORDER BY received_at DESC, rowid DESC LIMIT ?2"
         );
         let mut rows = self
             .conn
@@ -1106,7 +1106,7 @@ impl Database {
         now: i64,
     ) -> Result<u64> {
         const NEWEST: &str = "SELECT id FROM subscription_events WHERE subscription_id = ?1 \
-             AND status NOT IN ('pending', 'running') ORDER BY received_at DESC, id DESC LIMIT ?2";
+             AND status NOT IN ('pending', 'running') ORDER BY received_at DESC, rowid DESC LIMIT ?2";
         let deleted = self
             .conn
             .execute(
@@ -1906,6 +1906,49 @@ mod tests {
                 .any(|e| e.dedup_key.as_deref() == Some("real") && e.status == "pending"),
             "the real event waits: {real:?}"
         );
+    }
+
+    /// Seen live: ids are random, so events that arrived in one second
+    /// (a GitHub merge sends four) were listed, and digested, in random
+    /// order.
+    #[tokio::test]
+    async fn events_of_one_second_keep_their_arrival_order() {
+        let db = Database::test_db().await;
+        let s = sub(&db, status::ACTIVE).await;
+        let at = 1_792_800_000;
+        let keys: Vec<String> = (0..12).map(|i| format!("k{i:02}")).collect();
+        for key in &keys {
+            let mut e = event(&s.id, Some(key), at);
+            e.summary = key;
+            db.insert_subscription_event(&e, LIMITS).await.unwrap();
+        }
+        let listed: Vec<String> = db
+            .list_subscription_events(&s.id, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.summary)
+            .collect();
+        let newest_first: Vec<String> = keys.iter().rev().cloned().collect();
+        assert_eq!(listed, newest_first, "the list is newest first");
+
+        let lead = db
+            .claim_next_subscription_event("run_a", at + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead.summary, "k00", "the oldest leads the run");
+        db.claim_subscription_batch(&s.id, "run_a", 5, at + 1, None)
+            .await
+            .unwrap();
+        let digest: Vec<String> = db
+            .run_events("run_a")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.summary)
+            .collect();
+        assert_eq!(digest, keys[..6], "a digest reads in arrival order");
     }
 
     #[tokio::test]

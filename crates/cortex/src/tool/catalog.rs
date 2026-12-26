@@ -358,6 +358,7 @@ impl ToolProfile {
                 ToolGroup::Media,
                 ToolGroup::Desktop,
                 ToolGroup::Scheduling,
+                ToolGroup::Goals,
             ]
             .into_iter()
             .collect(),
@@ -366,6 +367,7 @@ impl ToolProfile {
                 ToolGroup::Discovery,
                 ToolGroup::Integration,
                 ToolGroup::Scheduling,
+                ToolGroup::Goals,
                 ToolGroup::Meetings,
             ]
             .into_iter()
@@ -382,6 +384,7 @@ impl ToolProfile {
                 ToolGroup::Desktop,
                 ToolGroup::Integration,
                 ToolGroup::Agents,
+                ToolGroup::Goals,
                 ToolGroup::Meetings,
             ]
             .into_iter()
@@ -443,6 +446,30 @@ mod tests {
         assert!(groups.contains(&ToolGroup::Ui));
         assert!(groups.contains(&ToolGroup::Integration));
         assert!(groups.contains(&ToolGroup::Agents));
+    }
+
+    /// Seen live: no profile listed `Goals`, so the policy filter removed
+    /// `get_goal`, `create_goal` and `update_goal` from every session and a
+    /// goal could never be marked complete or blocked by the agent.
+    #[test]
+    fn the_full_profile_has_every_group_and_goal_tools_pass_the_default_policy() {
+        let full = ToolProfile::Full.groups();
+        for group in ALL_GROUPS {
+            assert!(
+                full.contains(group),
+                "{group:?} is missing from the full profile"
+            );
+        }
+        let policy = crate::config::ToolPolicyConfig::default();
+        for name in ToolGroup::Goals.tool_names() {
+            assert!(
+                crate::tool::policy::is_permitted(name, &policy, false),
+                "{name} is removed under the default policy"
+            );
+        }
+        for profile in [ToolProfile::Coding, ToolProfile::Messaging] {
+            assert!(profile.groups().contains(&ToolGroup::Goals), "{profile:?}");
+        }
     }
 
     #[test]
@@ -553,13 +580,14 @@ mod tests {
         assert!(groups.contains(&ToolGroup::Media));
         assert!(groups.contains(&ToolGroup::Desktop));
         assert!(groups.contains(&ToolGroup::Scheduling));
-        assert_eq!(groups.len(), 8);
+        assert!(groups.contains(&ToolGroup::Goals));
+        assert_eq!(groups.len(), 9);
     }
 
     #[test]
-    fn profile_full_includes_all_12_groups() {
+    fn profile_full_includes_every_group() {
         let groups = ToolProfile::Full.groups();
-        assert_eq!(groups.len(), 12);
+        assert_eq!(groups.len(), ALL_GROUPS.len());
         assert!(groups.contains(&ToolGroup::Meetings));
     }
 
