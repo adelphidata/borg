@@ -36,6 +36,7 @@ pub fn build_grpc_web_router(services: &Services, hosted: bool) -> Router {
         .add_service(web.layer(services.telemetry.clone()))
         .add_service(web.layer(services.voice.clone()))
         .add_service(web.layer(services.meetings.clone()))
+        .add_service(web.layer(services.artifacts.clone()))
         .into_axum_router();
     if hosted {
         router.layer(axum::middleware::from_fn(hosted_method_gate))
@@ -180,6 +181,10 @@ pub const HOSTED_ALLOWED: &[&str] = &[
     "borg.meetings.v1.Meetings/MarkMeetingRead",
     "borg.meetings.v1.Meetings/ListUpcomingEvents",
     "borg.meetings.v1.Meetings/SubscribeMeetingEvents",
+    "borg.artifacts.v1.Artifacts/ListArtifacts",
+    "borg.artifacts.v1.Artifacts/GetArtifact",
+    "borg.artifacts.v1.Artifacts/GetArtifactContent",
+    "borg.artifacts.v1.Artifacts/DeleteArtifact",
 ];
 
 /// Methods the browser surface carries that a hosted Borg refuses. Listed so
@@ -276,6 +281,7 @@ mod hosted_tests {
             include_str!("../../protocols/proto/telemetry.proto"),
             include_str!("../../protocols/proto/voice.proto"),
             include_str!("../../protocols/proto/meetings.proto"),
+            include_str!("../../protocols/proto/artifacts.proto"),
         ];
         let mut out = Vec::new();
         for proto in protos {

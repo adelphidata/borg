@@ -66,6 +66,7 @@ pub fn mutating_tool_names() -> &'static [&'static str] {
     &[
         "apply_patch",
         "apply_skill_patch",
+        "artifact",
         "browser",
         "close_agent",
         "create_channel",

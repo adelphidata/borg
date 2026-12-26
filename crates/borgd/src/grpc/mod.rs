@@ -1,6 +1,7 @@
 //! gRPC service implementations.
 
 pub mod admin;
+pub mod artifacts;
 pub mod capability;
 pub mod meetings;
 pub mod recordings;
@@ -16,6 +17,7 @@ use crate::heartbeat::HeartbeatTrigger;
 use crate::session::{DaemonSessionExecutor, SessionRegistry};
 use crate::tunnel_supervisor::TunnelSupervisor;
 use protocols::admin::admin_server::AdminServer;
+use protocols::artifacts::artifacts_server::ArtifactsServer;
 use protocols::capability::capability_server::CapabilityServer;
 use protocols::meetings::meetings_server::MeetingsServer;
 use protocols::session::session_server::SessionServer;
@@ -40,6 +42,8 @@ pub struct Services {
     pub voice: VoiceServer<voice::VoiceSvc>,
     /// Meeting notes: audio in, transcripts, summaries, the calendar.
     pub meetings: MeetingsServer<meetings::MeetingsSvc>,
+    /// Views Borg made for the person: list, read a version, remove.
+    pub artifacts: ArtifactsServer<artifacts::ArtifactsSvc>,
 }
 
 fn meetings_server(
@@ -70,6 +74,7 @@ pub fn build_services(
         telemetry: TelemetryServer::new(telemetry::TelemetrySvc::new(cost_event_bus)),
         voice: voice_server(),
         meetings: meetings_server(crate::meetings::MeetingsHandles::detached()),
+        artifacts: ArtifactsServer::new(artifacts::ArtifactsSvc),
     }
 }
 
@@ -154,5 +159,6 @@ pub fn build_services_with_extras(
         telemetry: TelemetryServer::new(telemetry::TelemetrySvc::new(cost_event_bus)),
         voice: voice_server(),
         meetings: meetings_server(meetings_handles),
+        artifacts: ArtifactsServer::new(artifacts::ArtifactsSvc),
     }
 }

@@ -131,6 +131,7 @@ const OWNER_SETTINGS: &[&str] = &[
     "heartbeat.quiet_hours_start",
     "heartbeat.quiet_hours_end",
     "memory.active_injection.",
+    "artifacts.enabled",
 ];
 
 impl HostedSurface {

@@ -40,6 +40,8 @@ pub mod agent_image;
 pub mod agent_name;
 /// Human approval for actions that change something.
 pub mod approval;
+/// What Borg makes for the person to look at and use: views, kept by version.
+pub mod artifacts;
 /// Authentication primitives for non-mTLS ingress surfaces — bearer
 /// tokens for OpenAI-compat HTTP and MCP HTTP.
 pub mod auth;

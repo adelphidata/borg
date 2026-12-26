@@ -33,6 +33,7 @@ pub mod policy;
 pub mod schema_compact;
 
 pub(crate) mod apply_patch;
+pub(crate) mod artifact;
 pub(crate) mod browser;
 pub(crate) mod coerce;
 pub(crate) mod computer_use;
@@ -64,6 +65,7 @@ pub(crate) mod web_search;
 pub(crate) mod write_memory;
 
 pub(crate) use apply_patch::ApplyPatchArgs;
+pub(crate) use artifact::ArtifactArgs;
 pub(crate) use browser::BrowserArgs;
 pub(crate) use computer_use::ComputerUseArgs;
 pub(crate) use create_goal::CreateGoalArgs;
@@ -155,6 +157,9 @@ pub(crate) enum Tool {
 
     // Meetings
     Meetings(MeetingsArgs),
+
+    // Artifacts
+    Artifact(ArtifactArgs),
 
     // Multi-agent
     SpawnAgent(MultiAgentArgs),
@@ -252,6 +257,9 @@ impl Tool {
             // Meetings
             tn::MEETINGS => Tool::Meetings(from(tn::MEETINGS, args)?),
 
+            // Artifacts
+            tn::ARTIFACT => Tool::Artifact(from(tn::ARTIFACT, args)?),
+
             // Multi-agent
             tn::SPAWN_AGENT => Tool::SpawnAgent(from(tn::SPAWN_AGENT, args)?),
             tn::SEND_TO_AGENT => Tool::SendToAgent(from(tn::SEND_TO_AGENT, args)?),
@@ -300,6 +308,7 @@ impl Tool {
             Tool::CreateGoal(_) => tn::CREATE_GOAL,
             Tool::UpdateGoal(_) => tn::UPDATE_GOAL,
             Tool::Meetings(_) => tn::MEETINGS,
+            Tool::Artifact(_) => tn::ARTIFACT,
             Tool::SpawnAgent(_) => tn::SPAWN_AGENT,
             Tool::SendToAgent(_) => tn::SEND_TO_AGENT,
             Tool::WaitForAgent(_) => tn::WAIT_FOR_AGENT,
@@ -332,6 +341,7 @@ impl Tool {
 
             // Read-only, but the parallel dispatcher has no arm for it.
             Tool::Meetings(_)
+            | Tool::Artifact(_)
             | Tool::WriteMemory(_)
             | Tool::CreateChannel(_)
             | Tool::PublishFile(_)
@@ -391,6 +401,7 @@ impl Tool {
             Tool::Subscribe(args) => crate::tool_handlers::subscribe::is_read_action(&args.0),
 
             Tool::WriteMemory(_)
+            | Tool::Artifact(_)
             | Tool::ApplyPatch(_)
             | Tool::ApplySkillPatch(_)
             | Tool::CreateChannel(_)
@@ -427,6 +438,7 @@ impl Tool {
             | Tool::ApplySkillPatch(_)
             | Tool::CreateChannel(_)
             | Tool::PublishFile(_)
+            | Tool::Artifact(_)
             | Tool::ReadFile(_)
             | Tool::ListDir(_) => ToolGroup::Fs,
             Tool::RunShell(_) => ToolGroup::Runtime,
@@ -632,6 +644,7 @@ mod tests {
             (tn::CREATE_GOAL, json!({"objective":"o"})),
             (tn::UPDATE_GOAL, json!({"status":"complete"})),
             (tn::MEETINGS, json!({"action":"list"})),
+            (tn::ARTIFACT, json!({"action":"read"})),
         ];
         for (name, args) in cases {
             let parsed = Tool::parse(name, args.clone())
@@ -737,6 +750,7 @@ mod tests {
             (tn::CREATE_GOAL, json!({"objective":"o"})),
             (tn::UPDATE_GOAL, json!({"status":"complete"})),
             (tn::MEETINGS, json!({"action":"list"})),
+            (tn::ARTIFACT, json!({"action":"read"})),
         ]
     }
 

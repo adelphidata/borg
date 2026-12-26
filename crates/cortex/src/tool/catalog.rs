@@ -55,6 +55,7 @@ const PRIMARY_TOOLS: &[(&str, ToolGroup)] = &[
     (crate::tool::names::READ_FILE, ToolGroup::Fs),
     (crate::tool::names::LIST_DIR, ToolGroup::Fs),
     (crate::tool::names::PUBLISH_FILE, ToolGroup::Fs),
+    (crate::tool::names::ARTIFACT, ToolGroup::Fs),
     // Runtime
     (crate::tool::names::RUN_SHELL, ToolGroup::Runtime),
     // Discovery
@@ -998,6 +999,7 @@ mod tests {
             tool_names::CREATE_GOAL,
             tool_names::UPDATE_GOAL,
             tool_names::MEETINGS,
+            tool_names::ARTIFACT,
         ];
 
         for name in &constants {

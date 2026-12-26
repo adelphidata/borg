@@ -1,4 +1,5 @@
 import { AdminDefinition } from "./gen/admin.js";
+import { ArtifactsDefinition } from "./gen/artifacts.js";
 import { MeetingsDefinition } from "./gen/meetings.js";
 import { PkiDefinition } from "./gen/pki.js";
 import { SessionDefinition } from "./gen/session.js";
@@ -15,6 +16,7 @@ import { VoiceDefinition } from "./gen/voice.js";
  */
 export const SERVICES = {
   admin: AdminDefinition,
+  artifacts: ArtifactsDefinition,
   meetings: MeetingsDefinition,
   pki: PkiDefinition,
   session: SessionDefinition,
@@ -28,6 +30,7 @@ export type ServiceName = keyof typeof SERVICES;
 /** Services reachable from the browser. `pki` bootstraps pairing over the socket only. */
 export const WEB_SERVICES = [
   "admin",
+  "artifacts",
   "meetings",
   "session",
   "status",
