@@ -261,7 +261,12 @@ download_and_install() {
     local checksums="$TMPDIR_INSTALL/$checksum_asset"
 
     info "Downloading borg ${tag} for ${OS}/${ARCH}..."
-    download "$base_url/$asset" "$archive"
+    if ! download "$base_url/$asset" "$archive"; then
+        error "Could not download $asset from release ${tag}."
+        error "Not every release has a build for each platform. See https://github.com/$REPO/releases/tag/$tag"
+        error "To build from source: https://github.com/$REPO#build-from-source"
+        exit 1
+    fi
 
     info "Downloading checksums..."
     if ! download "$base_url/$checksum_asset" "$checksums"; then
