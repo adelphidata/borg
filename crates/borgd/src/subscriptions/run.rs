@@ -93,11 +93,12 @@ pub(crate) fn outcome_of(
         CollectOutcome::Timeout => RunOutcome {
             status: event_status::FAILED,
             result: None,
-            // More time would not have helped a run that sat on a card
-            // nobody answered.
+            // More time does not help a run that sat on a card nobody
+            // answered. Whether the card was answered is not known here, so
+            // both ways out are named.
             error: Some(match approvals.awaited.last() {
                 Some(action) => format!(
-                    "Took longer than {timeout_secs} seconds and was stopped. It asked for approval in the open conversation and nobody answered there: {action}"
+                    "Took longer than {timeout_secs} seconds and was stopped. It asked for approval in the open conversation ({action}). If nobody answered there, that is what it waited for; if not, give it more time in Advanced, or narrow the instruction."
                 ),
                 None => format!(
                     "Took longer than {timeout_secs} seconds and was stopped. Give it more time in Advanced, or narrow the instruction."
@@ -335,6 +336,17 @@ pub(crate) async fn execute(
     if matches!(&collected, CollectOutcome::Failed(why) if why == TURN_OVERLAP) {
         db.release_subscription_run(&run_id).await?;
         tracing::info!(subscription = %sub.id, "subscription run found its session held; events wait again");
+        // The run was announced as started; say that it did not go on, so a
+        // window does not show the events as running until the next one.
+        bus.publish(SubscriptionActivity {
+            subscription_id: sub.id.clone(),
+            kind: kind::DEFERRED.to_string(),
+            run_id: Some(run_id),
+            status: Some(event_status::PENDING.to_string()),
+            summary: "Waiting: the conversation is in use.".to_string(),
+            event_count: count,
+            emitted_at_unix: chrono::Utc::now().timestamp(),
+        });
         return Ok(Ended::Deferred);
     }
     let mut outcome = outcome_of(collected, timeout_secs, &approvals);
@@ -591,7 +603,7 @@ mod tests {
         assert_eq!(failed.status, event_status::FAILED);
         assert_eq!(
             failed.error.as_deref(),
-            Some("Took longer than 300 seconds and was stopped. It asked for approval in the open conversation and nobody answered there: gh run view 7 --log")
+            Some("Took longer than 300 seconds and was stopped. It asked for approval in the open conversation (gh run view 7 --log). If nobody answered there, that is what it waited for; if not, give it more time in Advanced, or narrow the instruction.")
         );
         // An approval that was answered is not something left undone.
         let done = outcome_of(CollectOutcome::Completed("Done.".into()), 300, &approvals);

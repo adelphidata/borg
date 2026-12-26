@@ -15,6 +15,9 @@ pub mod kind {
     pub const STARTED: &str = "started";
     /// A run finished; `status` says how.
     pub const FINISHED: &str = "finished";
+    /// A run that was announced as started ran no turn: its events wait
+    /// again.
+    pub const DEFERRED: &str = "deferred";
     /// The subscription paused itself.
     pub const STORM: &str = "storm";
 }

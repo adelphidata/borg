@@ -778,16 +778,48 @@ pub(crate) fn html_body_text(html: &str) -> String {
 }
 
 /// Where the tag that `tag` starts with ends: its first `>` outside a quoted
-/// attribute value.
+/// attribute value. A quote opens a value only straight after `=`, as in a
+/// browser; anywhere else it is a character like any other, or one stray
+/// apostrophe (`<p title=don't>`) would hide the rest of the mail from the
+/// filter and the run while the reader's mail client shows all of it.
 fn tag_end(tag: &str) -> Option<usize> {
-    let mut quote = None;
-    for (i, byte) in tag.bytes().enumerate() {
-        match (quote, byte) {
-            (None, b'>') => return Some(i),
-            (None, b'"' | b'\'') => quote = Some(byte),
-            (Some(q), _) if q == byte => quote = None,
-            _ => {}
-        }
+    #[derive(Clone, Copy)]
+    enum At {
+        TagName,
+        BeforeName,
+        Name,
+        AfterName,
+        BeforeValue,
+        Quoted(u8),
+        Unquoted,
+    }
+    let bytes = tag.as_bytes();
+    // `<!…>` and `<?…>` end at the first `>`, quotes or not.
+    if matches!(bytes.get(1), Some(b'!' | b'?')) {
+        return tag.find('>');
+    }
+    let from = if bytes.get(1) == Some(&b'/') { 2 } else { 1 };
+    let mut at = At::TagName;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        let space = b.is_ascii_whitespace();
+        at = match (at, b) {
+            (At::Quoted(q), _) if b == q => At::BeforeName,
+            (At::Quoted(_), _) => at,
+            (_, b'>') => return Some(i),
+            (At::TagName | At::Name, b'/') | (At::AfterName, b'/') => At::BeforeName,
+            (At::TagName | At::Unquoted, _) if space => At::BeforeName,
+            (At::TagName | At::Unquoted, _) => at,
+            (At::BeforeName, _) if space || b == b'/' => at,
+            (At::BeforeName, _) => At::Name,
+            (At::Name | At::AfterName, b'=') => At::BeforeValue,
+            (At::Name, _) if space => At::AfterName,
+            (At::Name, _) => at,
+            (At::AfterName, _) if space => at,
+            (At::AfterName, _) => At::Name,
+            (At::BeforeValue, b'"' | b'\'') => At::Quoted(b),
+            (At::BeforeValue, _) if space => at,
+            (At::BeforeValue, _) => At::Unquoted,
+        };
     }
     None
 }
@@ -821,23 +853,68 @@ fn push_decoded(out: &mut String, text: &str) {
     out.push_str(rest);
 }
 
+/// The named references of Latin-1, in code point order from U+00A0.
+const LATIN_1: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr \
+    deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest \
+    Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml \
+    ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig \
+    agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml \
+    eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
+
+/// The named references mail uses outside Latin-1.
+const NAMED: &[(&str, char)] = &[
+    ("amp", '&'),
+    ("lt", '<'),
+    ("gt", '>'),
+    ("quot", '"'),
+    ("apos", '\''),
+    ("lsquo", '\u{2018}'),
+    ("rsquo", '\u{2019}'),
+    ("sbquo", '\u{201a}'),
+    ("ldquo", '\u{201c}'),
+    ("rdquo", '\u{201d}'),
+    ("bdquo", '\u{201e}'),
+    ("ndash", '\u{2013}'),
+    ("mdash", '\u{2014}'),
+    ("hellip", '\u{2026}'),
+    ("bull", '\u{2022}'),
+    ("trade", '\u{2122}'),
+    ("euro", '\u{20ac}'),
+    ("ensp", '\u{2002}'),
+    ("emsp", '\u{2003}'),
+    ("thinsp", '\u{2009}'),
+    ("zwnj", '\u{200c}'),
+    ("zwj", '\u{200d}'),
+    ("lrm", '\u{200e}'),
+    ("rlm", '\u{200f}'),
+];
+
+/// What the numbers 128 to 159 mean in a reference: Windows-1252, as every
+/// browser reads them. Old Word HTML writes `&#146;` for an apostrophe.
+const WINDOWS_1252: [char; 32] = [
+    '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}', '\u{8f}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+];
+
 fn character_reference(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        _ => {
-            let code = name.strip_prefix('#')?;
-            let number = match code.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => code.parse().ok()?,
-            };
-            char::from_u32(number)?
-        }
-    })
+    if let Some(code) = name.strip_prefix('#') {
+        let number = match code.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => code.parse().ok()?,
+        };
+        return Some(match number {
+            0 => char::REPLACEMENT_CHARACTER,
+            128..=159 => WINDOWS_1252[(number - 128) as usize],
+            _ => char::from_u32(number)?,
+        });
+    }
+    if let Some(&(_, c)) = NAMED.iter().find(|(known, _)| *known == name) {
+        return Some(c);
+    }
+    let at = LATIN_1.split_whitespace().position(|known| known == name)?;
+    char::from_u32(0xa0 + at as u32)
 }
 
 /// Extract text from an element, skipping script/style/noscript content.
@@ -898,6 +975,54 @@ mod tests {
         assert_eq!(html_body_text("seen <!-- note"), "seen");
         assert_eq!(html_body_text("seen <a href=\"x"), "seen");
         assert_eq!(html_body_text("seen <"), "seen <");
+    }
+
+    /// Seen in review: a quote was taken to open a value anywhere in a tag,
+    /// so one apostrophe hid the rest of the mail. Each of these reads as a
+    /// browser shows it.
+    #[test]
+    fn a_stray_quote_in_a_tag_does_not_hide_the_text_after_it() {
+        for (html, text) in [
+            (
+                "<p title=don't>Hello there</p><p>second paragraph</p>",
+                "Hello there second paragraph",
+            ),
+            (
+                "<p title=don't>Hello it's me</p><p>second</p>",
+                "Hello it's me second",
+            ),
+            ("<img alt='it's'>after one", "after one"),
+            (
+                "<p a\"b>shown by a browser</p> and <i>more</i>",
+                "shown by a browser and more",
+            ),
+            ("</p '>after</p> tail", "after tail"),
+            ("<!foo's bar>after", "after"),
+            ("<a href = 'x>y' title=\"a>b\">link</a> end", "link end"),
+            ("<br/>one<hr / >two<a b=c/>three", "one two three"),
+        ] {
+            assert_eq!(html_body_text(html), text, "{html}");
+        }
+    }
+
+    #[test]
+    fn character_references_of_ordinary_mail_are_decoded() {
+        assert_eq!(
+            html_body_text(
+                "caf&eacute; don&rsquo;t &mdash; &copy; &Uuml;ber &yuml; &euro;5 &hellip;"
+            ),
+            "café don’t — © Über ÿ €5 …"
+        );
+        // Old Word HTML numbers its quotes in Windows-1252.
+        assert_eq!(
+            html_body_text("it&#146;s &#147;here&#148; &#x80;"),
+            "it’s “here” €"
+        );
+        assert_eq!(html_body_text("a&#0;b"), "a\u{fffd}b");
+        assert_eq!(
+            html_body_text("&notaname; &#xzz; &#99999999999;"),
+            "&notaname; &#xzz; &#99999999999;"
+        );
     }
 
     /// A parser with a tree took minutes for this body; it is from whoever

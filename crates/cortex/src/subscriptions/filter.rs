@@ -97,21 +97,27 @@ impl Filter {
 
     /// Whether `event` passes every set field.
     pub fn matches(&self, event: &EventView<'_>) -> bool {
-        self.matches_but_for_phrase(event) && self.phrase_ok(event)
-    }
-
-    /// Whether `event` passes every set field other than the phrase: what
-    /// can be known before its text is read, for a source whose text costs a
-    /// call to get.
-    pub fn matches_but_for_phrase(&self, event: &EventView<'_>) -> bool {
-        self.kind_ok(event.kind)
-            && self.channel_ok(event.payload)
-            && self.severity_ok(event.severity)
-            && self.github_ok(event.payload)
+        self.matches_before_text(event)
+            && self.phrase_ok(event)
             && self
                 .field_equals
                 .iter()
                 .all(|f| lookup(event.payload, &f.path) == Some(&f.value))
+    }
+
+    /// Whether `event` passes the fields that can be judged before its
+    /// message is read, for a source where that read costs a call: all but
+    /// the phrase and the payload fields, which the read fills in.
+    pub fn matches_before_text(&self, event: &EventView<'_>) -> bool {
+        self.kind_ok(event.kind)
+            && self.channel_ok(event.payload)
+            && self.severity_ok(event.severity)
+            && self.github_ok(event.payload)
+    }
+
+    /// Whether the filter asks for reactions: it names one, or the kind.
+    pub fn asks_for_reactions(&self) -> bool {
+        self.reaction.is_some() || self.kinds.iter().any(|k| k == "reaction")
     }
 
     fn kind_ok(&self, kind: Option<&str>) -> bool {
@@ -146,14 +152,6 @@ impl Filter {
     fn channel_ok(&self, payload: &Value) -> bool {
         let field = |name: &str| payload.get(name).and_then(Value::as_str);
         if self.mention_only && payload.get("mentioned").and_then(Value::as_bool) != Some(true) {
-            return false;
-        }
-        // A reaction is not a message. It carries the text of the message
-        // it is on, so a filter written for messages would take that
-        // message again for every emoji put on it. Only a filter that asks
-        // for reactions gets one.
-        let is_reaction = field("kind") == Some("reaction") && field("reaction").is_some();
-        if is_reaction && self.reaction.is_none() && !self.kinds.iter().any(|k| k == "reaction") {
             return false;
         }
         let same = |want: &Option<String>, name: &str| {

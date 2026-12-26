@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::channel::channel_trait::{NativeChannel, TypingHandle, WebhookContext, WebhookOutcome};
+use crate::handler::InboundMessage;
 use crate::health::ChannelHealthRegistry;
 use crate::message_processing::voice;
 
@@ -51,11 +52,11 @@ impl SlackChannel {
     /// Slack's history. A reply to a reaction on a thread reply belongs in
     /// that thread, which only the message itself names. When the message
     /// cannot be read the reaction goes on without them.
-    async fn fill_reacted_message(&self, inbound: &mut crate::handler::InboundMessage) {
+    async fn fill_reacted_message(client: &SlackClient, inbound: &mut InboundMessage) {
         let (Some(channel), Some(ts)) = (&inbound.channel_id, &inbound.message_id) else {
             return;
         };
-        match self.client.fetch_message(channel, ts).await {
+        match client.fetch_message(channel, ts).await {
             Ok(Some(message)) => {
                 inbound.text = message.text;
                 inbound.thread_ts = message.thread_ts;
@@ -63,6 +64,27 @@ impl SlackChannel {
             Ok(None) => {}
             Err(e) => tracing::debug!("Slack: could not read the message a reaction is on: {e}"),
         }
+    }
+
+    /// Copy a reaction to the subscriptions that ask for reactions, in the
+    /// background: Slack sends an event again when its answer takes over
+    /// three seconds, and this opens the database and calls Slack. The
+    /// history is read only for a reaction a subscription can take: not for
+    /// a sender the tap will refuse, and not when every subscription on
+    /// Slack listens for messages only.
+    fn tap_reaction(&self, mut inbound: InboundMessage) {
+        if !cortex::subscriptions::wake::is_channel_tapped("slack") {
+            return;
+        }
+        let (client, config, mention) =
+            (self.client.clone(), self.config.clone(), self.bot_mention());
+        tokio::spawn(async move {
+            if !crate::handler::reaction_wanted("slack", &inbound, &config).await {
+                return;
+            }
+            Self::fill_reacted_message(&client, &mut inbound).await;
+            crate::handler::tap_subscriptions("slack", &inbound, &config, mention.as_deref());
+        });
     }
 }
 
@@ -120,18 +142,7 @@ impl NativeChannel for SlackChannel {
         // A reaction has no text to answer: it goes to subscriptions and
         // never starts a turn.
         if inbound.reaction.is_some() {
-            // Slack's history is read only for a reaction a subscription
-            // can take: not for a sender the tap will refuse, and not when
-            // every subscription on Slack listens for messages only.
-            if crate::handler::reaction_wanted("slack", &inbound, &self.config).await {
-                self.fill_reacted_message(&mut inbound).await;
-                crate::handler::tap_subscriptions(
-                    "slack",
-                    &inbound,
-                    &self.config,
-                    self.bot_mention().as_deref(),
-                );
-            }
+            self.tap_reaction(inbound);
             return Ok(WebhookOutcome::Skip);
         }
 
@@ -1016,18 +1027,18 @@ mod tests {
             let channel = make_channel(&server.uri(), Some("UBOT"));
 
             let mut reply = reacted("2.2");
-            channel.fill_reacted_message(&mut reply).await;
+            SlackChannel::fill_reacted_message(&channel.client, &mut reply).await;
             assert_eq!(reply.text, "checkout fails for EU cards");
             assert_eq!(reply.thread_ts.as_deref(), Some("2.0"));
 
             let mut alert = reacted("3.3");
-            channel.fill_reacted_message(&mut alert).await;
+            SlackChannel::fill_reacted_message(&channel.client, &mut alert).await;
             assert_eq!(alert.text, "[Triggered] CPU above 90% on web-3");
             assert_eq!(alert.thread_ts, None);
 
             // Without the history scope the reaction still goes on, bare.
             let mut unread = reacted("4.4");
-            channel.fill_reacted_message(&mut unread).await;
+            SlackChannel::fill_reacted_message(&channel.client, &mut unread).await;
             assert!(unread.text.is_empty());
             assert_eq!(unread.reaction.as_deref(), Some("eyes"));
         }

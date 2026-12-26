@@ -60,6 +60,15 @@ pub(crate) struct Dispatcher {
 /// Production [`Dispatcher::defer_backoff`].
 pub(crate) const DEFER_BACKOFF: Duration = TICK;
 
+/// How long a subscription is passed over after a deferral, `before` of
+/// them in a row already behind it: twice as long each time, up to sixteen
+/// times `base`. Whatever keeps its session from a turn (a long command
+/// typed in its conversation) is asked about less and less often, and each
+/// asking shows as a refused turn there.
+fn defer_hold(base: Duration, before: u32) -> Duration {
+    base * 2u32.pow(before.min(4))
+}
+
 impl Dispatcher {
     /// Run until `cancel`. Bumps `liveness` every pass, at least once per
     /// [`TICK`], for the supervisor's stall watchdog.
@@ -77,8 +86,10 @@ impl Dispatcher {
         }
         let mut runs: JoinSet<Joined> = JoinSet::new();
         let mut cap_logged_at: i64 = 0;
-        // Subscriptions whose last run was deferred, until when.
+        // Subscriptions whose last run was deferred, until when, and how
+        // many of their runs in a row were.
         let mut held_back: HashMap<String, Instant> = HashMap::new();
+        let mut deferred_in_a_row: HashMap<String, u32> = HashMap::new();
         // Subscriptions whose session the user was chatting in at the last
         // claim. Passed over without a claim while that turn lasts: a claim
         // and its release are two write transactions on every pass, and in a
@@ -129,10 +140,16 @@ impl Dispatcher {
                     match joined {
                         Ok(joined) => {
                             if matches!(joined.result, Ok(Ok(run::Ended::Deferred))) {
+                                let before = deferred_in_a_row
+                                    .entry(joined.subscription_id.clone())
+                                    .or_insert(0);
                                 held_back.insert(
                                     joined.subscription_id.clone(),
-                                    Instant::now() + self.defer_backoff,
+                                    Instant::now() + defer_hold(self.defer_backoff, *before),
                                 );
+                                *before += 1;
+                            } else {
+                                deferred_in_a_row.remove(&joined.subscription_id);
                             }
                             self.reap(&db, &config, joined).await;
                         }
@@ -706,6 +723,13 @@ mod tests {
             events[0].status, "succeeded",
             "it runs once turns start again"
         );
+    }
+
+    #[test]
+    fn a_subscription_deferred_again_and_again_is_held_back_longer_each_time() {
+        let base = Duration::from_secs(15);
+        let holds: Vec<u64> = (0..7).map(|n| defer_hold(base, n).as_secs()).collect();
+        assert_eq!(holds, [15, 30, 60, 120, 240, 240, 240]);
     }
 
     /// Seen in review: a compaction or a shell command typed in the

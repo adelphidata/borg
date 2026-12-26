@@ -113,6 +113,11 @@ pub async fn reaction_wanted(channel: &str, inbound: &InboundMessage, config: &C
     if !config.subscriptions.enabled {
         return false;
     }
+    // One of the tap's slots for as long as the question takes, so a burst
+    // of reactions cannot queue connections without bound.
+    let Ok(_slot) = SLOTS.try_acquire() else {
+        return false;
+    };
     let db = match Database::open_with_timeout(BUSY_TIMEOUT_MS).await {
         Ok(db) => db,
         Err(e) => {

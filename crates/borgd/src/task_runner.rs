@@ -1883,10 +1883,11 @@ pub(crate) struct SkippedActions {
 impl SkippedActions {
     /// Record the action an approval request asked about. The line is kept
     /// in the run's result and can go out to a channel, and a tool call's
-    /// arguments are in it, so secrets are masked here.
+    /// arguments are in it, so secrets are masked here: before the line is
+    /// cut, or a token the cut goes through no longer looks like one.
     pub(crate) fn note(&mut self, request: &str) {
         self.private |= cortex::approval::is_protected_read(request);
-        let action = cortex::security::secrets::redact_secrets(&skipped_action_line(request));
+        let action = skipped_action_line(&cortex::security::secrets::redact_secrets(request));
         if !self.actions.contains(&action) {
             self.actions.push(action);
         }

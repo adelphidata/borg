@@ -377,13 +377,14 @@ fn github_event_of(v: &Value) -> Option<&'static str> {
     Some(match () {
         () if has("zen") && has("hook_id") => "ping",
         () if has("deployment_status") => "deployment_status",
+        // A job that deploys carries its `deployment` too.
+        () if has("workflow_job") => "workflow_job",
         () if has("deployment") => "deployment",
         () if has("pull_request") && has("review") => "pull_request_review",
         () if has("pull_request") && has("comment") => "pull_request_review_comment",
         () if has("pull_request") => "pull_request",
         () if has("issue") && has("comment") => "issue_comment",
         () if has("issue") => "issues",
-        () if has("workflow_job") => "workflow_job",
         () if has("workflow_run") => "workflow_run",
         () if has("check_run") => "check_run",
         () if has("check_suite") => "check_suite",
@@ -777,7 +778,7 @@ fn microsoft_shape(v: &Value) -> Microsoft {
         Microsoft::Chat
     // The calendar trigger's output for a deleted event is its id and what
     // happened to it, nothing else.
-    } else if has("start") && has("end") || has("ActionType") || has("actionType") {
+    } else if has("start") && has("end") || calendar_action(v) {
         Microsoft::Calendar
     } else if [
         "internetMessageId",
@@ -792,6 +793,16 @@ fn microsoft_shape(v: &Value) -> Microsoft {
     } else {
         Microsoft::Other
     }
+}
+
+/// Whether `v` names something the calendar trigger says happened to an
+/// event. A flow's own `actionType` with another word is not a calendar's.
+fn calendar_action(v: &Value) -> bool {
+    first(v, &["ActionType", "actionType"]).is_some_and(|did| {
+        ["added", "updated", "deleted"]
+            .iter()
+            .any(|known| did.eq_ignore_ascii_case(known))
+    })
 }
 
 /// The Graph resource `v` says it is: `message` for
@@ -1733,6 +1744,11 @@ mod tests {
         let n = read(json!({"id": "EV1", "ActionType": "deleted"}));
         assert_eq!(n.kind.as_deref(), Some("calendar.deleted"));
         assert_eq!(n.summary, "Calendar deleted: (no title)");
+        // A flow's own field of that name is not the calendar's.
+        assert_eq!(
+            read(json!({"actionType": "approve", "title": "PO 7"})).kind,
+            None
+        );
         let graph_event = json!({"@odata.type": "#microsoft.graph.event", "id": "EV2", "subject": "Standup",
             "start": {"dateTime": "2027-01-06T09:00:00.0000000", "timeZone": "UTC"}});
         let n = read(graph_event);
@@ -1900,6 +1916,10 @@ mod tests {
             (
                 json!({"action": "created", "deployment": {}, "workflow_run": null}),
                 "deployment.created",
+            ),
+            (
+                json!({"action": "queued", "workflow_job": {}, "deployment": {}}),
+                "workflow_job.queued",
             ),
             (json!({"action": "started", "issue": null}), "event.started"),
         ];

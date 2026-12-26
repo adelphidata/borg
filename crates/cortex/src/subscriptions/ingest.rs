@@ -62,7 +62,17 @@ pub async fn wanted_before_its_text(db: &Database, ev: &FanoutEvent<'_>) -> Resu
         .iter()
         .filter(|sub| sub.provider == ev.provider)
         .filter_map(|sub| Filter::parse(&sub.filter))
-        .any(|filter| filter.matches_but_for_phrase(&view)))
+        .any(|filter| !unasked_reaction(ev, &filter) && filter.matches_before_text(&view)))
+}
+
+/// A reaction on a channel is not a message. It carries the text of the
+/// message it is on, so a filter written for messages would take that
+/// message again for every emoji put on it. Only a filter that asks for
+/// reactions gets one.
+fn unasked_reaction(ev: &FanoutEvent<'_>, filter: &Filter) -> bool {
+    ev.source == Source::Channel
+        && ev.payload.get("kind").and_then(Value::as_str) == Some("reaction")
+        && !filter.asks_for_reactions()
 }
 
 /// Store the event for every matching active subscription. Returns how many
@@ -105,7 +115,7 @@ pub async fn fan_out(
             report_unreadable_filter(db, &sub.id).await;
             continue;
         };
-        if !filter.matches(&view) {
+        if unasked_reaction(ev, &filter) || !filter.matches(&view) {
             continue;
         }
         let new = NewSubscriptionEvent {
