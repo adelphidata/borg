@@ -7,8 +7,10 @@ Example-based suites cover the paths someone thought of; this covers the rest.
 
 Nothing here touches the real daemon or the OS keychain. Each run starts a
 scratch `borgd` under `/tmp/borg-pbt/home` (file-backed key store, its own
-gateway port, onboarding done, a model endpoint that refuses connections so no
-run can spend tokens) and tears it down afterwards.
+gateway port, onboarding done) and tears it down afterwards. Its only model is
+`scripts/stub-llm.ts`, which streams canned replies and tool calls on loopback,
+so a run can converse and approve without spending tokens. `scripts/seed.sql`
+gives each page rows to show.
 
 ## Run
 

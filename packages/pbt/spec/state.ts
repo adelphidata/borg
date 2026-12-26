@@ -111,6 +111,13 @@ export const page = extract((state) => {
         )
       : null,
     composer: composer ? clean(composer.value) : null,
+    // The provider picker's rows: choosing one leaves the stub model.
+    providers:
+      w.location.hash === "#/settings/provider"
+        ? Array.from(d.querySelectorAll("main button[aria-pressed]")).map((b) =>
+            clean((b.textContent ?? "").trim()),
+          )
+        : [],
     // What Enter would activate: the generator skips it on blocked controls.
     // The label is aria-label, else text; a blocked control named only by a
     // `title` or `aria-labelledby` would slip past, so give those an aria-label.

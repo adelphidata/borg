@@ -28,7 +28,9 @@ fi
 ensure_binaries
 pin_chrome
 prepare_home
+start_stub_llm
 start_daemon
+seed_rows
 issue_token
 
 if [[ "${PBT_WEB_SERVER:-vite}" == gateway ]]; then

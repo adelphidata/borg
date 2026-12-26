@@ -3,8 +3,9 @@
  *
  * The defaults are kept, minus the clicks that would end the run (external
  * links, sign-out, daemon restarts) or run something on the host (installers,
- * agent turns on a schedule). Everything else is fair game: the daemon behind
- * the test is a scratch one with a dead model endpoint.
+ * agent turns on a schedule). Everything else is fair game, approvals included:
+ * the daemon behind the test is a scratch one, and its stub model only ever
+ * asks to run the commands written in scripts/stub-llm.ts.
  */
 import { isAction } from "@antithesishq/bombadil/actions";
 import {
@@ -26,10 +27,11 @@ import { page } from "./state.ts";
 
 /**
  * Controls that would leave the app, touch the host, or stop the daemon.
+ * The last four are the MCP server templates, which fetch and start a package.
  * Reversible actions (archive, rename, pause) stay in: they are the product.
  */
 const BLOCKED_LABELS =
-  /^(Delete|Delete .*|Remove|Remove .*|Forget|Revoke|Discard|Install|Run now|Replace|Replace key|Reveal key|Send a test event|Tidy up now|Sign in again|Reload|Start Borg|Restart to update.*|Stop this agent.*|Resend|Allow|Deny|Reset to default|Clear|Export as Markdown|Test connection|Approve)$/;
+  /^(Delete|Delete .*|Remove|Remove .*|Forget|Revoke|Discard|Install|Run now|Replace|Replace key|Reveal key|Send a test event|Tidy up now|Sign in again|Reload|Start Borg|Restart to update.*|Stop this agent.*|Resend|Reset to default|Clear|Export as Markdown|Test connection|Approve|time|filesystem|github|notion)$/;
 
 function labelOf(fingerprint: Fingerprint): string {
   return (fingerprint.accessibleName ?? fingerprint.textContent ?? "").trim();
@@ -39,6 +41,9 @@ function blocked(fingerprint: Fingerprint): boolean {
   if (fingerprint.href !== null && /^https?:/i.test(fingerprint.href)) return true;
   if (fingerprint.inputType === "file") return true;
   if (BLOCKED_LABELS.test(labelOf(fingerprint))) return true;
+  // Another provider is one the scratch daemon has no key for, so every turn
+  // after it would end in the same failure.
+  if (page.current.providers.includes(labelOf(fingerprint))) return true;
   // The raw registry editor can rewrite gateway.* and security.* keys, which
   // would change the daemon the test is talking to mid-run.
   if (page.current.hash.startsWith("#/settings/key/") && /^Sav(e|ing…)$/.test(labelOf(fingerprint)))
@@ -62,6 +67,7 @@ function enterIsBlocked(): boolean {
   ) {
     return true;
   }
+  if (page.current.providers.includes(activeLabel ?? "")) return true;
   if (activeTag === "button" || activeTag === "a") return BLOCKED_LABELS.test(activeLabel ?? "");
   return false;
 }
@@ -89,7 +95,10 @@ const chord = registerCustomAction("chord", async (document, window, key: string
 
 const chords = actions(() => ["k", "n", "b", "j", "f", ","].map((key) => chord(key)));
 
-/** Jumps straight to a route, including ones only reachable through data or a typo. */
+/**
+ * Jumps straight to a route, including ones only reachable through data or a
+ * typo. The ids are rows from scripts/seed.sql.
+ */
 const goto = registerCustomAction("goto", async (_document, window, hash: string) => {
   window.location.hash = hash;
 });
@@ -97,9 +106,23 @@ const goto = registerCustomAction("goto", async (_document, window, hash: string
 const ROUTES = [
   "#/",
   "#/c/new",
+  "#/c/pbt-long",
+  "#/c/pbt-tools",
+  "#/c/pbt-empty",
   "#/sessions",
   "#/connections",
   "#/connections/skills/new",
+  "#/connections/calendar",
+  "#/connections/channel/slack",
+  "#/connections/mcp/no-such-server",
+  "#/connections/subscriptions/new",
+  "#/connections/subscriptions/sub_pbt",
+  "#/connections/subscriptions/sub_pbt_storm",
+  "#/connections/subscriptions/sub_pbt_internal",
+  "#/meetings",
+  "#/meetings/mtg_pbt",
+  "#/meetings/mtg_pbt_failed",
+  "#/meetings/event/ics%3Apbt",
   "#/schedules",
   "#/usage",
   "#/health",
@@ -109,8 +132,10 @@ const ROUTES = [
   "#/settings/model",
   "#/settings/thinking",
   "#/settings/mode",
+  "#/settings/approvals",
   "#/settings/appearance",
   "#/settings/voice",
+  "#/settings/meetings",
   "#/no-such-page",
 ];
 

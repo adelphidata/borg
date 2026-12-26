@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared plumbing for the Bombadil runners: a scratch daemon beside the real
-# one, a webui token for it, and a pinned Chrome for Bombadil to launch.
+# one, a stub model and sample rows for it, a webui token, and a pinned Chrome
+# for Bombadil to launch.
 #
 # Sourced by run-web.sh and run-desktop.sh; not meant to be run on its own.
 set -euo pipefail
@@ -12,6 +13,7 @@ PBT_DIR="$REPO_ROOT/packages/pbt"
 PBT_ROOT="${PBT_ROOT:-/tmp/borg-pbt}"
 PBT_HOME="$PBT_ROOT/home"
 PBT_GATEWAY_PORT="${PBT_GATEWAY_PORT:-7999}"
+PBT_LLM_PORT="${PBT_LLM_PORT:-7998}"
 PBT_KEK_PASSPHRASE="${PBT_KEK_PASSPHRASE:-bombadil}"
 PBT_TIME_LIMIT="${PBT_TIME_LIMIT:-3m}"
 # The package manager may keep the binary in this workspace or hoist it to the root.
@@ -20,6 +22,7 @@ BOMBADIL="$PBT_DIR/node_modules/.bin/bombadil"
 OUTPUT_DIR="${PBT_OUTPUT_DIR:-$PBT_DIR/output}"
 
 DAEMON_PID=""
+LLM_PID=""
 VITE_PID=""
 ELECTRON_PID=""
 TOKEN=""
@@ -49,15 +52,24 @@ credential_unsets() {
 }
 
 # A scratch BORG_HOME: file-backed key store (never the OS keychain), its own
-# gateway port, onboarding already done, and a model endpoint that refuses
-# connections. Kept between runs so traces reproduce; PBT_FRESH=1 wipes it.
+# gateway port, onboarding already done, a working folder of its own, and the
+# stub model as its only endpoint. Kept between runs so traces reproduce; PBT_FRESH=1 wipes it.
 prepare_home() {
   if [[ "${PBT_FRESH:-0}" == 1 ]]; then
     log "wiping $PBT_HOME"
     rm -rf "$PBT_HOME" "$PBT_ROOT/electron-data"
   fi
-  [[ -f "$PBT_HOME/borg.db" ]] && return
-  mkdir -p "$PBT_HOME"
+  if [[ -f "$PBT_HOME/borg.db" ]]; then
+    # An earlier run may have picked another model; put the stub back.
+    sqlite3 "$PBT_HOME/borg.db" <<SQL
+UPDATE settings SET value = 'custom' WHERE key = 'provider';
+UPDATE settings SET value = 'pbt-stub' WHERE key = 'model';
+UPDATE settings SET value = 'http://127.0.0.1:$PBT_LLM_PORT/v1/chat/completions' WHERE key = 'llm.base_url';
+SQL
+    return
+  fi
+  mkdir -p "$PBT_HOME" "$PBT_ROOT/work"
+  printf 'Notes for the stub model to read.\n' >"$PBT_ROOT/work/notes.md"
   sqlite3 "$PBT_HOME/borg.db" <<SQL
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -68,11 +80,47 @@ INSERT OR REPLACE INTO settings(key, value) VALUES
   ('security.kek_backend', 'file'),
   ('gateway.port', '$PBT_GATEWAY_PORT'),
   ('onboarded', 'true'),
-  ('llm.provider', 'custom'),
-  ('llm.base_url', 'http://127.0.0.1:9/v1'),
-  ('llm.model', 'pbt-stub');
+  ('provider', 'custom'),
+  ('llm.base_url', 'http://127.0.0.1:$PBT_LLM_PORT/v1/chat/completions'),
+  ('conversation.default_folder', '$PBT_ROOT/work'),
+  ('meetings.enabled', 'true'),
+  ('model', 'pbt-stub');
 SQL
   log "seeded scratch home at $PBT_HOME"
+}
+
+# Canned replies on loopback; see stub-llm.ts.
+start_stub_llm() {
+  if lsof -nP -iTCP:"$PBT_LLM_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    die "port $PBT_LLM_PORT is busy; set PBT_LLM_PORT"
+  fi
+  bun "$PBT_DIR/scripts/stub-llm.ts" "$PBT_LLM_PORT" >"$PBT_ROOT/stub-llm.log" 2>&1 &
+  LLM_PID=$!
+}
+
+# Sample rows for every page, once per home. The daemon owns the schema, so
+# this waits until it is up.
+seed_rows() {
+  [[ -f "$PBT_HOME/seeded" ]] && return
+  sqlite3 -bail "$PBT_HOME/borg.db" <"$PBT_DIR/scripts/seed.sql" >/dev/null || die "could not seed the sample rows"
+  # The daemon resumes a conversation from its file, not from its rows.
+  mkdir -p "$PBT_HOME/sessions"
+  sqlite3 -bail "$PBT_HOME/borg.db" >/dev/null <<SQL || die "could not write the sample conversations"
+SELECT writefile('$PBT_HOME/sessions/' || s.id || '.json', json_object(
+  'meta', json_object(
+    'id', s.id, 'title', s.title,
+    'created_at', strftime('%Y-%m-%dT%H:%M:%SZ', s.created_at, 'unixepoch'),
+    'updated_at', strftime('%Y-%m-%dT%H:%M:%SZ', s.updated_at, 'unixepoch'),
+    'message_count', (SELECT count(*) FROM messages m WHERE m.session_id = s.id)),
+  'messages', (
+    SELECT json_group_array(json_patch(
+      json_object('role', m.role, 'content', m.content, 'seq', m.id),
+      json_object('tool_calls', json(m.tool_calls_json), 'tool_call_id', m.tool_call_id)))
+    FROM (SELECT * FROM messages WHERE session_id = s.id ORDER BY id) m)))
+FROM sessions s WHERE s.id LIKE 'pbt-%' OR s.id = 'subscription:sub_pbt';
+SQL
+  touch "$PBT_HOME/seeded"
+  log "seeded the sample rows"
 }
 
 start_daemon() {
@@ -84,7 +132,7 @@ start_daemon() {
     die "port $PBT_GATEWAY_PORT is taken by something else; set PBT_GATEWAY_PORT"
   fi
   # shellcheck disable=SC2046
-  env $(credential_unsets) \
+  env -C "$PBT_ROOT/work" $(credential_unsets) \
     BORG_HOME="$PBT_HOME" \
     BORG_KEK_PASSPHRASE="$PBT_KEK_PASSPHRASE" \
     BORG_ACP_NO_AUTOSPAWN=1 \
@@ -175,6 +223,7 @@ browser_flags() {
 cleanup() {
   local status=$?
   [[ -n "$VITE_PID" ]] && kill "$VITE_PID" 2>/dev/null || true
+  [[ -n "$LLM_PID" ]] && kill "$LLM_PID" 2>/dev/null || true
   [[ -n "$ELECTRON_PID" ]] && kill "$ELECTRON_PID" 2>/dev/null || true
   if [[ -n "$DAEMON_PID" && "${PBT_KEEP_DAEMON:-0}" != 1 ]]; then
     kill -TERM "$DAEMON_PID" 2>/dev/null || true
