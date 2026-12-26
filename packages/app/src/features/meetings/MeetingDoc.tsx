@@ -17,6 +17,7 @@ const TITLE = "m-0 text-[26px] leading-[1.2] font-medium tracking-[-0.01em] text
 
 /**
  * The page's title, set large: the page reads as a document, not a form.
+ * An <h2>: PageChrome already gives the page its <h1>.
  * With `onRename`, a double-click (or Enter) edits it in place.
  */
 export function DocTitle({
@@ -29,7 +30,7 @@ export function DocTitle({
 }) {
   const [draft, setDraft] = useState<string>();
   const [saving, setSaving] = useState(false);
-  if (!onRename) return <h1 className={`${TITLE} break-words select-text`}>{title}</h1>;
+  if (!onRename) return <h2 className={`${TITLE} break-words select-text`}>{title}</h2>;
   const commit = () => {
     if (draft === undefined || saving) return;
     const next = draft.trim();
@@ -67,7 +68,7 @@ export function DocTitle({
     );
   }
   return (
-    <h1
+    <h2
       tabIndex={0}
       title="Double-click to rename"
       className={`${TITLE} -mx-2 cursor-text rounded-[8px] border border-transparent px-2 py-1 break-words hover:bg-surface2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus`}
@@ -77,7 +78,7 @@ export function DocTitle({
       }}
     >
       {title}
-    </h1>
+    </h2>
   );
 }
 
@@ -159,7 +160,7 @@ export function AskBar({ meeting }: { meeting: { id: string; title: string } }) 
       <div className="flex items-center gap-2 rounded-full border border-line bg-surface2 py-1.5 pr-1.5 pl-5 shadow-(--frameShadow) focus-within:border-focus">
         <input
           aria-label="Ask about this meeting"
-          className="min-w-0 flex-1 border-0 bg-transparent text-[13.5px] leading-[1.4] text-ink outline-none placeholder:text-ink3"
+          className="min-h-6 min-w-0 flex-1 border-0 bg-transparent text-[13.5px] leading-[1.4] text-ink outline-none placeholder:text-ink3"
           placeholder="Ask anything"
           value={question}
           disabled={asking}

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Pill, isSubmitEnter } from "@borg/ui";
+import { Pill, isSubmitEnter, scrollFocus } from "@borg/ui";
 import { useOptionalSettings } from "../../lib/settings";
 import { settingPath } from "../settings/catalog";
 import { groupDigits, ungroupDigits } from "../settings/settingValue";
@@ -205,7 +205,10 @@ export function FailureCard({
       {failure.layer !== "unknown" && (
         <details className="mt-2.5">
           <summary className="cursor-pointer text-[11.5px] leading-none text-ink3">Details</summary>
-          <pre className="mt-2 mb-0 overflow-x-auto text-[11.5px] leading-[1.45] whitespace-pre-wrap text-ink3">
+          <pre
+            ref={scrollFocus}
+            className="mt-2 mb-0 overflow-x-auto text-[11.5px] leading-[1.45] whitespace-pre-wrap text-ink3"
+          >
             {error.message}
           </pre>
         </details>

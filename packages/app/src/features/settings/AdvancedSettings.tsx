@@ -153,7 +153,7 @@ function AdvancedFold({
       {sections.map((section) => (
         <div key={section.prefix || "_"}>
           {labelled && section.prefix !== "" && (
-            <div className="px-3 pt-3 pb-1.5 text-[9.5px] leading-none font-medium tracking-[0.16em] uppercase text-ink3">
+            <div className="px-3 pt-3 pb-1.5 text-[11px] leading-none font-medium tracking-[0.12em] uppercase text-ink3">
               {section.prefix.replaceAll("_", " ")}
             </div>
           )}
@@ -172,7 +172,7 @@ function AdvancedFold({
                   {section.prefix === "" ? r.key : r.key.slice(section.prefix.length + 1)}
                 </span>
                 <span
-                  className={`max-w-[200px] flex-none truncate text-[12px] leading-none font-medium tabular-nums ${
+                  className={`max-w-[min(200px,50%)] flex-none truncate text-[12px] leading-none font-medium tabular-nums ${
                     r.overridden ? "text-neon-ink" : "text-ink3"
                   }`}
                 >

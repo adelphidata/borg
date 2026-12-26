@@ -7,7 +7,7 @@ import { useKeybind } from "../../lib/keybinds";
 import { useSettings } from "../../lib/settings";
 import { focusComposer } from "./composerFocus";
 
-const HEADING = "text-[10px] leading-none font-medium tracking-[0.16em] text-ink3 uppercase";
+const HEADING = "text-[11px] leading-none font-medium tracking-[0.12em] text-ink3 uppercase";
 
 const MODEL_ROW =
   "flex w-full cursor-pointer items-center gap-2.5 border-0 bg-transparent px-3 py-[7px] text-left text-[12.5px] leading-none text-ink2 outline-none hover:bg-surface3 hover:text-ink focus-visible:bg-surface3 focus-visible:text-ink";

@@ -127,7 +127,7 @@ function ProviderDetail({
 
       {saved && (
         <section>
-          <div className={SECTION_LABEL}>Saved key</div>
+          <h3 className={SECTION_LABEL}>Saved key</h3>
           <div className="flex items-center gap-[13px] border-b border-line2 px-0.5 py-3">
             <span className="h-[7px] w-[7px] flex-none rounded-full bg-neon" />
             <div className="min-w-0 flex-1">
@@ -147,7 +147,7 @@ function ProviderDetail({
 
       {foundAt && !saved && entries.length === 0 && (
         <section>
-          <div className={SECTION_LABEL}>Key in use</div>
+          <h3 className={SECTION_LABEL}>Key in use</h3>
           <div className="text-[13px] leading-[1.55] text-pretty text-ink2">
             Borg is using the key it found in <span className="break-all text-ink">{foundAt}</span>.
           </div>
@@ -156,7 +156,7 @@ function ProviderDetail({
 
       {entries.length > 0 && (
         <section>
-          <div className={SECTION_LABEL}>Active key pool</div>
+          <h3 className={SECTION_LABEL}>Active key pool</h3>
           <div className="flex flex-col">
             {entries.map((e) => {
               const key = describeKey(e);
@@ -192,7 +192,7 @@ function ProviderDetail({
 
       {entries.length > 1 && conn && (
         <section>
-          <div className={SECTION_LABEL}>Rotation</div>
+          <h3 className={SECTION_LABEL}>Rotation</h3>
           <div className="flex flex-wrap gap-2">
             {STRATEGIES.map((s) => (
               <Pill
@@ -210,7 +210,7 @@ function ProviderDetail({
       )}
 
       <section>
-        <div className={SECTION_LABEL}>{saved || foundAt ? "Replace the key" : "Add a key"}</div>
+        <h3 className={SECTION_LABEL}>{saved || foundAt ? "Replace the key" : "Add a key"}</h3>
         <div className="flex items-center gap-2.5">
           <input
             type="password"

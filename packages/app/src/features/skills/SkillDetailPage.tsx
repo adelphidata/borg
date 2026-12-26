@@ -9,6 +9,7 @@ import {
   TEXT_FIELD,
   scrollCol,
   useIsMobile,
+  scrollFocus,
 } from "@borg/ui";
 import type { admin } from "@borg/client";
 import { DaemonState } from "../../components/DaemonState";
@@ -203,7 +204,7 @@ function Existing({
       )}
 
       <section>
-        <div className={SECTION_LABEL}>SKILL.md</div>
+        <h3 className={SECTION_LABEL}>SKILL.md</h3>
         {editable ? (
           <>
             <textarea
@@ -242,7 +243,10 @@ function Existing({
           </>
         ) : (
           <>
-            <pre className="m-0 max-h-[480px] overflow-auto rounded-[10px] border border-line2 bg-surface2 px-4 py-3 font-mono text-[12px] leading-[1.55] whitespace-pre-wrap text-ink2 select-text">
+            <pre
+              ref={scrollFocus}
+              className="m-0 max-h-[480px] overflow-auto rounded-[10px] border border-line2 bg-surface2 px-4 py-3 font-mono text-[12px] leading-[1.55] whitespace-pre-wrap text-ink2 select-text"
+            >
               {detail.content}
             </pre>
             <div className="mt-3 flex flex-wrap items-center gap-3">
@@ -271,7 +275,7 @@ function Existing({
 
       {editable && (
         <section>
-          <div className={SECTION_LABEL}>Pin</div>
+          <h3 className={SECTION_LABEL}>Pin</h3>
           <div className="flex items-center gap-4">
             <div className="min-w-0 flex-1 text-[12.5px] leading-[1.45] text-ink2">
               Borg does not change a pinned skill. You still can.
@@ -287,7 +291,7 @@ function Existing({
 
       {editable && (
         <section>
-          <div className={SECTION_LABEL}>Delete</div>
+          <h3 className={SECTION_LABEL}>Delete</h3>
           {!confirm ? (
             <Pill square variant="danger" onClick={() => setConfirm(true)}>
               Delete this skill

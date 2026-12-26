@@ -88,7 +88,7 @@ function RenamableTitle({
       // double-click does.
       tabIndex={0}
       title="Double-click to rename"
-      className="m-0 cursor-text rounded-[7px] px-1 py-1 text-[14px] leading-none font-medium tracking-[-0.01em] text-ink hover:bg-surface2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      className="m-0 min-w-0 cursor-text truncate rounded-[7px] px-1 py-1 text-[14px] leading-[1.3] font-medium tracking-[-0.01em] text-ink hover:bg-surface2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       onDoubleClick={() => setDraft(title)}
       onKeyDown={(e) => {
         if (e.key === "Enter") setDraft(title);
@@ -118,7 +118,7 @@ export function PageChrome({
           {onRename ? (
             <RenamableTitle title={title} onRename={onRename} label={renameLabel} />
           ) : (
-            <h1 className="m-0 text-[14px] leading-none font-medium tracking-[-0.01em] text-ink">
+            <h1 className="m-0 min-w-0 truncate text-[14px] leading-[1.3] font-medium tracking-[-0.01em] text-ink">
               {title}
             </h1>
           )}

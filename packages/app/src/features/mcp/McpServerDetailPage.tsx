@@ -26,7 +26,7 @@ function TestPanel({ name }: { name: string }) {
   const result = test.data;
   return (
     <section>
-      <div className={SECTION_LABEL}>Check the connection</div>
+      <h3 className={SECTION_LABEL}>Check the connection</h3>
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-3">
           <Pill square disabled={test.pending} onClick={() => void test.run(undefined)}>
@@ -136,7 +136,7 @@ function Detail({
       </div>
 
       <section>
-        <div className={SECTION_LABEL}>Connection</div>
+        <h3 className={SECTION_LABEL}>Connection</h3>
         <McpServerForm
           draft={draft}
           nameLocked
@@ -173,7 +173,7 @@ function Detail({
       <TestPanel name={entry.name} />
 
       <section>
-        <div className={SECTION_LABEL}>Remove</div>
+        <h3 className={SECTION_LABEL}>Remove</h3>
         {!confirm ? (
           <Pill square variant="danger" onClick={() => setConfirm(true)}>
             Remove this server

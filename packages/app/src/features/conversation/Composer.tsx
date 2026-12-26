@@ -804,7 +804,9 @@ export function Composer({
           // Focus rests in the box, so the focus border is nearly always on; a
           // drag also tints the frame, or it would look like nothing changed.
           // `relative`: the recording bar and the voice setup card float over it.
-          className={`relative flex items-end gap-3 border py-2 pr-2 pl-[19px] ${
+          // On a phone the text takes a row of its own: beside the controls it
+          // is a few characters wide, and the box grows tall around the wrap.
+          className={`relative flex items-end gap-3 ${isMobile ? "flex-wrap" : ""} border py-2 pr-2 pl-[19px] ${
             isMobile ? "rounded-[22px]" : "rounded-[13px]"
           } ${
             dragging
@@ -814,7 +816,9 @@ export function Composer({
         >
           {/* The input is visually hidden but still focusable, so the paperclip
               is reachable by Tab; the label draws the focus ring for it. */}
-          <label className="flex h-[29px] flex-none cursor-pointer items-center rounded-[6px] text-ink3 hover:text-ink2 has-focus-visible:text-ink has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus">
+          <label
+            className={`${isMobile ? "mr-auto" : ""} flex h-[29px] flex-none cursor-pointer items-center rounded-[6px] text-ink3 hover:text-ink2 has-focus-visible:text-ink has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus`}
+          >
             <AttachIcon size={15} />
             <input
               type="file"
@@ -837,7 +841,8 @@ export function Composer({
           <textarea
             ref={textarea}
             rows={1}
-            className="min-w-0 flex-1 resize-none border-0 bg-transparent py-1.5 text-[14.5px] leading-[1.4] text-ink outline-none select-text placeholder:text-ink3"
+            className={`${isMobile ? "order-first w-full flex-none pr-3" : "min-w-0 flex-1"} resize-none border-0 bg-transparent py-1.5 text-[14.5px] leading-[1.4] text-ink outline-none select-text placeholder:text-ink3`}
+            aria-label="Message Borg"
             // Says what Enter will do before it is pressed — the whole reason
             // holding the text back does not read as swallowing it.
             placeholder={

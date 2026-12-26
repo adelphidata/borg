@@ -55,7 +55,7 @@ export function ApiCallsSection({ refreshKey }: { refreshKey?: unknown }) {
         type="button"
         aria-expanded={open}
         onClick={toggle}
-        className={`${SECTION_LABEL_TEXT} flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 hover:text-ink2`}
+        className={`${SECTION_LABEL_TEXT} flex min-h-6 cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 hover:text-ink2`}
       >
         {open ? <ChevronDownIcon size={12} /> : <ChevronIcon size={12} />}
         API calls

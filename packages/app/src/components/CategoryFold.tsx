@@ -25,7 +25,7 @@ export function FoldBadge({
 }) {
   return (
     <span
-      className={`flex-none rounded-full px-2 py-[3px] text-[10.5px] leading-none font-medium ${
+      className={`flex-none rounded-full px-2 py-[3px] text-[11px] leading-none font-medium ${
         tone === "warn" ? "bg-warn-soft text-warn" : "bg-nav-on-bg text-neon-ink"
       }`}
     >

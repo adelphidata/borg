@@ -254,7 +254,7 @@ function DictationSection({
 
   return (
     <section>
-      <div className={SECTION_LABEL}>Voice input</div>
+      <h3 className={SECTION_LABEL}>Voice input</h3>
       <div className={CARD}>
         <Switch label="Talk to Borg" on={enabled} onChange={(on) => void turnOn(on)} />
         {enabled && (
@@ -431,7 +431,7 @@ function SpeechSection({
 
   return (
     <section>
-      <div className={SECTION_LABEL}>Spoken replies</div>
+      <h3 className={SECTION_LABEL}>Spoken replies</h3>
       <div className={CARD}>
         <Switch
           label="Read replies aloud"
@@ -524,7 +524,7 @@ function PhoneSection({ catalog, refetch }: { catalog: VoiceCatalog; refetch: ()
 
   return (
     <section>
-      <div className={SECTION_LABEL}>Phone calls</div>
+      <h3 className={SECTION_LABEL}>Phone calls</h3>
       <div className={CARD}>
         <ProviderSelect
           label="Provider"

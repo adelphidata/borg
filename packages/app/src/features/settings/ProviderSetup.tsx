@@ -92,7 +92,7 @@ function Row({
       <span className={SETTING_NAME}>{name}</span>
       {failing && <StatusDot tone="alert" label={FAILING} />}
       <span
-        className={`max-w-[220px] flex-none truncate text-[13px] leading-none ${
+        className={`max-w-[min(220px,55%)] flex-none truncate text-[13px] leading-none ${
           alert ? "text-alert" : "text-ink2"
         }`}
       >
@@ -179,7 +179,7 @@ export function ProviderSetup({
           <>
             {id !== "" && (status || fields.length > 0 || keyed || signIn) && (
               <section>
-                <div className={SECTION_LABEL}>Set up {label}</div>
+                <h3 className={SECTION_LABEL}>Set up {label}</h3>
                 {status && (
                   <div className="flex items-start gap-2.5 py-2 text-[13px] leading-[1.55] text-pretty text-ink2">
                     <span className="mt-[7px]">
@@ -216,7 +216,7 @@ export function ProviderSetup({
             )}
             {others.length > 0 && (
               <section>
-                <div className={SECTION_LABEL}>Keys for other providers</div>
+                <h3 className={SECTION_LABEL}>Keys for other providers</h3>
                 {others.map((p) => (
                   <Row
                     key={p.name}

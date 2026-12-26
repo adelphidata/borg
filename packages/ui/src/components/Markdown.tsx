@@ -2,6 +2,7 @@ import { memo, type ReactNode } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkLineBreaks } from "../lib/remarkLineBreaks";
+import { scrollFocus } from "../lib/scrollFocus";
 import { CodeBlock } from "./CodeBlock";
 
 /**
@@ -21,6 +22,11 @@ export function codeText(children: ReactNode): string {
   if (typeof children === "string") return children;
   if (Array.isArray(children)) return children.map(codeText).join("");
   return "";
+}
+
+/** The deep levels look alike: past the third, size stops telling them apart. */
+function SmallHeading({ children }: { children?: ReactNode }) {
+  return <h5 className="mt-3 mb-1 text-[13.5px] font-medium text-ink2 first:mt-0">{children}</h5>;
 }
 
 const components: Components = {
@@ -53,18 +59,24 @@ const components: Components = {
   ol({ children }) {
     return <ol className="my-2 list-decimal pl-[22px] first:mt-0 last:mb-0">{children}</ol>;
   },
-  li({ children }) {
-    return <li className="my-[3px]">{children}</li>;
+  li({ children, className }) {
+    // A task's checkbox stands where the bullet would.
+    const task = className?.includes("task-list-item");
+    return <li className={`my-[3px] ${task ? "-ml-[18px] list-none" : ""}`}>{children}</li>;
   },
+  // One level down: the page the prose sits on already has its <h1>.
   h1({ children }) {
-    return <h1 className="mt-4 mb-2 text-[17px] font-medium first:mt-0">{children}</h1>;
+    return <h2 className="mt-4 mb-2 text-[17px] font-medium first:mt-0">{children}</h2>;
   },
   h2({ children }) {
-    return <h2 className="mt-4 mb-2 text-[15.5px] font-medium first:mt-0">{children}</h2>;
+    return <h3 className="mt-4 mb-2 text-[15.5px] font-medium first:mt-0">{children}</h3>;
   },
   h3({ children }) {
-    return <h3 className="mt-3.5 mb-1.5 text-[14.5px] font-medium first:mt-0">{children}</h3>;
+    return <h4 className="mt-3.5 mb-1.5 text-[14.5px] font-medium first:mt-0">{children}</h4>;
   },
+  h4: SmallHeading,
+  h5: SmallHeading,
+  h6: SmallHeading,
   blockquote({ children }) {
     return (
       <blockquote className="my-2 border-l-2 border-line pl-3.5 text-ink2 italic">
@@ -86,20 +98,28 @@ const components: Components = {
   },
   table({ children }) {
     return (
-      <div className="my-3 overflow-x-auto rounded-[10px] border border-line2">
+      <div ref={scrollFocus} className="my-3 overflow-x-auto rounded-[10px] border border-line2">
         <table className="w-full border-collapse text-[13px]">{children}</table>
       </div>
     );
   },
-  th({ children }) {
+  // `style` carries the column's alignment (`---:`).
+  th({ children, style }) {
     return (
-      <th className="border-b border-line2 px-3 py-2 text-left font-medium text-ink2">
+      <th className="border-b border-line2 px-3 py-2 text-left font-medium text-ink2" style={style}>
         {children}
       </th>
     );
   },
-  td({ children }) {
-    return <td className="border-b border-line2 px-3 py-2 align-top last:border-0">{children}</td>;
+  td({ children, style }) {
+    return (
+      <td
+        className="border-b border-line2 px-3 py-2 align-top [tr:last-child>&]:border-0"
+        style={style}
+      >
+        {children}
+      </td>
+    );
   },
 };
 

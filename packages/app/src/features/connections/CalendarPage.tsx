@@ -181,7 +181,7 @@ function Connect() {
         </div>
       )}
       <section className="flex flex-col gap-4">
-        <div className={SECTION_LABEL}>Google Calendar</div>
+        <h3 className={SECTION_LABEL}>Google Calendar</h3>
         {waiting ? (
           <div className="flex items-center gap-3 text-[13.5px] leading-[1.55] text-ink2">
             <span className="flex-1">Finish signing in in your browser…</span>
@@ -210,7 +210,7 @@ function Connect() {
         )}
       </section>
       <section className="flex flex-col gap-4 border-t border-line2 pt-6">
-        <div className={SECTION_LABEL}>Calendar feed (ICS)</div>
+        <h3 className={SECTION_LABEL}>Calendar feed (ICS)</h3>
         <SecretField
           label="Feed URL"
           value={icsUrl}

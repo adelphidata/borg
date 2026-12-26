@@ -43,8 +43,8 @@ const PRIMARY = "px-[22px] py-[11px] text-[13px]";
 
 function Card({ children }: { children: React.ReactNode }) {
   return (
-    <main className="flex h-full items-center justify-center bg-surface [-webkit-app-region:drag]">
-      <div className="flex min-h-[400px] w-[520px] max-w-[calc(100vw-48px)] flex-col justify-end px-[38px] pt-[34px] pb-[30px] [-webkit-app-region:no-drag]">
+    <main className="flex h-full overflow-y-auto bg-surface [-webkit-app-region:drag]">
+      <div className="m-auto flex min-h-[400px] w-[520px] max-w-[calc(100vw-48px)] flex-col justify-end px-[38px] max-[600px]:px-0 pt-[34px] pb-[30px] [-webkit-app-region:no-drag]">
         <BorgHead width={112} className="mb-6 self-start" />
         {children}
       </div>
@@ -286,7 +286,7 @@ function Picker({
       >
         {p.label}
         {p.recommended && (
-          <span className="ml-1.5 text-[10px] tracking-[0.08em] uppercase">Recommended</span>
+          <span className="ml-1.5 text-[11px] tracking-[0.08em] uppercase">Recommended</span>
         )}
       </Pill>
     ));

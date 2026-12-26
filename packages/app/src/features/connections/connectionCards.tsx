@@ -45,7 +45,7 @@ export function ConnList({ cards, open }: { cards: Card[]; open: (id: string) =>
           className="flex w-full cursor-pointer items-center gap-[13px] border-b border-line2 py-3.5 text-left"
           onClick={() => open(c.id)}
         >
-          <Badge sizeClasses="h-[30px] w-[30px] rounded-[9px] text-[10.5px]">{c.badge}</Badge>
+          <Badge sizeClasses="h-[30px] w-[30px] rounded-[9px] text-[11px]">{c.badge}</Badge>
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px] leading-[1.25] font-medium text-ink">{c.name}</div>
             <div className="mt-[3px] text-[11.5px] leading-[1.3] text-ink3">{c.sub}</div>

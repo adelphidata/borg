@@ -5,6 +5,7 @@ import {
   SECTION_LABEL_TEXT,
   SETTINGS_SCROLL_DESKTOP_PADDING,
   scrollCol,
+  WIDE_COL,
   useIsMobile,
 } from "@borg/ui";
 import { DaemonState } from "../../components/DaemonState";
@@ -30,11 +31,11 @@ export function UsagePage() {
 
   return (
     <PageChrome title="Usage" mobileBrandHeader>
-      <div className={scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)}>
+      <div className={`${scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)} ${WIDE_COL}`}>
         <DaemonState query={month} label="your usage">
           {(totals) => (
             <>
-              <div className={SECTION_LABEL}>This month</div>
+              <h2 className={SECTION_LABEL}>This month</h2>
               <div className={`flex gap-3 ${isMobile ? "flex-col" : ""}`}>
                 <Stat
                   label="Spend"

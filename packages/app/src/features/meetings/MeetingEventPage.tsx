@@ -134,7 +134,7 @@ function EventBody({ event, now }: { event: CalendarEvent; now: Date }) {
       ) : null}
       {people.length > 0 && (
         <section>
-          <div className={SECTION_LABEL}>People</div>
+          <h3 className={SECTION_LABEL}>People</h3>
           <ul className="m-0 flex list-none flex-col gap-2 p-0">
             {attendees.map((a, i) => (
               <li key={`${a.email}:${i}`} className="flex items-baseline gap-2 text-[13.5px]">

@@ -49,7 +49,7 @@ function SourcePicker({
     <div className="flex flex-col gap-4">
       {groupsOf(presets).map(([group, items]) => (
         <div key={group}>
-          <div className={SECTION_LABEL}>{group}</div>
+          <h3 className={SECTION_LABEL}>{group}</h3>
           <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-2">
             {items.map((p) => (
               <button
@@ -137,12 +137,12 @@ function Configure({
       </div>
 
       {preset.filterFields.length > 0 && (
-        <Block label="When">
+        <Block heading="h3" label="When">
           <FilterEditor preset={preset} draft={filter} onChange={setFilter} />
         </Block>
       )}
 
-      <Block label="Do">
+      <Block heading="h3" label="Do">
         <div className="flex flex-col gap-3">
           <textarea
             aria-label="Instruction"
@@ -166,7 +166,7 @@ function Configure({
         <button
           type="button"
           aria-expanded={advanced}
-          className={`${ROW_BUTTON} gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
+          className={`${ROW_BUTTON} min-h-6 gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
           onClick={() => setAdvanced((a) => !a)}
         >
           <Chevron open={advanced} />
@@ -309,7 +309,7 @@ export function ConnectCard({
             </div>
           )}
           {steps.length > 0 && (
-            <Block label={`In ${label}`}>
+            <Block heading="h3" label={`In ${label}`}>
               <StepList steps={shownSteps} label={`Set up ${label}`} />
             </Block>
           )}

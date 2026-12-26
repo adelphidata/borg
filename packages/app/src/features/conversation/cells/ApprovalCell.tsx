@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Pill } from "@borg/ui";
+import { Pill, scrollFocus } from "@borg/ui";
 import type { Cell } from "../useConversation";
 import { focusComposer } from "../composerFocus";
 import { KICKER } from "./styles";
@@ -65,7 +65,10 @@ export function ApprovalCell({
       className={`rounded-xl border px-[18px] py-4 ${cell.destructive && !cell.answered ? "border-alert" : "border-line2"}`}
     >
       <div className={KICKER}>{cell.title}</div>
-      <pre className="m-0 max-h-[240px] overflow-auto rounded-[10px] border border-line2 bg-surface3 px-3 py-2.5 text-[12.5px] leading-[1.5] whitespace-pre-wrap text-ink select-text">
+      <pre
+        ref={scrollFocus}
+        className="m-0 max-h-[240px] overflow-auto rounded-[10px] border border-line2 bg-surface3 px-3 py-2.5 text-[12.5px] leading-[1.5] whitespace-pre-wrap text-ink select-text"
+      >
         {cell.detail}
       </pre>
       {cell.destructive && !cell.answered && (

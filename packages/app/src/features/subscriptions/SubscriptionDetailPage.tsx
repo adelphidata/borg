@@ -188,7 +188,7 @@ function RunRow({ run }: { run: admin.SubscriptionEvent[] }) {
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             {lead.kind === "test" && (
-              <span className="flex-none rounded-full bg-surface3 px-2 py-[3px] text-[10px] leading-none font-medium text-ink2">
+              <span className="flex-none rounded-full bg-surface3 px-2 py-[3px] text-[11px] leading-none font-medium text-ink2">
                 Test
               </span>
             )}
@@ -290,9 +290,9 @@ function EndpointSection({
           />
         ) : (
           <div>
-            <div className={SECTION_LABEL}>Key</div>
+            <h3 className={SECTION_LABEL}>Key</h3>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="min-w-0 flex-1 text-[12.5px] leading-[1.45] text-ink3">
+              <span className="min-w-0 flex-[1_1_160px] text-[12.5px] leading-[1.45] text-ink3">
                 Hidden. Reveal it to copy it again.
               </span>
               <Pill
@@ -350,7 +350,7 @@ function EndpointSection({
             <button
               type="button"
               aria-expanded={howTo}
-              className={`${ROW_BUTTON} gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
+              className={`${ROW_BUTTON} min-h-6 gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
               onClick={() => setHowTo((o) => !o)}
             >
               <Chevron open={howTo} />
@@ -426,7 +426,7 @@ function Advanced({
       <button
         type="button"
         aria-expanded={open}
-        className={`${ROW_BUTTON} gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
+        className={`${ROW_BUTTON} min-h-6 gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
         onClick={() => setOpen((o) => !o)}
       >
         <Chevron open={open} />
@@ -523,6 +523,7 @@ function Detail({
   /** Why the last rename from the page title was refused. */
   renameError: string | undefined;
 }) {
+  const isMobile = useIsMobile();
   const navigate = useNavigate();
   const { setActive, update, test, remove } = view;
   const [editing, setEditing] = useState<string>();
@@ -660,6 +661,7 @@ function Detail({
             sub: "Borg stopped this subscription to save model usage. Narrow what it listens for, then resume it.",
             action: "Resume",
           }}
+          stacked={isMobile}
           onAction={() => resume(true)}
         />
       )}

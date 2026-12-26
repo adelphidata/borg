@@ -112,7 +112,7 @@ export function MeetingsPage() {
               ) : !enabled ? null : (
                 <Link
                   to="/connections/calendar"
-                  className="text-[13.5px] leading-[1.5] text-ink2 hover:text-ink"
+                  className="flex min-h-6 items-center self-start text-[13.5px] leading-[1.5] text-ink2 hover:text-ink"
                 >
                   Connect a calendar to see what's coming up ›
                 </Link>

@@ -15,7 +15,7 @@ export function StepList({ steps, label }: { steps: readonly ReactNode[]; label?
         <li key={i} className="flex items-start gap-3">
           <span
             aria-hidden="true"
-            className="flex h-[20px] w-[20px] flex-none items-center justify-center rounded-full border border-line text-[10.5px] leading-none font-medium text-ink2 tabular-nums"
+            className="flex h-[20px] w-[20px] flex-none items-center justify-center rounded-full border border-line text-[11px] leading-none font-medium text-ink2 tabular-nums"
           >
             {i + 1}
           </span>

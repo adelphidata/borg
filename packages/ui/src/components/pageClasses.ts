@@ -10,7 +10,7 @@
  * its own margin instead.
  */
 export const SECTION_LABEL_TEXT =
-  "text-[9.5px] leading-none font-medium tracking-[0.16em] uppercase text-ink3";
+  "text-[11px] leading-none font-medium tracking-[0.12em] uppercase text-ink3";
 
 /** The common case: a section label with the standard gap under it. */
 export const SECTION_LABEL = `${SECTION_LABEL_TEXT} mb-3.5`;
@@ -35,6 +35,12 @@ export const DETAIL_COL = "flex max-w-[620px] flex-col gap-7";
 
 /** Both settings pages share edge-to-edge 38px desktop padding. */
 export const SETTINGS_SCROLL_DESKTOP_PADDING = "p-[38px]";
+
+/**
+ * For a page whose rows fill the window: past this width, a row's name and its
+ * controls are too far apart to read as one line.
+ */
+export const WIDE_COL = "[&>*]:max-w-[1120px]";
 
 /** Scrollable page body. Mobile padding is uniform; desktop varies slightly per page. */
 export const scrollCol = (isMobile: boolean, desktopPadding: string) =>

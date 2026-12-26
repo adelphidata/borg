@@ -56,7 +56,8 @@ export function QuickEntryPage() {
   };
 
   return (
-    <div className="flex h-full flex-col justify-center rounded-[14px] border border-line bg-surface2 px-4 py-3 shadow-(--frameShadow)">
+    <main className="flex h-full flex-col justify-center rounded-[14px] border border-line bg-surface2 px-4 py-3 shadow-(--frameShadow) focus-within:border-focus">
+      <h1 className="sr-only">Quick entry</h1>
       <div className="flex items-center gap-3">
         <BorgHead width={28} />
         <textarea
@@ -64,6 +65,7 @@ export function QuickEntryPage() {
           rows={1}
           className="min-w-0 flex-1 resize-none border-0 bg-transparent py-1 text-[15px] leading-[1.4] text-ink outline-none select-text placeholder:text-ink3"
           placeholder="Ask Borg anything"
+          aria-label="Message Borg"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -87,9 +89,15 @@ export function QuickEntryPage() {
           <SendIcon size={14} />
         </button>
       </div>
-      <div className="mt-2 px-[33px] text-[10.5px] leading-none text-ink3">
-        {error ? <span className="text-alert">{error}</span> : "Enter to send · Esc to dismiss"}
+      <div className="mt-2 px-[33px] text-[11px] leading-none text-ink3">
+        {error ? (
+          <span role="alert" className="text-alert">
+            {error}
+          </span>
+        ) : (
+          "Enter to send · Esc to dismiss"
+        )}
       </div>
-    </div>
+    </main>
   );
 }

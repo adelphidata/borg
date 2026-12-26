@@ -8,7 +8,9 @@ import {
   SETTINGS_SCROLL_DESKTOP_PADDING,
   TrashIcon,
   scrollCol,
+  WIDE_COL,
   useIsMobile,
+  scrollFocus,
 } from "@borg/ui";
 import type { admin as adminPb } from "@borg/client";
 import { DaemonState } from "../../components/DaemonState";
@@ -241,6 +243,7 @@ function LastRun({ task }: { task: adminPb.ScheduledTask }) {
               </div>
               {text && (
                 <div
+                  ref={scrollFocus}
                   className={`max-h-[240px] overflow-y-auto rounded-[8px] bg-surface2 px-3 py-2 text-[12.5px] leading-[1.5] whitespace-pre-wrap select-text ${
                     run.error ? "text-alert" : "text-ink2"
                   }`}
@@ -285,9 +288,11 @@ function TaskRow({
   const finished = task.status === "completed" || task.status === "cancelled";
 
   return (
-    <div className="group flex items-start gap-3 rounded-[10px] border border-line2 px-4 py-3">
+    // The basis is what a name needs to be read: on a phone the actions, which
+    // hold their space even while hidden, wrap to a line of their own.
+    <div className="group flex flex-wrap items-start gap-3 rounded-[10px] border border-line2 px-4 py-3">
       <StatusDot tone={finished ? "idle" : paused ? "paused" : "ok"} className="mt-[6px]" />
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-[1_1_220px]">
         <button
           type="button"
           aria-expanded={expanded}
@@ -304,7 +309,7 @@ function TaskRow({
         </button>
         {expanded && <LastRun task={task} />}
       </div>
-      <div className="flex flex-none items-center gap-1.5 hover-reveal">
+      <div className="ml-auto flex flex-none items-center gap-1.5 hover-reveal">
         <Pill square onClick={onRunNow}>
           Run now
         </Pill>
@@ -354,7 +359,7 @@ export function SchedulesPage() {
 
   return (
     <PageChrome title="Scheduled" mobileBrandHeader>
-      <div className={scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)}>
+      <div className={`${scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)} ${WIDE_COL}`}>
         <NewSchedule onCreate={(task) => schedules.create(task).then((r) => r !== undefined)} />
 
         {schedules.error && (

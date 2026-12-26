@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatClock } from "../../lib/format";
 import { describeSchedule, editableExpr, intervalSeconds, relativeTime } from "./useSchedules";
 
 describe("describeSchedule", () => {
@@ -40,7 +41,10 @@ describe("describeSchedule", () => {
   });
 
   it("labels a one-shot task", () => {
-    expect(describeSchedule("once", "2026-08-10T09:00")).toBe("once — 2026-08-10T09:00");
+    const at = "2020-08-10T09:00";
+    expect(describeSchedule("once", at)).toBe(`once — ${formatClock(Date.parse(at))}`);
+    expect(describeSchedule("once", at)).not.toContain("T09:00");
+    expect(describeSchedule("once", "someday")).toBe("once — someday");
     expect(describeSchedule("once", "")).toBe("once");
   });
 
