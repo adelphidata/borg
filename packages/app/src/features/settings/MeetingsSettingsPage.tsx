@@ -56,7 +56,7 @@ function MeetingsCard({
             </div>
             <Link
               to="/connections/calendar"
-              className="text-[12.5px] font-medium text-neon-ink hover:underline"
+              className="inline-flex min-h-6 items-center text-[12.5px] font-medium text-neon-ink hover:underline"
             >
               {status?.calendar?.connected ? "Change" : "Connect"}
             </Link>

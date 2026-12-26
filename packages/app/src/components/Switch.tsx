@@ -28,7 +28,8 @@ export function Switch({
         e.stopPropagation();
         if (!disabled) onChange(!on);
       }}
-      className={`relative h-[20px] w-[34px] flex-none cursor-pointer rounded-full border transition-[background,border-color] duration-150 disabled:cursor-default disabled:opacity-50 ${
+      // The invisible edge brings the 20px track up to a 24px target.
+      className={`relative before:absolute before:-inset-[3px] before:content-[''] h-[20px] w-[34px] flex-none cursor-pointer rounded-full border transition-[background,border-color] duration-150 disabled:cursor-default disabled:opacity-50 ${
         on ? "border-neon bg-neon" : "border-field bg-surface3"
       }`}
     >

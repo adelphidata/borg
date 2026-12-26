@@ -71,7 +71,7 @@ function ChannelDetail({ conn, refetch }: { conn: ChannelConnection; refetch: ()
 
       {conn.pending.length > 0 && (
         <section>
-          <div className={SECTION_LABEL}>Waiting for approval</div>
+          <h3 className={SECTION_LABEL}>Waiting for approval</h3>
           <div className="flex flex-col">
             {conn.pending.map((r) => (
               <div
@@ -99,7 +99,7 @@ function ChannelDetail({ conn, refetch }: { conn: ChannelConnection; refetch: ()
       )}
 
       <section>
-        <div className={SECTION_LABEL}>Approved senders</div>
+        <h3 className={SECTION_LABEL}>Approved senders</h3>
         {conn.senders.length === 0 ? (
           <div className="text-[13px] leading-[1.6] text-ink3">No one is approved yet.</div>
         ) : (

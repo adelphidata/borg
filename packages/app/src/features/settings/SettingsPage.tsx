@@ -104,7 +104,7 @@ export function SettingsPage() {
                       onClick={() => navigate(`/settings/${s.id}`)}
                     >
                       <span className={SETTING_NAME}>{s.name}</span>
-                      <span className="max-w-[220px] flex-none truncate text-[13px] leading-none text-ink2">
+                      <span className="max-w-[min(220px,55%)] flex-none truncate text-[13px] leading-none text-ink2">
                         {value}
                       </span>
                       <ChevronIcon size={13} className="flex-none text-ink3" />

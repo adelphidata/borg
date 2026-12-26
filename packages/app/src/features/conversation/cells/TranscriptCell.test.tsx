@@ -66,7 +66,7 @@ describe("TranscriptCell — user turns", () => {
       text: 'Scheduled task "Daily Summary" is running.\n\n## Format\n\n- **Done**: what shipped',
     });
     expect(screen.getByText("Scheduled task · Daily Summary")).toBeTruthy();
-    expect(container.querySelector("h2")!.textContent).toBe("Format");
+    expect(screen.getByRole("heading", { name: "Format" })).toBeTruthy();
     expect(container.querySelector("li strong")!.textContent).toBe("Done");
     expect(container.textContent).not.toContain("**");
     expect(screen.queryByLabelText("Edit and resend")).toBeNull();

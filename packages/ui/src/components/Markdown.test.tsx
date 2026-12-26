@@ -163,15 +163,47 @@ describe("Markdown", () => {
 
   it("renders headings, lists and blockquotes with the prose styles", () => {
     const { container } = render(
-      <Markdown>{"# H1\n## H2\n### H3\n\n- one\n\n1. two\n\n> quoted\n\n---"}</Markdown>,
+      <Markdown>
+        {"# H1\n## H2\n### H3\n#### H4\n###### H6\n\n- one\n\n1. two\n\n> quoted\n\n---"}
+      </Markdown>,
     );
-    expect(container.querySelector("h1")?.textContent).toBe("H1");
-    expect(container.querySelector("h2")?.textContent).toBe("H2");
-    expect(container.querySelector("h3")?.textContent).toBe("H3");
+    // One level down: the page itself owns the only <h1>.
+    expect(container.querySelector("h1")).toBeNull();
+    expect(container.querySelector("h2")?.textContent).toBe("H1");
+    expect(container.querySelector("h3")?.textContent).toBe("H2");
+    expect(container.querySelector("h4")?.textContent).toBe("H3");
+    expect(Array.from(container.querySelectorAll("h5"), (h) => h.textContent)).toEqual([
+      "H4",
+      "H6",
+    ]);
     expect(container.querySelector("ul li")?.textContent).toBe("one");
     expect(container.querySelector("ol li")?.textContent).toBe("two");
     expect(container.querySelector("blockquote")?.textContent).toContain("quoted");
     expect(container.querySelector("hr")).not.toBeNull();
+  });
+});
+
+describe("tables and task lists", () => {
+  it("keeps a column's alignment", () => {
+    const { container } = render(
+      <Markdown>{"| a | b |\n| --- | ---: |\n| 1 | 2 |\n| 3 | 4 |"}</Markdown>,
+    );
+    const align = (el: Element) => (el as HTMLElement).style.textAlign;
+    expect(Array.from(container.querySelectorAll("th"), align)).toEqual(["", "right"]);
+    expect(Array.from(container.querySelectorAll("td"), align)).toEqual(["", "right", "", "right"]);
+  });
+
+  it("draws the line under every cell of a row, the last column included", () => {
+    const { container } = render(<Markdown>{"| a | b |\n| --- | --- |\n| 1 | 2 |"}</Markdown>);
+    for (const cell of container.querySelectorAll("td")) {
+      expect(cell.className).not.toMatch(/(^|\s)last:border-0/);
+    }
+  });
+
+  it("drops the bullet of a task, and only of a task", () => {
+    const { container } = render(<Markdown>{"- [x] done\n\n1. plain"}</Markdown>);
+    expect(container.querySelector("ul li")!.className).toContain("list-none");
+    expect(container.querySelector("ol li")!.className).not.toContain("list-none");
   });
 });
 

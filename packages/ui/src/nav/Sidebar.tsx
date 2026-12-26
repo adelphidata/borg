@@ -226,7 +226,7 @@ const DOT_LABELS: Record<NonNullable<RecentItem["activity"]>, string> = {
 
 /** A row action: an icon alone, so the tooltip carries its name. */
 const ROW_ACTION =
-  "flex cursor-pointer items-center rounded border-0 bg-transparent p-[3px] text-ink3 hover:text-ink";
+  "flex cursor-pointer items-center rounded border-0 bg-transparent p-[5px] text-ink3 hover:text-ink";
 
 /**
  * One recent conversation. The pin and archive controls only materialize on
@@ -319,7 +319,7 @@ function UserItem({ user, onEdit }: { user?: NavUser; onEdit?: () => void }) {
     <>
       <span
         aria-hidden
-        className="flex h-[26px] w-[26px] flex-none items-center justify-center rounded-full border border-line bg-surface3 text-[10.5px] leading-none font-semibold text-ink2"
+        className="flex h-[26px] w-[26px] flex-none items-center justify-center rounded-full border border-line bg-surface3 text-[11px] leading-none font-semibold text-ink2"
       >
         {user.initials}
       </span>
@@ -445,7 +445,7 @@ export function Sidebar({
       }
       aria-expanded={!collapsed}
       onClick={onToggleCollapsed}
-      className="relative flex-none cursor-pointer rounded border-0 bg-transparent p-1 text-ink3 hover:text-ink"
+      className="relative flex-none cursor-pointer rounded border-0 bg-transparent p-[5px] text-ink3 hover:text-ink"
     >
       <ChevronIcon size={14} className={collapsed ? "" : "rotate-180"} />
       {badge && (
@@ -453,7 +453,7 @@ export function Sidebar({
         // rail already has no way to tell the user how many are waiting.
         <span
           aria-hidden
-          className="absolute -top-1 -right-1 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-alert px-1 text-[9.5px] leading-none font-semibold text-surface"
+          className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-alert px-1 text-[11px] leading-none font-semibold text-surface"
         >
           {unreadCount > 9 ? "9+" : unreadCount}
         </span>
@@ -505,7 +505,7 @@ export function Sidebar({
           so the compose icon sits in the same column as the archive icons. It
           waits for hover like they do: the New row above is the visible way in. */}
       <div className="group flex items-center pr-1.5 pb-2 pl-2">
-        <span className="flex-1 text-[9.5px] leading-none font-medium tracking-[0.16em] uppercase text-ink3">
+        <span className="flex-1 text-[11px] leading-none font-medium tracking-[0.12em] uppercase text-ink3">
           Recent
         </span>
         <button
@@ -513,7 +513,7 @@ export function Sidebar({
           onClick={onNewConversation}
           aria-label="New conversation"
           title="New conversation"
-          className="hover-reveal -my-1 flex cursor-pointer items-center rounded border-0 bg-transparent p-[3px] text-ink3 hover:bg-surface3 hover:text-ink"
+          className="hover-reveal -my-1 flex cursor-pointer items-center rounded border-0 bg-transparent p-[5px] text-ink3 hover:bg-surface3 hover:text-ink"
         >
           <NewChatIcon size={14} />
         </button>

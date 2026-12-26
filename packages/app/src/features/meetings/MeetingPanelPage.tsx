@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { meetings } from "@borg/client";
-import { Markdown, Meter, Pill, StatusDot } from "@borg/ui";
+import { Markdown, Meter, Pill, StatusDot, scrollFocus } from "@borg/ui";
 import { MEETING_PANEL_HASH } from "../../lib/chords";
 import { isMacPlatform } from "../../lib/keybinds";
 import { useNative } from "../../lib/platform";
@@ -123,7 +123,7 @@ export function MeetingPanelPage({ meetingId }: { meetingId: string }) {
         className={`flex items-center gap-2 border-b border-line2 py-3 ${HEADER_PAD} ${DRAG}`}
       >
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[14px] leading-[1.3] font-medium text-ink">{title}</div>
+          <h1 className="m-0 truncate text-[14px] leading-[1.3] font-medium text-ink">{title}</h1>
           {recording && (
             <div className="mt-1 flex items-center gap-1.5 text-[11.5px] leading-none text-ink2">
               <StatusDot tone="busy" />
@@ -153,7 +153,10 @@ export function MeetingPanelPage({ meetingId }: { meetingId: string }) {
           </Pill>
         )}
       </header>
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3">
+      <main
+        ref={scrollFocus}
+        className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
+      >
         {query.state === "error" && (
           <div className="text-[12.5px] text-alert">{query.error.message}</div>
         )}
@@ -181,6 +184,7 @@ export function MeetingPanelPage({ meetingId }: { meetingId: string }) {
         )}
         {state === "done" && query.state === "ready" && (
           <div className="text-[13px] leading-[1.55] text-ink">
+            <h2 className="sr-only">Notes</h2>
             <Markdown>{query.data.summaryMarkdown}</Markdown>
           </div>
         )}
@@ -192,7 +196,7 @@ export function MeetingPanelPage({ meetingId }: { meetingId: string }) {
             </span>
           </div>
         )}
-      </div>
+      </main>
       {finished && (
         <footer className="border-t border-line2 px-4 py-3">
           <Pill variant="primary" onClick={openInBorg}>

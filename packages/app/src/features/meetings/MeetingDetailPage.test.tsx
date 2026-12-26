@@ -301,6 +301,12 @@ describe("MeetingDetailPage", () => {
     expect(screen.queryByText(/conversation/)).toBeNull();
   });
 
+  it("leaves the page one top-level heading", async () => {
+    mount();
+    expect(await screen.findByRole("heading", { level: 2, name: "Weekly sync" })).toBeTruthy();
+    expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  });
+
   it("renames the meeting, keeping the notes typed so far", async () => {
     const { daemon } = mount();
     const box = await screen.findByPlaceholderText("Add your thoughts…");

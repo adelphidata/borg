@@ -339,7 +339,7 @@ export function HealthPage() {
                   ] as const
                 ).map(([name, value]) => (
                   <div key={name}>
-                    <div className="text-[9.5px] leading-none font-medium tracking-[0.16em] uppercase text-ink3">
+                    <div className="text-[11px] leading-none font-medium tracking-[0.12em] uppercase text-ink3">
                       {name}
                     </div>
                     <div className="mt-1.5 text-[15px] leading-none text-ink">{value}</div>

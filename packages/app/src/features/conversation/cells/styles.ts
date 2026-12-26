@@ -7,4 +7,4 @@
  * a reader notices immediately.
  */
 export const KICKER =
-  "text-[10px] leading-none font-medium tracking-[0.16em] uppercase text-ink3 mb-[13px]";
+  "text-[11px] leading-none font-medium tracking-[0.12em] uppercase text-ink3 mb-[13px]";

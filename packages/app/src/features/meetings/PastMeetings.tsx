@@ -52,7 +52,7 @@ export function PastMeetings({
     <div className="flex flex-col gap-7">
       {groupPast(list, now).map((group) => (
         <section key={group.label}>
-          <div className={`${SECTION_LABEL} px-3`}>{group.label}</div>
+          <h2 className={`${SECTION_LABEL} px-3`}>{group.label}</h2>
           <div className="flex flex-col">
             {group.meetings.map((m) => {
               const who = attendeeLine(m.attendees);

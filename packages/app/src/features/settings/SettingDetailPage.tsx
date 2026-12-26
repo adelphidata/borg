@@ -594,6 +594,7 @@ function NameDetail({ agent, user }: { agent: Entry; user: Entry | undefined }) 
             <div className={NAME_BOX}>
               <input
                 id={userId}
+                type="text"
                 className={NAME_INPUT}
                 value={userDraft}
                 placeholder="What should Borg call you?"

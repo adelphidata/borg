@@ -31,7 +31,7 @@ function EventRow({
           {range ? (
             <>
               {range.text}
-              {range.suffix && <span className="ml-1 text-[10px]">{range.suffix}</span>}
+              {range.suffix && <span className="ml-1 text-[11px]">{range.suffix}</span>}
             </>
           ) : (
             "All day"

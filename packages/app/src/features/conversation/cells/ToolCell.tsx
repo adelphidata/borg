@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { CodeBlock, StatusDot } from "@borg/ui";
+import { CodeBlock, StatusDot, scrollFocus } from "@borg/ui";
 import type { Cell } from "../useConversation";
 import { notRunLabel, toolOutcome, type ToolOutcome } from "./toolOutcome";
 
@@ -148,6 +148,7 @@ export function ToolCell({ cell }: { cell: Cell & { kind: "tool" } }) {
           )}
           {output !== "" && (
             <pre
+              ref={scrollFocus}
               className={`m-0 max-h-[300px] overflow-auto text-[11.5px] leading-[1.5] whitespace-pre-wrap select-text ${
                 outcome === "failed" ? "text-alert" : "text-ink2"
               }`}

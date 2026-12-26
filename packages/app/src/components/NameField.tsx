@@ -36,7 +36,10 @@ export function InlineNameField({
     <span className="inline-flex max-w-full items-center gap-1 align-baseline">
       {/* A hidden twin of the text sizes the input: one grid cell, both in it. */}
       <span className="inline-grid min-w-0">
-        <span aria-hidden className="invisible col-start-1 row-start-1 whitespace-pre">
+        <span
+          aria-hidden
+          className="invisible col-start-1 row-start-1 min-w-0 overflow-hidden whitespace-pre"
+        >
           {value || "Name"}
         </span>
         <input

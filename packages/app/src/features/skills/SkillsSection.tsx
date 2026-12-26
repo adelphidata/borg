@@ -89,7 +89,7 @@ function SkillRow({
         <div className="flex items-center gap-2">
           <span className="truncate text-[13.5px] leading-[1.35] text-ink">{skill.name}</span>
           {source && (
-            <span className="rounded-md border border-line2 px-1.5 py-0.5 text-[9.5px] leading-none tracking-[0.08em] uppercase text-ink3">
+            <span className="rounded-md border border-line2 px-1.5 py-0.5 text-[11px] leading-none tracking-[0.08em] uppercase text-ink3">
               {source}
             </span>
           )}

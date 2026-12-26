@@ -9,6 +9,7 @@
 export type { AppRoute, BannerAlert, NavUser, RecentItem, SidebarUpdate } from "./types";
 
 export { isImeKey, isSubmitEnter, type ComposableKeyEvent } from "./lib/imeKey";
+export { scrollFocus } from "./lib/scrollFocus";
 export { AlertBanner } from "./components/AlertBanner";
 export { BackLink } from "./components/BackLink";
 export { Badge } from "./components/Badge";
@@ -78,6 +79,7 @@ export {
   DETAIL_COL,
   SECTION_LABEL,
   SECTION_LABEL_TEXT,
+  WIDE_COL,
   SETTINGS_SCROLL_DESKTOP_PADDING,
   TEXT_FIELD,
   scrollCol,

@@ -160,7 +160,7 @@ function MeetingView({ id }: { id: string }) {
   const now = new Date(useTick(60_000, true));
 
   const summary = query.state === "ready" ? query.data.summary : undefined;
-  const title = summary?.title || "Meeting";
+  const title = summary?.title || "Untitled meeting";
 
   const rename = async (next: string) => {
     const ok = await draft.rename(next);

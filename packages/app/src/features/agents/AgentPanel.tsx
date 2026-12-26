@@ -98,7 +98,7 @@ function Gates({ gates }: { gates: adminPb.GoalGate[] }) {
   if (gates.length === 0) return null;
   return (
     <div className="mt-2.5 border-t border-line2 pt-2.5">
-      <div className={`${SECTION_LABEL_TEXT} mb-1.5`}>Gates</div>
+      <h3 className={`${SECTION_LABEL_TEXT} mb-1.5`}>Gates</h3>
       {gates.map((gate) => {
         const ran = gate.lastExitCodePresent;
         const passed = ran && Number(gate.lastExitCode) === 0;
@@ -109,7 +109,7 @@ function Gates({ gates }: { gates: adminPb.GoalGate[] }) {
               {gate.command}
             </span>
             {!passed && Number(gate.attempts) > 0 && (
-              <span className="flex-none text-[10.5px] leading-none text-alert">
+              <span className="flex-none text-[11px] leading-none text-alert">
                 ×{Number(gate.attempts)}
               </span>
             )}
@@ -129,7 +129,7 @@ function GoalCard({ goal, gates }: { goal: adminPb.GoalDetail; gates: adminPb.Go
   return (
     <div className="mb-3 rounded-[9px] border border-line2 bg-surface3 px-3 py-2.5">
       <div className="flex items-baseline gap-2">
-        <span className={SECTION_LABEL_TEXT}>Goal</span>
+        <h3 className={SECTION_LABEL_TEXT}>Goal</h3>
         <span className="flex-1 text-right text-[11px] leading-none text-ink3">{goal.status}</span>
       </div>
       <div className="mt-2 text-[12.5px] leading-[1.45] text-ink">{goal.objective}</div>
@@ -169,7 +169,7 @@ export function AgentPanel({
     <aside className="flex w-[280px] flex-none flex-col border-l border-line2 bg-surface2 px-3.5 pt-4 pb-3">
       <div className="mb-3 flex items-center gap-2">
         <AgentsIcon size={15} />
-        <span className={`${SECTION_LABEL_TEXT} flex-1`}>Activity</span>
+        <h2 className={`${SECTION_LABEL_TEXT} flex-1`}>Activity</h2>
         <button
           type="button"
           aria-label="Hide activity"

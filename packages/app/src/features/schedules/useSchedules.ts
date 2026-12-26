@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { admin as adminPb, BorgClient } from "@borg/client";
-import { plural } from "../../lib/format";
+import { formatClock, plural } from "../../lib/format";
 import { offerOpen, showNotice } from "../../lib/notice";
 import { useMutation, useQuery, type QueryResult } from "../../lib/useDaemon";
 
@@ -66,7 +66,11 @@ export function describeSchedule(type: string, expr: string): string {
     if (seconds % 60 === 0) return `every ${plural(seconds / 60, "minute")}`;
     return `every ${seconds}s`;
   }
-  if (type === "once") return expr === "" ? "once" : `once — ${expr}`;
+  if (type === "once") {
+    if (expr === "") return "once";
+    const at = Date.parse(expr);
+    return `once — ${Number.isNaN(at) ? expr : formatClock(at)}`;
+  }
   return describeCron(expr);
 }
 

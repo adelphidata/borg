@@ -151,7 +151,7 @@ export function SkillSetup({
 
   return (
     <section>
-      <div className={SECTION_LABEL}>Set up</div>
+      <h3 className={SECTION_LABEL}>Set up</h3>
       <div className="flex flex-col gap-2.5">
         {entry.needs.map((need) => {
           const key = `${need.kind}:${need.options.map((o) => o.name).join("|")}`;

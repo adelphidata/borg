@@ -320,7 +320,7 @@ export function ConversationPage() {
           aria-label="Toggle activity panel"
           aria-pressed={activityOpen}
           onClick={() => setActivityOpen((v) => !v)}
-          className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent ${
+          className={`flex h-7 w-7 flex-none cursor-pointer items-center justify-center rounded-md border-0 bg-transparent ${
             activityOpen ? "text-neon-ink" : "text-ink3 hover:text-ink"
           }`}
         >

@@ -13,6 +13,7 @@ import {
   Truncated,
   isSubmitEnter,
   scrollCol,
+  WIDE_COL,
   useIsMobile,
 } from "@borg/ui";
 import { DaemonState } from "../../components/DaemonState";
@@ -190,13 +191,13 @@ export function SessionsPage() {
 
   return (
     <PageChrome title="Conversations" mobileBrandHeader>
-      <div className={scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)}>
+      <div className={`${scrollCol(isMobile, SETTINGS_SCROLL_DESKTOP_PADDING)} ${WIDE_COL}`}>
         <div className="mb-4 flex items-center gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-field bg-surface2 px-3 py-2 focus-within:border-focus">
             <SearchIcon size={14} />
             <input
               ref={searchBox}
-              className="min-w-0 flex-1 border-0 bg-transparent text-[13px] text-ink outline-none select-text placeholder:text-ink3"
+              className="-my-1 min-h-7 min-w-0 flex-1 border-0 bg-transparent text-[13px] text-ink outline-none select-text placeholder:text-ink3"
               placeholder="Search conversations"
               aria-label="Search conversations"
               value={sessions.search}
@@ -231,7 +232,7 @@ export function SessionsPage() {
               )}
               {sessions.groups.map((group) => (
                 <div key={group.label} className="mb-5">
-                  <div className={`${SECTION_LABEL_TEXT} mb-1 px-3`}>{group.label}</div>
+                  <h2 className={`${SECTION_LABEL_TEXT} mb-1 px-3`}>{group.label}</h2>
                   {group.sessions.map((session) => (
                     <Row
                       key={session.id}
@@ -259,7 +260,7 @@ export function SessionsPage() {
                   type="button"
                   aria-expanded={showArchived}
                   onClick={toggleArchived}
-                  className={`${SECTION_LABEL_TEXT} mb-1 flex cursor-pointer items-center gap-1.5 border-0 bg-transparent px-3 hover:text-ink2`}
+                  className={`${SECTION_LABEL_TEXT} mb-1 flex min-h-6 cursor-pointer items-center gap-1.5 border-0 bg-transparent px-3 hover:text-ink2`}
                 >
                   {showArchived ? <ChevronDownIcon size={12} /> : <ChevronIcon size={12} />}
                   {searching && sessions.archived.length > 0

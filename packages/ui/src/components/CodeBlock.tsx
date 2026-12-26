@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { highlight, peekHighlight } from "../lib/highlight";
+import { scrollFocus } from "../lib/scrollFocus";
 import { CheckIcon, CopyIcon } from "./icons";
 
 /**
@@ -73,7 +74,10 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
           dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
-        <pre className="borg-code m-0 overflow-x-auto rounded-[10px] border border-line2 bg-surface3 p-3 text-[12px] leading-[1.55] text-ink2">
+        <pre
+          ref={scrollFocus}
+          className="borg-code m-0 overflow-x-auto rounded-[10px] border border-line2 bg-surface3 p-3 text-[12px] leading-[1.55] text-ink2"
+        >
           <code>{code}</code>
         </pre>
       )}

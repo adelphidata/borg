@@ -89,6 +89,8 @@ export function PlanPanel({ steps }: { steps: PlanStep[] }) {
         // Capped: a twenty-step plan would otherwise take the transcript's room.
         <ul
           ref={listRef}
+          tabIndex={0}
+          aria-label="Plan steps"
           className="relative m-0 max-h-[30vh] list-none overflow-y-auto px-3.5 pt-0 pb-3"
         >
           {steps.map((step) => (

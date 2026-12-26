@@ -198,7 +198,7 @@ export function FilterEditor({
       {folded > 0 && (
         <button
           type="button"
-          className={`${ROW_BUTTON} gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
+          className={`${ROW_BUTTON} min-h-6 gap-2 p-0 text-[12px] leading-none text-ink2 hover:text-ink`}
           onClick={() => {
             setMore(true);
             setReveal(fields.find((f) => !shown.includes(f)));
@@ -334,7 +334,7 @@ export function SigningSecretField({
   const [secret, setSecret] = useState("");
   return (
     <div className="flex flex-col gap-2">
-      <div className={SECTION_LABEL}>Signing secret</div>
+      <h3 className={SECTION_LABEL}>Signing secret</h3>
       <div className={HELP_LINE}>
         {saved
           ? `Saved. Borg checks every event against it. Paste a new one if ${provider} replaces it.`
@@ -415,11 +415,19 @@ export function Reachability({
   );
 }
 
-/** A small titled block inside a card or page. */
-export function Block({ label, children }: { label: string; children: ReactNode }) {
+/** A small titled block of a page; inside a page's own section, pass `h3`. */
+export function Block({
+  label,
+  heading: Heading = "h2",
+  children,
+}: {
+  label: string;
+  heading?: "h2" | "h3";
+  children: ReactNode;
+}) {
   return (
     <section>
-      <div className={SECTION_LABEL}>{label}</div>
+      <Heading className={SECTION_LABEL}>{label}</Heading>
       {children}
     </section>
   );
