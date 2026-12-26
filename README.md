@@ -21,7 +21,7 @@
 </p>
 <p></p>
 <p align="center">
-  <sub>macOS (Apple Silicon and Intel) · Windows 10+ (x64) · Linux (x64 and arm64 AppImage, x64 .deb)</sub><br><br>
+  <sub>macOS (Apple Silicon) · Windows 10+ (x64) · Linux (x64 AppImage)</sub><br><br>
   <a href="SECURITY.md">Security</a> · <a href="docs/">Docs</a> · <a href="docs/getting-started.md">Getting started</a> · <a href="CONTRIBUTING.md#development-setup">Build and run locally</a> · <a href="LICENSE">MIT license</a>
 </p>
 
@@ -169,7 +169,7 @@ borg
 
 <br>
 
-> A Mac with Apple silicon or Intel, a 64-bit PC with Windows 10 or newer, or a 64-bit Linux computer (x64 or arm64). On Linux, install `bubblewrap` from your package manager so tools can run sandboxed. macOS has everything built in.
+> A Mac with Apple silicon, a 64-bit PC with Windows 10 or newer, or a 64-bit x64 Linux computer. For an Intel Mac or ARM Linux, build from source. On Linux, install `bubblewrap` from your package manager so tools can run sandboxed. macOS has everything built in.
 
 </details>
 

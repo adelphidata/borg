@@ -10,6 +10,9 @@ name: Release
 #     workflow artifacts and publishes nothing.
 #   - `git push origin vX.Y.Z`: builds and publishes that tag.
 #
+# A release carries one build per operating system: Apple silicon, 64-bit
+# Windows and 64-bit Linux. `platforms: all` adds Intel Macs and ARM Linux.
+#
 # The committed versions (Cargo workspace + apps/desktop/package.json) must
 # equal the release version, so the binaries report the version they ship as.
 on:
@@ -30,6 +33,12 @@ on:
         default: publish
         type: choice
         options: [publish, draft, artifacts]
+      platforms:
+        description: "minimal = one build per OS, all = also Intel Mac and ARM Linux"
+        required: false
+        default: minimal
+        type: choice
+        options: [minimal, all]
       skip_ci_check:
         description: "Release even if CI has not passed on this commit"
         required: false
@@ -63,6 +72,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       mode: ${{ steps.meta.outputs.mode }}
+      targets: ${{ steps.targets.outputs.targets }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -106,6 +116,26 @@ jobs:
             echo "mode=$mode"
           } >> "$GITHUB_OUTPUT"
           echo "Releasing v$version from $(git rev-parse HEAD) (mode: $mode, prerelease: $prerelease)"
+      - name: Pick the platforms to build
+        id: targets
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'minimal' }}
+        run: |
+          # `extra` marks the second architecture of an operating system. Linux
+          # builds on the oldest supported Ubuntu, to keep the glibc floor low.
+          targets=$(jq -c --arg platforms "$PLATFORMS" \
+            'map(select($platforms == "all" or (.extra | not)))' <<'JSON'
+          [
+            {"os": "macos-15", "target": "aarch64-apple-darwin", "asset": "borg-darwin-arm64", "name": "macos-arm64"},
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "asset": "borg-linux-x86_64", "name": "linux-x64"},
+            {"os": "windows-latest", "target": "x86_64-pc-windows-msvc", "asset": "borg-windows-x86_64", "name": "windows-x64"},
+            {"os": "macos-15-intel", "target": "x86_64-apple-darwin", "asset": "borg-darwin-x86_64", "name": "macos-x64", "extra": true},
+            {"os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "asset": "borg-linux-arm64", "name": "linux-arm64", "extra": true}
+          ]
+          JSON
+          )
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          jq -r '.[].name' <<<"$targets"
       - name: Committed versions match the release
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -160,23 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset: borg-darwin-arm64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset: borg-darwin-x86_64
-          # The oldest supported Ubuntu keeps the glibc floor low.
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            asset: borg-linux-x86_64
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset: borg-linux-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: borg-windows-x86_64
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -255,22 +269,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            name: macos-arm64
-            cli: borg-darwin-arm64
-          - os: macos-15-intel
-            name: macos-x64
-            cli: borg-darwin-x86_64
-          - os: ubuntu-22.04
-            name: linux-x64
-            cli: borg-linux-x86_64
-          - os: ubuntu-22.04-arm
-            name: linux-arm64
-            cli: borg-linux-arm64
-          - os: windows-latest
-            name: windows-x64
-            cli: borg-windows-x86_64
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -280,16 +279,16 @@ jobs:
       - run: bun install --frozen-lockfile
       - uses: actions/download-artifact@v4
         with:
-          name: cli-${{ matrix.cli }}
+          name: cli-${{ matrix.asset }}
           path: cli
       - name: Stage borgd for the installer
         shell: bash
         run: |
           mkdir -p apps/desktop/resources/bin
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            7z e -y cli/${{ matrix.cli }}.zip borgd.exe -oapps/desktop/resources/bin
+            7z e -y cli/${{ matrix.asset }}.zip borgd.exe -oapps/desktop/resources/bin
           else
-            tar -xzf cli/${{ matrix.cli }}.tar.gz -C apps/desktop/resources/bin borgd
+            tar -xzf cli/${{ matrix.asset }}.tar.gz -C apps/desktop/resources/bin borgd
           fi
           ls -la apps/desktop/resources/bin
       - name: Package
@@ -315,23 +314,18 @@ jobs:
               args+=(-c.mac.identity=-)
             fi
           fi
-          # electron-builder's bundled .deb packer is x64-only.
-          if [[ "${{ matrix.name }}" == "linux-arm64" ]]; then
-            args+=(--linux AppImage)
-          fi
           bun run --cwd apps/desktop dist "${args[@]}"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
-          # Installers plus the blockmaps and latest*.yml feeds electron-updater
-          # reads; the unpacked per-platform scratch directories stay behind.
+          # Installers plus the latest*.yml feeds electron-updater reads. The
+          # mac zip is what it installs from; without the blockmaps it fetches a
+          # whole installer instead of a delta.
           path: |
             apps/desktop/release/*.dmg
             apps/desktop/release/*.zip
             apps/desktop/release/*.exe
             apps/desktop/release/*.AppImage
-            apps/desktop/release/*.deb
-            apps/desktop/release/*.blockmap
             apps/desktop/release/latest*.yml
           if-no-files-found: error
 
@@ -357,10 +351,12 @@ jobs:
           # one feed listing both, and picks the file whose name says arm64 on
           # Apple silicon. x64 goes last so the legacy top-level `path` points
           # at the build every Mac can run.
+          feeds=(artifacts/desktop-macos-arm64/latest-mac.yml)
+          if [[ -f artifacts/desktop-macos-x64/latest-mac.yml ]]; then
+            feeds+=(artifacts/desktop-macos-x64/latest-mac.yml)
+          fi
           # shellcheck disable=SC2016 # `$f` is a yq variable, not a shell one.
-          yq eval-all '. as $f ireduce ({}; . *+ $f)' \
-            artifacts/desktop-macos-arm64/latest-mac.yml \
-            artifacts/desktop-macos-x64/latest-mac.yml > dist/latest-mac.yml
+          yq eval-all '. as $f ireduce ({}; . *+ $f)' "${feeds[@]}" > dist/latest-mac.yml
           rm artifacts/desktop-macos-*/latest-mac.yml
           find artifacts -type f -exec mv -n {} dist/ \;
           cat dist/latest-mac.yml

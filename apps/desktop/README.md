@@ -14,7 +14,7 @@ Electron shell for Borg, packaged as the **Borg** desktop app (macOS, Windows, L
 | `electron/channels.ts` | Shared IPC channel names and wire types                          |
 | `src/main.tsx`         | Renderer entry — mounts `<BorgApp/>`                             |
 | `src/borg.d.ts`        | `Window.borg` typing                                             |
-| `electron-builder.yml` | Packaging config (dmg/zip, nsis, AppImage/deb)                   |
+| `electron-builder.yml` | Packaging config (dmg/zip, nsis, AppImage)                       |
 
 ## The IPC hop
 
