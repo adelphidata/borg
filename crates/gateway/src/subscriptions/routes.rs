@@ -29,7 +29,7 @@ use cortex::db::{Database, IngestLimits, InsertOutcome, NewSubscriptionEvent, Su
 use cortex::security::secrets_resolve::SecretRef;
 use cortex::subscriptions::filter::{EventView, Filter};
 use cortex::subscriptions::presets::{self, AuthScheme};
-use cortex::subscriptions::{cap_payload, ingest, status, wake, Source};
+use cortex::subscriptions::{ingest, status, stored_payload, wake, Source};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -373,7 +373,7 @@ async fn events_handler(
         .dedup_key
         .clone()
         .unwrap_or_else(|| hex::encode(Sha256::digest(&body)));
-    let (stored, truncated) = cap_payload(&payload, state.payload_max_bytes);
+    let (stored, truncated) = stored_payload(preset, &payload, state.payload_max_bytes);
     let event = NewSubscriptionEvent {
         subscription_id: &sub.id,
         kind: normalized.kind.as_deref(),

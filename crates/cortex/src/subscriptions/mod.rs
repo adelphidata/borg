@@ -237,6 +237,26 @@ pub fn cap_payload(payload: &serde_json::Value, max_bytes: usize) -> (String, bo
     }
 }
 
+/// The payload as a subscription keeps it: [`cap_payload`], after the
+/// source's own reduction when the whole of it does not fit. An Outlook mail
+/// is mostly markup and style rules, and the head of it that a plain cut
+/// keeps has none of the message in it. Returns the stored text and whether
+/// it is short of what arrived.
+pub fn stored_payload(
+    preset: &presets::Preset,
+    payload: &serde_json::Value,
+    max_bytes: usize,
+) -> (String, bool) {
+    let (whole, cut) = cap_payload(payload, max_bytes);
+    if !cut {
+        return (whole, false);
+    }
+    match preset.for_prompt(payload) {
+        Some(reduced) => (cap_payload(&reduced, max_bytes).0, true),
+        None => (whole, true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +292,42 @@ mod tests {
                 "{session} {tool} {args}"
             );
         }
+    }
+
+    /// Seen in review: a mail over the limit kept its style rules and lost
+    /// its message, in the list and in the run's prompt.
+    #[test]
+    fn a_payload_over_the_limit_is_stored_as_its_source_reads_it() {
+        let microsoft = presets::get("microsoft").unwrap();
+        let html = format!(
+            "<html><head><style>{}</style></head><body><p>Invoice 4471 is overdue</p></body></html>",
+            "p.MsoNormal{margin:0cm} ".repeat(4000)
+        );
+        let mail = json!({
+            "subject": "Invoice", "internetMessageId": "<1@x>",
+            "body": {"contentType": "html", "content": html},
+        });
+        let (stored, short) = stored_payload(microsoft, &mail, 64 * 1024);
+        assert!(short, "it is not all of what arrived");
+        let kept: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(kept["body"]["content"], "Invoice 4471 is overdue");
+        assert!(kept.get("_truncated").is_none());
+
+        // One that fits is kept as it arrived.
+        let small =
+            json!({"subject": "Hi", "body": {"contentType": "html", "content": "<p>Hi</p>"}});
+        assert_eq!(
+            stored_payload(microsoft, &small, 64 * 1024),
+            (small.to_string(), false)
+        );
+        // A source with no reading of its own, and a reduced payload that is
+        // still too long, are cut as before.
+        let custom = presets::get("custom").unwrap();
+        let big = json!({"blob": "x".repeat(4096)});
+        assert_eq!(stored_payload(custom, &big, 2048), cap_payload(&big, 2048));
+        let long_mail = json!({"subject": "Long", "body": "word ".repeat(4096)});
+        let (stored, short) = stored_payload(microsoft, &long_mail, 2048);
+        assert!(short && stored.len() <= 2048 && stored.contains("_truncated"));
     }
 
     #[test]

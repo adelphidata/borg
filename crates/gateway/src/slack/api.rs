@@ -733,7 +733,7 @@ impl SlackClient {
     /// `conversations.replies` narrowed to that timestamp. `None` when Slack
     /// does not return it. A message an app posted (an alert) often has no
     /// `text`, so its attachments stand in.
-    pub async fn fetch_message(&self, channel: &str, ts: &str) -> Result<Option<String>> {
+    pub async fn fetch_message(&self, channel: &str, ts: &str) -> Result<Option<FetchedMessage>> {
         let resp = self
             .client
             .get(format!("{}/conversations.replies", self.base_url))
@@ -768,7 +768,13 @@ impl SlackClient {
                 all.iter()
                     .find(|m| m.get("ts").and_then(|t| t.as_str()) == Some(ts))
             });
-        Ok(message.map(message_text).filter(|t| !t.is_empty()))
+        Ok(message.map(|m| FetchedMessage {
+            text: message_text(m),
+            thread_ts: m
+                .get("thread_ts")
+                .and_then(|t| t.as_str())
+                .map(str::to_string),
+        }))
     }
 
     /// List reactions on a message via `reactions.get`.
@@ -1111,6 +1117,16 @@ impl SlackClient {
 
         bail!("{method} failed ({}): {error_str}{hint}", status.as_u16());
     }
+}
+
+/// What [`SlackClient::fetch_message`] reads of a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedMessage {
+    /// Its words; empty when it has none.
+    pub text: String,
+    /// The thread it is in: the parent's timestamp, on the parent too. Not
+    /// set on a message outside any thread.
+    pub thread_ts: Option<String>,
 }
 
 /// A message's words: its `text`, or else what its legacy attachments say.

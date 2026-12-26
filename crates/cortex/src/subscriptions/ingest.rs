@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::filter::{EventView, Filter};
-use super::{cap_payload, is_subscription_session, presets, wake, EventOrigin, Source};
+use super::{is_subscription_session, presets, stored_payload, wake, EventOrigin, Source};
 use crate::config::SubscriptionsConfig;
 use crate::db::{Database, IngestLimits, InsertOutcome, NewSubscriptionEvent};
 
@@ -38,6 +38,31 @@ pub struct FanoutEvent<'a> {
     /// subscription's own session is never fanned out: that is the loop
     /// guard that stops a run from waking itself.
     pub born_in_session: Option<&'a str>,
+}
+
+/// Whether an active `provider` subscription would take the event if its
+/// text matched: every filter field but the phrase. Asked before the text is
+/// read, when reading it costs a call (the message a reaction is on).
+pub async fn wanted_before_its_text(db: &Database, ev: &FanoutEvent<'_>) -> Result<bool> {
+    let Some(preset) = presets::get(ev.provider) else {
+        return Ok(false);
+    };
+    let subs = db
+        .active_subscriptions_for_source(ev.source.as_str())
+        .await?;
+    let normalized = preset.normalize(&|_| None, ev.payload);
+    let view = EventView {
+        kind: normalized.kind.as_deref(),
+        summary: &normalized.summary,
+        text: None,
+        severity: preset.severity(ev.payload),
+        payload: ev.payload,
+    };
+    Ok(subs
+        .iter()
+        .filter(|sub| sub.provider == ev.provider)
+        .filter_map(|sub| Filter::parse(&sub.filter))
+        .any(|filter| filter.matches_but_for_phrase(&view)))
 }
 
 /// Store the event for every matching active subscription. Returns how many
@@ -69,7 +94,7 @@ pub async fn fan_out(
         severity: preset.severity(ev.payload),
         payload: ev.payload,
     };
-    let (stored, truncated) = cap_payload(ev.payload, cfg.payload_max_bytes);
+    let (stored, truncated) = stored_payload(preset, ev.payload, cfg.payload_max_bytes);
     let origin = ev.origin.and_then(|o| serde_json::to_string(o).ok());
     let now = chrono::Utc::now().timestamp();
 

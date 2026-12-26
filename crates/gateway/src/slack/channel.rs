@@ -47,15 +47,19 @@ impl SlackChannel {
 }
 
 impl SlackChannel {
-    /// Give a reaction the text of the message it is on, so a phrase filter
-    /// and the run can read what was reacted to. Best effort: without the
-    /// history scope the reaction still arrives, with no text.
-    async fn fill_reacted_text(&self, inbound: &mut crate::handler::InboundMessage) {
+    /// Give a reaction the text and the thread of the message it is on, from
+    /// Slack's history. A reply to a reaction on a thread reply belongs in
+    /// that thread, which only the message itself names. When the message
+    /// cannot be read the reaction goes on without them.
+    async fn fill_reacted_message(&self, inbound: &mut crate::handler::InboundMessage) {
         let (Some(channel), Some(ts)) = (&inbound.channel_id, &inbound.message_id) else {
             return;
         };
         match self.client.fetch_message(channel, ts).await {
-            Ok(Some(text)) => inbound.text = text,
+            Ok(Some(message)) => {
+                inbound.text = message.text;
+                inbound.thread_ts = message.thread_ts;
+            }
             Ok(None) => {}
             Err(e) => tracing::debug!("Slack: could not read the message a reaction is on: {e}"),
         }
@@ -116,8 +120,11 @@ impl NativeChannel for SlackChannel {
         // A reaction has no text to answer: it goes to subscriptions and
         // never starts a turn.
         if inbound.reaction.is_some() {
-            if cortex::subscriptions::wake::is_channel_tapped("slack") {
-                self.fill_reacted_text(&mut inbound).await;
+            // Slack's history is read only for a reaction a subscription
+            // can take: not for a sender the tap will refuse, and not when
+            // every subscription on Slack listens for messages only.
+            if crate::handler::reaction_wanted("slack", &inbound, &self.config).await {
+                self.fill_reacted_message(&mut inbound).await;
                 crate::handler::tap_subscriptions(
                     "slack",
                     &inbound,
@@ -980,7 +987,7 @@ mod tests {
                     "ok": true,
                     "messages": [
                         {"user": "U1", "text": "parent message", "ts": "2.0"},
-                        {"user": "U2", "text": "checkout fails for EU cards", "ts": "2.2"}
+                        {"user": "U2", "text": "checkout fails for EU cards", "ts": "2.2", "thread_ts": "2.0"}
                     ]
                 })))
                 .mount(&server)
@@ -1009,16 +1016,18 @@ mod tests {
             let channel = make_channel(&server.uri(), Some("UBOT"));
 
             let mut reply = reacted("2.2");
-            channel.fill_reacted_text(&mut reply).await;
+            channel.fill_reacted_message(&mut reply).await;
             assert_eq!(reply.text, "checkout fails for EU cards");
+            assert_eq!(reply.thread_ts.as_deref(), Some("2.0"));
 
             let mut alert = reacted("3.3");
-            channel.fill_reacted_text(&mut alert).await;
+            channel.fill_reacted_message(&mut alert).await;
             assert_eq!(alert.text, "[Triggered] CPU above 90% on web-3");
+            assert_eq!(alert.thread_ts, None);
 
             // Without the history scope the reaction still goes on, bare.
             let mut unread = reacted("4.4");
-            channel.fill_reacted_text(&mut unread).await;
+            channel.fill_reacted_message(&mut unread).await;
             assert!(unread.text.is_empty());
             assert_eq!(unread.reaction.as_deref(), Some("eyes"));
         }

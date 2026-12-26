@@ -100,6 +100,55 @@ pub fn on_channel_message(
     });
 }
 
+/// Whether an active subscription can take the reaction `inbound` once its
+/// text is known. The channel asks before it reads the message the reaction
+/// is on: that read is a call to the platform for every emoji anyone adds,
+/// so it is not made for a sender the tap refuses, nor when no filter asks
+/// for reactions.
+pub async fn reaction_wanted(channel: &str, inbound: &InboundMessage, config: &Config) -> bool {
+    if !wake::is_channel_tapped(channel) {
+        return false;
+    }
+    let config = under_live(config, wake::live_settings());
+    if !config.subscriptions.enabled {
+        return false;
+    }
+    let db = match Database::open_with_timeout(BUSY_TIMEOUT_MS).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(%channel, "subscription tap: open db: {e:#}");
+            return false;
+        }
+    };
+    reaction_wanted_in(&db, &config, channel, inbound).await
+}
+
+async fn reaction_wanted_in(
+    db: &Database,
+    config: &Config,
+    channel: &str,
+    inbound: &InboundMessage,
+) -> bool {
+    if !crate::handler::sender_may_enrich_with_db(db, config, channel, &inbound.sender_id).await {
+        return false;
+    }
+    let payload = channel_payload(None, false, inbound);
+    let ev = FanoutEvent {
+        source: Source::Channel,
+        provider: channel,
+        payload: &payload,
+        origin: None,
+        born_in_session: None,
+    };
+    match cortex::subscriptions::ingest::wanted_before_its_text(db, &ev).await {
+        Ok(wanted) => wanted,
+        Err(e) => {
+            tracing::warn!(%channel, "subscription tap: read subscriptions: {e:#}");
+            false
+        }
+    }
+}
+
 /// The thread a reply to `inbound` goes in. Slack threads hang off a
 /// message's timestamp, so a top-level message starts its own thread.
 /// Elsewhere a message id is not a thread (Telegram's `message_thread_id`
@@ -157,10 +206,13 @@ pub fn channel_payload(
     addressed_to_bot: bool,
     inbound: &InboundMessage,
 ) -> serde_json::Value {
-    let mentioned = addressed_to_bot
-        || bot_mention.is_some_and(|m| {
-            !m.is_empty() && inbound.text.to_lowercase().contains(&m.to_lowercase())
-        });
+    // A reaction carries the text of the message it is on, and a mention in
+    // that text addressed Borg then, not now.
+    let mentioned = inbound.reaction.is_none()
+        && (addressed_to_bot
+            || bot_mention.is_some_and(|m| {
+                !m.is_empty() && inbound.text.to_lowercase().contains(&m.to_lowercase())
+            }));
     let kind = if inbound.reaction.is_some() {
         "reaction"
     } else if mentioned {
@@ -317,6 +369,7 @@ mod tests {
             ("phrase", r#"{"phrase":"needs repro"}"#),
             ("mentions", r#"{"mention_only":true}"#),
             ("eyes", r#"{"reaction":"eyes"}"#),
+            ("any reaction", r#"{"kinds":["reaction"]}"#),
             ("from ana", r#"{"sender":"UANA"}"#),
         ] {
             let row = db
@@ -360,8 +413,16 @@ mod tests {
                     return 0;
                 };
                 if msg.reaction.is_some() {
+                    assert!(reaction_wanted_in(db, config, "slack", &msg).await);
                     // The channel fills this in from Slack's history.
-                    msg.text = "checkout fails for EU cards".to_string();
+                    msg.text = match msg.message_id.as_deref() {
+                        Some("200.2") => "<@UBORG> can you look at this",
+                        _ => "needs repro: checkout fails",
+                    }
+                    .to_string();
+                    if msg.message_id.as_deref() == Some("200.2") {
+                        msg.thread_ts = Some("200.0".to_string());
+                    }
                 }
                 let addressed = crate::handler::inbound_addressed_to_bot(&msg, Some("<@UBORG>"));
                 let payload = channel_payload(Some("<@UBORG>"), addressed, &msg);
@@ -406,24 +467,30 @@ mod tests {
         // A reaction on the first message.
         let reaction = json!({"type": "reaction_added", "user": "UBEN", "reaction": "eyes",
             "item": {"type": "message", "channel": "C0OPS", "ts": "100.1"}});
+        // Only the filters that ask for reactions take it: the message it is
+        // on has the phrase, is in the ops channel and is from ana, and each
+        // of those subscriptions already has that message.
         assert_eq!(
             deliver(envelope("Ev4", reaction.clone())).await,
-            3,
-            "all, ops channel, eyes"
+            2,
+            "eyes, any reaction"
         );
-        // The same emoji on the same message from someone else is a repeat
-        // for the subscriptions that have it, and new for the one that
-        // listens to that person only.
+        // The same emoji on the same message from someone else is a repeat.
         let mut second = reaction.clone();
         second["user"] = json!("UANA");
-        assert_eq!(deliver(envelope("Ev5", second)).await, 1, "from ana");
-        // Another emoji matches no reaction filter but is still an event.
-        let mut thumbs = reaction;
+        assert_eq!(deliver(envelope("Ev5", second)).await, 0);
+        // Another emoji is for the filter that takes every reaction.
+        let mut thumbs = reaction.clone();
         thumbs["reaction"] = json!("+1");
+        assert_eq!(deliver(envelope("Ev6", thumbs)).await, 1, "any reaction");
+        // A reaction on a message that mentioned Borg is not a mention.
+        let mut on_mention = reaction;
+        on_mention["item"]["channel"] = json!("C0DEV");
+        on_mention["item"]["ts"] = json!("200.2");
         assert_eq!(
-            deliver(envelope("Ev6", thumbs)).await,
+            deliver(envelope("Ev10", on_mention)).await,
             2,
-            "all, ops channel"
+            "eyes, any reaction"
         );
         // Borg's own message and its own reaction wake nothing.
         assert_eq!(
@@ -453,10 +520,12 @@ mod tests {
         };
         let all = events("all").await;
         let kinds: Vec<_> = all.iter().rev().filter_map(|e| e.kind.clone()).collect();
-        assert_eq!(kinds, ["message", "mention", "reaction", "reaction"]);
+        assert_eq!(kinds, ["message", "mention"]);
+        assert_eq!(events("any reaction").await.len(), 3);
         let eyes = events("eyes").await;
-        assert_eq!(eyes.len(), 1);
-        assert_eq!(eyes[0].summary, ":eyes: on: checkout fails for EU cards");
+        assert_eq!(eyes.len(), 2);
+        let eyes = [eyes[1].clone()];
+        assert_eq!(eyes[0].summary, ":eyes: on: needs repro: checkout fails");
         // A reply to the reaction goes in the thread of the message it is on.
         let origin: EventOrigin = serde_json::from_str(eyes[0].origin.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -464,6 +533,15 @@ mod tests {
             (Some("C0OPS"), Some("100.1"))
         );
         assert_eq!(origin.sender, "UBEN");
+        // On a thread reply, the thread is the reply's own, not a new one
+        // under the reply.
+        let in_thread = events("eyes").await.remove(0);
+        let origin: EventOrigin =
+            serde_json::from_str(in_thread.origin.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (origin.chat.as_deref(), origin.thread_id.as_deref()),
+            (Some("C0DEV"), Some("200.0"))
+        );
         let mentions = events("mentions").await;
         assert_eq!(mentions.len(), 1);
         assert_eq!(
@@ -478,8 +556,72 @@ mod tests {
             "a threaded message keeps its thread"
         );
         assert_eq!(events("phrase").await.len(), 1);
-        assert_eq!(events("from ana").await.len(), 2);
-        assert_eq!(events("ops channel").await.len(), 3);
+        assert_eq!(events("from ana").await.len(), 1);
+        assert_eq!(events("ops channel").await.len(), 1);
+    }
+
+    /// The message a reaction is on is read from the platform only when a
+    /// subscription can take the reaction.
+    #[tokio::test]
+    async fn a_reaction_is_wanted_only_by_a_filter_that_asks_for_reactions() {
+        let db = Database::test_db().await;
+        let mut config = Config::default();
+        config.gateway.dm_policy = DmPolicy::Open;
+        let subscribe = |filter: &'static str| {
+            let db = &db;
+            async move {
+                db.create_subscription(&NewSubscription {
+                    name: filter,
+                    source: "channel",
+                    provider: "slack",
+                    auth_scheme: "none",
+                    secret_ref: None,
+                    filter,
+                    instruction: "x",
+                    delivery_channel: None,
+                    delivery_target: None,
+                    status: "active",
+                    rate_limit_per_hour: 60,
+                    timeout_secs: 60,
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let reaction = |emoji: &str, channel: &str| InboundMessage {
+            sender_id: "UANA".into(),
+            text: String::new(),
+            channel_id: Some(channel.into()),
+            thread_id: None,
+            message_id: Some("100.1".into()),
+            thread_ts: None,
+            attachments: Vec::new(),
+            reaction: Some(emoji.into()),
+            metadata: serde_json::Value::Null,
+            peer_kind: None,
+        };
+        let wanted = |inbound: InboundMessage, config: Config| {
+            let db = &db;
+            async move { reaction_wanted_in(db, &config, "slack", &inbound).await }
+        };
+
+        // Filters written for messages: no reaction is read for them.
+        subscribe("{}").await;
+        subscribe(r#"{"phrase":"needs repro"}"#).await;
+        subscribe(r#"{"channel_id":"C0OPS"}"#).await;
+        assert!(!wanted(reaction("eyes", "C0OPS"), config.clone()).await);
+
+        // The phrase is not known yet, so it does not rule the reaction out;
+        // the channel and the emoji do.
+        subscribe(r#"{"reaction":"eyes","channel_id":"C0OPS","phrase":"needs repro"}"#).await;
+        assert!(wanted(reaction("eyes", "C0OPS"), config.clone()).await);
+        assert!(!wanted(reaction("eyes", "C0DEV"), config.clone()).await);
+        assert!(!wanted(reaction("+1", "C0OPS"), config.clone()).await);
+
+        // A sender the tap refuses costs no call either.
+        let mut pairing = config.clone();
+        pairing.gateway.dm_policy = DmPolicy::Pairing;
+        assert!(!wanted(reaction("eyes", "C0OPS"), pairing).await);
     }
 
     #[tokio::test]

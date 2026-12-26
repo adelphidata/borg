@@ -730,9 +730,114 @@ fn html_to_text(html: &str) -> String {
 }
 
 /// The readable text of an HTML message body (an email, a chat message): all
-/// of it, without markup, scripts and styles.
+/// of it, without markup, comments, scripts and styles. Outlook pads with
+/// non-breaking spaces; they come out as plain ones, as a phrase filter is
+/// typed.
+///
+/// One pass over the text, with no tree. The body comes from whoever sent
+/// the message, and a parser's time on deeply nested markup grows with the
+/// square of its size: minutes for a megabyte of `<div>`.
 pub(crate) fn html_body_text(html: &str) -> String {
-    extract_text(&Html::parse_document(html).root_element())
+    /// Elements whose content is not text, with the tag that ends each.
+    const SKIPPED: &[(&str, &str)] = &[
+        ("script", "</script"),
+        ("style", "</style"),
+        ("noscript", "</noscript"),
+    ];
+    // ASCII lowering keeps every byte offset: names are found in `lower`,
+    // text is taken from `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut at = 0;
+    while let Some(found) = html[at..].find('<') {
+        let open = at + found;
+        push_decoded(&mut out, &html[at..open]);
+        let rest = &lower[open..];
+        let named = |name: &str| {
+            rest[1..]
+                .strip_prefix(name)
+                .is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric()))
+        };
+        at = if rest.starts_with("<!--") {
+            rest.find("-->").map_or(html.len(), |end| open + end + 3)
+        } else if let Some((_, close)) = SKIPPED.iter().find(|(name, _)| named(name)) {
+            // Up to its closing tag, which the next round reads as a tag.
+            rest.find(close).map_or(html.len(), |end| open + end)
+        } else if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)) {
+            tag_end(rest).map_or(html.len(), |end| open + end + 1)
+        } else {
+            // "a < b": not a tag.
+            out.push('<');
+            open + 1
+        };
+        // Markup separates words: "<p>one</p><p>two</p>" is two words.
+        out.push(' ');
+    }
+    push_decoded(&mut out, &html[at..]);
+    collapse_whitespace(&out)
+}
+
+/// Where the tag that `tag` starts with ends: its first `>` outside a quoted
+/// attribute value.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, byte) in tag.bytes().enumerate() {
+        match (quote, byte) {
+            (None, b'>') => return Some(i),
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (Some(q), _) if q == byte => quote = None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Append `text` with its character references (`&amp;`, `&#39;`) decoded.
+/// One that is not known stays as written.
+fn push_decoded(out: &mut String, text: &str) {
+    // The longest reference read here is far shorter; a `;` further on
+    // belongs to something else.
+    const LONGEST: usize = 12;
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest
+            .bytes()
+            .take(LONGEST)
+            .position(|b| b == b';')
+            .and_then(|end| Some((character_reference(&rest[1..end])?, end)));
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+}
+
+fn character_reference(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        _ => {
+            let code = name.strip_prefix('#')?;
+            let number = match code.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => code.parse().ok()?,
+            };
+            char::from_u32(number)?
+        }
+    })
 }
 
 /// Extract text from an element, skipping script/style/noscript content.
@@ -774,6 +879,37 @@ fn collapse_whitespace(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_body_is_read_without_markup_comments_styles_and_scripts() {
+        let html = r#"<html><head><STYLE type="text/css">p{color:red}</STYLE>
+            <!--[if gte mso 9]><xml><o:x>hidden</o:x></xml><![endif]-->
+            <script>alert("</p>")</script></head>
+            <body><p class="a > b" title='it"s'>Invoice&nbsp;4471 is <b>over</b>due</p>
+            <div>Tom &amp; Ana&#39;s &#x41;&lt;tag&gt; 3 < 4 &unknown; &</div><br/>bye</body></html>"#;
+        assert_eq!(
+            html_body_text(html),
+            "Invoice 4471 is over due Tom & Ana's A<tag> 3 < 4 &unknown; & bye"
+        );
+        assert_eq!(html_body_text("plain words"), "plain words");
+        assert_eq!(html_body_text("é<b>ü</b>ß"), "é ü ß");
+        // Cut-off markup ends the text; it never panics or reads on.
+        assert_eq!(html_body_text("seen <style>p{}"), "seen");
+        assert_eq!(html_body_text("seen <!-- note"), "seen");
+        assert_eq!(html_body_text("seen <a href=\"x"), "seen");
+        assert_eq!(html_body_text("seen <"), "seen <");
+    }
+
+    /// A parser with a tree took minutes for this body; it is from whoever
+    /// sent the mail.
+    #[test]
+    fn a_deeply_nested_message_body_is_read_in_one_pass() {
+        let depth = 150_000;
+        let html = format!("{}needle{}", "<div>".repeat(depth), "</div>".repeat(depth));
+        let started = std::time::Instant::now();
+        assert_eq!(html_body_text(&html), "needle");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn html_to_text_basic() {

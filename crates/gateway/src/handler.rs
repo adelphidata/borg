@@ -1231,6 +1231,23 @@ async fn enforce_access_control_with_db(
     }
 }
 
+/// Whether a subscription can take the reaction `inbound`, asked before the
+/// call that reads the message it is on. Under the route a message from the
+/// same sender would get.
+pub(crate) async fn reaction_wanted(
+    channel_name: &str,
+    inbound: &InboundMessage,
+    config: &Config,
+) -> bool {
+    let route = crate::channel::routing::resolve_route(
+        config,
+        channel_name,
+        &inbound.sender_id,
+        inbound.peer_kind.as_deref(),
+    );
+    crate::subscriptions::tap::reaction_wanted(channel_name, inbound, &route.config).await
+}
+
 /// Copy `inbound` to subscriptions without starting a turn: for an event
 /// with nothing to answer, such as a reaction. The route's config and
 /// session key are the ones a message from the same sender would get.

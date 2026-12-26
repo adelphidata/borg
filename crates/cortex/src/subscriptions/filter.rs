@@ -97,8 +97,14 @@ impl Filter {
 
     /// Whether `event` passes every set field.
     pub fn matches(&self, event: &EventView<'_>) -> bool {
+        self.matches_but_for_phrase(event) && self.phrase_ok(event)
+    }
+
+    /// Whether `event` passes every set field other than the phrase: what
+    /// can be known before its text is read, for a source whose text costs a
+    /// call to get.
+    pub fn matches_but_for_phrase(&self, event: &EventView<'_>) -> bool {
         self.kind_ok(event.kind)
-            && self.phrase_ok(event)
             && self.channel_ok(event.payload)
             && self.severity_ok(event.severity)
             && self.github_ok(event.payload)
@@ -140,6 +146,14 @@ impl Filter {
     fn channel_ok(&self, payload: &Value) -> bool {
         let field = |name: &str| payload.get(name).and_then(Value::as_str);
         if self.mention_only && payload.get("mentioned").and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+        // A reaction is not a message. It carries the text of the message
+        // it is on, so a filter written for messages would take that
+        // message again for every emoji put on it. Only a filter that asks
+        // for reactions gets one.
+        let is_reaction = field("kind") == Some("reaction") && field("reaction").is_some();
+        if is_reaction && self.reaction.is_none() && !self.kinds.iter().any(|k| k == "reaction") {
             return false;
         }
         let same = |want: &Option<String>, name: &str| {

@@ -371,9 +371,13 @@ fn pagerduty_severity(v: &Value) -> Option<Severity> {
 /// arrives without `X-GitHub-Event`: the *Test* sample, or a relay that
 /// forwards the body only.
 fn github_event_of(v: &Value) -> Option<&'static str> {
-    let has = |key: &str| v.get(key).is_some();
+    // GitHub sends some keys as null: a deployment status carries an empty
+    // `workflow_run` and `check_run`.
+    let has = |key: &str| v.get(key).is_some_and(|x| !x.is_null());
     Some(match () {
         () if has("zen") && has("hook_id") => "ping",
+        () if has("deployment_status") => "deployment_status",
+        () if has("deployment") => "deployment",
         () if has("pull_request") && has("review") => "pull_request_review",
         () if has("pull_request") && has("comment") => "pull_request_review_comment",
         () if has("pull_request") => "pull_request",
@@ -597,11 +601,18 @@ fn github_text(v: &Value) -> Option<String> {
     )
 }
 
-/// Keys of a GitHub payload that only a program reads. `html_url` (the page)
-/// and a pull request's `diff_url` and `patch_url` are kept.
+/// Keys of a GitHub payload that only a program reads. Kept: `html_url` (the
+/// page), a pull request's `diff_url` and `patch_url`, and the links that
+/// are the point of their event (a commit status's `target_url`, a check
+/// run's `details_url`, a release asset's `browser_download_url`).
 fn github_noise_key(key: &str, value: &Value) -> bool {
     match key {
-        "html_url" | "diff_url" | "patch_url" => false,
+        "html_url"
+        | "diff_url"
+        | "patch_url"
+        | "target_url"
+        | "details_url"
+        | "browser_download_url" => false,
         "node_id" | "gravatar_id" => true,
         "url" => value
             .as_str()
@@ -764,7 +775,9 @@ fn microsoft_shape(v: &Value) -> Microsoft {
     }
     if has("messageType") || has("channelIdentity") || has("chatId") {
         Microsoft::Chat
-    } else if has("start") && has("end") {
+    // The calendar trigger's output for a deleted event is its id and what
+    // happened to it, nothing else.
+    } else if has("start") && has("end") || has("ActionType") || has("actionType") {
         Microsoft::Calendar
     } else if [
         "internetMessageId",
@@ -812,9 +825,7 @@ fn microsoft_body(v: &Value) -> Option<String> {
         .or_else(|| lookup(v, "isHtml").and_then(Value::as_bool));
     let html = declared.unwrap_or_else(|| raw.contains("</") || raw.contains("<br"));
     let text = if html {
-        // Outlook pads with non-breaking spaces; a phrase filter is typed
-        // with plain ones.
-        crate::web::html_body_text(&raw).replace('\u{a0}', " ")
+        crate::web::html_body_text(&raw)
     } else {
         raw
     };
@@ -1718,6 +1729,10 @@ mod tests {
         let mut cancelled = event;
         cancelled["isCancelled"] = json!(true);
         assert_eq!(read(cancelled).kind.as_deref(), Some("calendar.cancelled"));
+        // A deleted event arrives as its id and what happened to it.
+        let n = read(json!({"id": "EV1", "ActionType": "deleted"}));
+        assert_eq!(n.kind.as_deref(), Some("calendar.deleted"));
+        assert_eq!(n.summary, "Calendar deleted: (no title)");
         let graph_event = json!({"@odata.type": "#microsoft.graph.event", "id": "EV2", "subject": "Standup",
             "start": {"dateTime": "2027-01-06T09:00:00.0000000", "timeZone": "UTC"}});
         let n = read(graph_event);
@@ -1877,7 +1892,16 @@ mod tests {
                 "release.published",
             ),
             (json!({"ref": "refs/heads/main", "commits": []}), "push"),
-            (json!({"action": "started"}), "event.started"),
+            (
+                json!({"action": "created", "deployment_status": {}, "deployment": {},
+                       "workflow_run": null, "check_run": null}),
+                "deployment_status.created",
+            ),
+            (
+                json!({"action": "created", "deployment": {}, "workflow_run": null}),
+                "deployment.created",
+            ),
+            (json!({"action": "started", "issue": null}), "event.started"),
         ];
         for (payload, kind) in cases {
             assert_eq!(p.normalize(&|_| None, &payload).kind.as_deref(), Some(kind));
@@ -2018,6 +2042,13 @@ mod tests {
             })
         );
         assert!(cut.to_string().len() * 2 < payload.to_string().len());
+        // The link is what these events are about.
+        let links = json!({
+            "target_url": "https://ci.example.com/build/7",
+            "check_run": {"details_url": "https://ci.example.com/run/7"},
+            "release": {"assets": [{"browser_download_url": "https://github.com/octo/app/releases/download/v1/app.tgz"}]}
+        });
+        assert_eq!(p.for_prompt(&links), Some(links));
         for id in ["sentry", "stripe", "custom", "slack", "borg"] {
             assert!(
                 get(id).unwrap().for_prompt(&payload).is_none(),
