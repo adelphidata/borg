@@ -365,7 +365,70 @@ fn share_of(artifact_id: &str, version: i64, expires_in_days: i32) -> Request<Cr
         artifact_id: artifact_id.to_owned(),
         version,
         expires_in_days,
+        password: String::new(),
     })
+}
+
+/// A link made with a password keeps a hash of it, says that it has one,
+/// and gives the password back nowhere.
+#[tokio::test]
+async fn a_link_made_with_a_password_says_so_and_keeps_only_a_hash() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let sales = env.view("s1", "Sales", "{}").await;
+    let with = |password: &str| {
+        let mut request = share_of(&sales.id, 0, 7);
+        request.get_mut().password = password.to_owned();
+        request
+    };
+
+    let made = ArtifactsSvc
+        .create_share(with("open sesame"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(made.share.as_ref().unwrap().has_password);
+    assert!(!format!("{made:?}").contains("sesame"), "{made:?}");
+    let plain = ArtifactsSvc
+        .create_share(share_of(&sales.id, 0, 7))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!plain.share.unwrap().has_password);
+
+    let listed = ArtifactsSvc
+        .list_shares(id(&sales.id))
+        .await
+        .unwrap()
+        .into_inner()
+        .shares;
+    // The newest first: the plain link, then the one with a password.
+    assert_eq!(
+        listed
+            .iter()
+            .map(|link| link.has_password)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert!(!format!("{listed:?}").contains("sesame"));
+    let rows = env.db.list_artifact_shares(&sales.id).await.unwrap();
+    let stored = rows
+        .iter()
+        .find_map(|row| row.password_hash.clone())
+        .expect("a hash is kept");
+    assert!(!stored.contains("sesame"), "{stored}");
+    assert!(share::password_matches(&stored, "open sesame"));
+    assert!(!share::password_matches(&stored, "open"));
+
+    // A password longer than a link takes is refused, not cut.
+    let too_long = ArtifactsSvc
+        .create_share(with(&"a".repeat(share::MAX_PASSWORD_CHARS + 1)))
+        .await
+        .unwrap_err();
+    assert_eq!(too_long.code(), Code::InvalidArgument);
+    assert!(too_long.message().contains("128"), "{}", too_long.message());
 }
 
 /// A link is made on request, its address is given once, and it opens what

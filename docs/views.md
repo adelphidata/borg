@@ -299,6 +299,27 @@ who may open what there is the front's question. The apps show no link and no
 switch for one (`ShareReach.links_offered`). Saving as a file works, with the
 same checks before it.
 
+**A password.** The owner can give a link a password in the share dialog. It
+is a second thing to know, for a link that may be passed on further than the
+owner meant. The dialog shows it once, beside the link; Borg keeps only a
+stretched hash (`scrypt`, with its own salt), so it cannot be shown again.
+
+- `GET /a/<token>` on such a link answers a form of ours. It has no script,
+  loads nothing and does not name the view. To look at the form is not an
+  opening.
+- The form sends the password back to the same address (`POST`). The right
+  password gets the file, with the same headers as a link with no password.
+  Nothing is kept in the browser: no cookie, no session. A new visit asks
+  again; a reload offers to send the form again, as a browser does for any
+  form.
+- One link lets 10 wrong passwords be tried in 10 minutes, whatever number of
+  addresses they come from. After that it refuses the right one too, until
+  the time has passed. So whoever has the link gets at most 1,440 guesses a
+  day, and can keep the link shut to the others who have it. A password
+  that is a word is still weak: use a few words.
+- The count is kept in memory. A restart of the daemon starts it again.
+- "Save as a file" has no password: the file is the content.
+
 ### Known limits of a shared page
 
 - A page behind a link has what a page in the apps has, and the same gaps

@@ -176,6 +176,9 @@ message CreateShareRequest {
   int64 version = 2;
   // How many days the link lasts. 0: until it is taken back.
   int32 expires_in_days = 3;
+  // What whoever opens the link must type first. Empty: the link alone
+  // opens it. It is kept only as a hash and is never sent back.
+  string password = 4;
 }
 
 message Share {
@@ -194,6 +197,8 @@ message Share {
   // Whether it opens now: not taken back, not run out, and the version it
   // shows is still kept.
   bool live = 9;
+  // Whether the link asks for a password. The password itself is not kept.
+  bool has_password = 10;
 }
 
 message ShareCreated {

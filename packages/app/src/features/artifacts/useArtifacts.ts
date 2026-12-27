@@ -77,19 +77,33 @@ export interface NewShare {
   version: number;
   /** `0`: until it is taken back. */
   expiresInDays: number;
+  /** What whoever opens the link must type first. Empty: nothing. */
+  password: string;
 }
 
 /** A link as it was made: its address is given this once. */
 export interface MadeShare {
   id: string;
   url: string;
+  /** The password the link was made with, as it was sent. Empty: it has none. */
+  password: string;
+  /** A password was asked for and the daemon did not set one. */
+  passwordNotSet: boolean;
 }
 
 export function useCreateShare(onDone: () => void): Mutation<NewShare, MadeShare> {
   return useMutation(
     async (borg, vars: NewShare) => {
       const made = await borg.artifacts.createShare(vars);
-      return { id: made.share?.id ?? "", url: made.url };
+      // The daemon says whether the link asks for a password: a daemon older
+      // than the app knows no such field and makes a link with none.
+      const set = made.share?.hasPassword === true;
+      return {
+        id: made.share?.id ?? "",
+        url: made.url,
+        password: set ? vars.password : "",
+        passwordNotSet: vars.password !== "" && !set,
+      };
     },
     { onSuccess: onDone },
   );

@@ -94,6 +94,7 @@ fn to_share(row: &ArtifactShareRow, opens: bool) -> Share {
         last_opened_at: row.last_opened_at.unwrap_or(0),
         open_count: row.open_count,
         live: opens,
+        has_password: row.password_hash.is_some(),
     }
 }
 
@@ -314,6 +315,7 @@ impl Artifacts for ArtifactsSvc {
             expires_in_days: u32::try_from(req.expires_in_days)
                 .ok()
                 .filter(|days| *days > 0),
+            password: Some(req.password).filter(|password| !password.is_empty()),
         };
         let db = db().await?;
         let root = store::dir().map_err(|e| internal("find the artifacts", e))?;
@@ -325,7 +327,9 @@ impl Artifacts for ArtifactsSvc {
                 share::Refused::NoArtifact | share::Refused::NoVersion => {
                     TStatus::not_found(refused.to_string())
                 }
-                share::Refused::TooLong => TStatus::invalid_argument(refused.to_string()),
+                share::Refused::TooLong | share::Refused::PasswordTooLong => {
+                    TStatus::invalid_argument(refused.to_string())
+                }
                 share::Refused::TooMany => TStatus::resource_exhausted(refused.to_string()),
             })?;
         Ok(Response::new(ShareCreated {
