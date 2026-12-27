@@ -32,6 +32,7 @@ const MAX_PASSWORD = 128;
 export function shareLine(share: Share): string {
   const parts = [share.version > 0 ? `Version ${share.version}` : "Newest version"];
   if (share.hasPassword) parts.push("with a password");
+  if (share.allowRequests) parts.push("takes requests");
   parts.push(share.expiresAt > 0 ? `until ${day(share.expiresAt)}` : "no end");
   parts.push(
     share.openCount === 0
@@ -57,11 +58,14 @@ const primary =
  */
 export function ShareDialog({
   id,
+  kind,
   title,
   version,
   onClose,
 }: {
   id: string;
+  /** `view` or `page`. Only a view has a layout somebody can ask to change. */
+  kind: string;
   title: string;
   /** The version on screen, which a link shows unless it follows the newest. */
   version: number;
@@ -74,6 +78,7 @@ export function ShareDialog({
   const [days, setDays] = useState<number>();
   const [follow, setFollow] = useState(false);
   const [password, setPassword] = useState("");
+  const [requests, setRequests] = useState(false);
   const create = useCreateShare(() => shares.refetch());
   const revoke = useRevokeShare((taken) => {
     // The address of a link that was taken back opens nothing: do not offer it.
@@ -235,6 +240,16 @@ export function ShareDialog({
                   />
                   Show later versions too
                 </label>
+                {ready.requestsOffered && kind === "view" && (
+                  <label className="flex h-8 basis-full items-center gap-2 text-[12.5px] text-ink">
+                    <input
+                      type="checkbox"
+                      checked={requests}
+                      onChange={(e) => setRequests(e.target.checked)}
+                    />
+                    Let people ask for other layouts
+                  </label>
+                )}
                 <label className="flex basis-full flex-col gap-1 text-[12px] text-ink2">
                   Password (optional)
                   <input
@@ -258,6 +273,7 @@ export function ShareDialog({
                       version: follow ? 0 : version,
                       expiresInDays: picked,
                       password: password.trim(),
+                      allowRequests: requests && ready.requestsOffered && kind === "view",
                     })
                   }
                 >

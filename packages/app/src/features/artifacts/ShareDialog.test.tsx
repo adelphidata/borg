@@ -14,6 +14,8 @@ function reach(over: Partial<artifacts.ShareReach> = {}): artifacts.ShareReach {
     defaultExpiryDays: 7,
     canExport: true,
     maxExpiryDays: 365,
+    requestsOffered: false,
+    requestsPossible: false,
     ...over,
   };
 }
@@ -30,13 +32,14 @@ function share(over: Partial<artifacts.Share> = {}): artifacts.Share {
     openCount: 0,
     live: true,
     hasPassword: false,
+    allowRequests: false,
     ...over,
   };
 }
 
 const URL_MADE = "https://borg.example/a/abcdefgh";
 
-function mount(table: UnaryTable = {}) {
+function mount(table: UnaryTable = {}, kind = "view") {
   const daemon = fakeDaemon({
     GetShareReach: reach(),
     CheckShare: { findings: [] },
@@ -51,7 +54,7 @@ function mount(table: UnaryTable = {}) {
   });
   const onClose = vi.fn();
   const view = renderApp(
-    <ShareDialog id="viewaaaa" title="Q1 sales" version={2} onClose={onClose} />,
+    <ShareDialog id="viewaaaa" kind={kind} title="Q1 sales" version={2} onClose={onClose} />,
     { daemon },
   );
   return { ...view, daemon, onClose };
@@ -71,6 +74,7 @@ describe("shareLine", () => {
     [share({ version: 0, openCount: 1 }), "Newest version · no end · opened 1 time"],
     [share({ openCount: 4 }), "Version 2 · no end · opened 4 times"],
     [share({ hasPassword: true }), "Version 2 · with a password · no end · not opened yet"],
+    [share({ allowRequests: true }), "Version 2 · takes requests · no end · not opened yet"],
   ])("says what a link shows and how often it was opened", (row, line) => {
     expect(shareLine(row)).toBe(line);
   });
@@ -94,7 +98,7 @@ describe("ShareDialog", () => {
     const link = (await screen.findByLabelText("Link")) as HTMLInputElement;
     expect(link.value).toBe(URL_MADE);
     expect(asked(daemon, "CreateShare")).toEqual([
-      { artifactId: "viewaaaa", version: 2, expiresInDays: 7, password: "" },
+      { artifactId: "viewaaaa", version: 2, expiresInDays: 7, password: "", allowRequests: false },
     ]);
     // The address is given once: the form that made it is gone.
     expect(screen.queryByRole("button", { name: "Create link" })).toBeNull();
@@ -107,7 +111,7 @@ describe("ShareDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     await screen.findByLabelText("Link");
     expect(asked(daemon, "CreateShare")).toEqual([
-      { artifactId: "viewaaaa", version: 0, expiresInDays: 0, password: "" },
+      { artifactId: "viewaaaa", version: 0, expiresInDays: 0, password: "", allowRequests: false },
     ]);
   });
 
@@ -158,6 +162,33 @@ describe("ShareDialog", () => {
     await screen.findByLabelText("Link");
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(asked(daemon, "CreateShare")).toMatchObject([{ password: "" }]);
+  });
+
+  const REQUESTS = "Let people ask for other layouts";
+
+  it("makes a link that takes requests when the owner ticks it, and not before", async () => {
+    const { daemon } = mount({ GetShareReach: reach({ requestsOffered: true }) });
+    const box = (await screen.findByLabelText(REQUESTS)) as HTMLInputElement;
+    // A stranger asks nothing of this Borg unless its owner says so.
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await screen.findByLabelText("Link");
+    expect(asked(daemon, "CreateShare")).toMatchObject([{ allowRequests: true }]);
+  });
+
+  it("offers no requests where the daemon takes none, or for a page", async () => {
+    const off = mount();
+    await screen.findByRole("button", { name: "Create link" });
+    expect(screen.queryByLabelText(REQUESTS)).toBeNull();
+    off.unmount();
+
+    // A page has no layout to ask for.
+    const page = mount({ GetShareReach: reach({ requestsOffered: true }) }, "page");
+    fireEvent.click(await screen.findByRole("button", { name: "Create link" }));
+    await screen.findByLabelText("Link");
+    expect(screen.queryByLabelText(REQUESTS)).toBeNull();
+    expect(asked(page.daemon, "CreateShare")).toMatchObject([{ allowRequests: false }]);
   });
 
   it("offers a default the owner set that is not one of the usual spans", async () => {

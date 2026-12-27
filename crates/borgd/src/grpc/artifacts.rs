@@ -6,7 +6,7 @@
 //! and maps the result to the wire.
 
 use cortex::artifacts::share::{self, NewShare};
-use cortex::artifacts::{self, checks, store};
+use cortex::artifacts::{self, checks, requests, store};
 use cortex::config::Config;
 use cortex::db::{ArtifactRow, ArtifactShareRow, Database};
 use protocols::artifacts::artifacts_server::Artifacts;
@@ -74,6 +74,8 @@ pub fn share_reach(config: &Config, hosted: bool) -> ShareReach {
             .unwrap_or(i32::MAX),
         can_export: gateway::webui::viewer().is_some(),
         max_expiry_days: i32::try_from(share::MAX_EXPIRY_DAYS).unwrap_or(i32::MAX),
+        requests_offered: !hosted && requests::offered(config),
+        requests_possible: !hosted && cortex::decision::set_up(config),
     }
 }
 
@@ -95,6 +97,7 @@ fn to_share(row: &ArtifactShareRow, opens: bool) -> Share {
         open_count: row.open_count,
         live: opens,
         has_password: row.password_hash.is_some(),
+        allow_requests: row.allow_requests,
     }
 }
 
@@ -316,6 +319,7 @@ impl Artifacts for ArtifactsSvc {
                 .ok()
                 .filter(|days| *days > 0),
             password: Some(req.password).filter(|password| !password.is_empty()),
+            allow_requests: req.allow_requests,
         };
         let db = db().await?;
         let root = store::dir().map_err(|e| internal("find the artifacts", e))?;

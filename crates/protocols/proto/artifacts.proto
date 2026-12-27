@@ -156,6 +156,13 @@ message ShareReach {
   // Whether this Borg makes links at all. False on a hosted Borg, where no
   // setting turns them on: the apps then show no link and no switch for it.
   bool links_offered = 7;
+  // Whether a new link can be made to take requests: whoever opens it may
+  // ask, in a few words, for another layout of the view. It takes
+  // `artifacts.viewer_requests_enabled` and a decision model.
+  bool requests_offered = 8;
+  // Whether a decision model is set to answer such requests. False: the
+  // switch for them does nothing yet.
+  bool requests_possible = 9;
 }
 
 message ShareFinding {
@@ -179,6 +186,9 @@ message CreateShareRequest {
   // What whoever opens the link must type first. Empty: the link alone
   // opens it. It is kept only as a hash and is never sent back.
   string password = 4;
+  // Whether whoever opens the link may ask for another layout of the view.
+  // It means nothing for a page.
+  bool allow_requests = 5;
 }
 
 message Share {
@@ -199,6 +209,8 @@ message Share {
   bool live = 9;
   // Whether the link asks for a password. The password itself is not kept.
   bool has_password = 10;
+  // Whether the link was made to take requests.
+  bool allow_requests = 11;
 }
 
 message ShareCreated {

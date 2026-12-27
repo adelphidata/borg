@@ -119,6 +119,54 @@ describe("ViewsSettingsPage", () => {
       );
     });
 
+    const REQUESTS = "Let people I share with ask for other layouts";
+
+    it("keeps requests off, one step deeper, and turns them on with the daemon's own key", async () => {
+      const { daemon } = mount([], {
+        GetShareReach: { linksOffered: true, enabled: true, requestsPossible: true },
+      });
+      await toggle();
+      expect(screen.queryByRole("switch", { name: REQUESTS })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      const requests = screen.getByRole("switch", { name: REQUESTS });
+      expect(requests.getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(requests);
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([
+          { key: "artifacts.viewer_requests_enabled", value: "true" },
+        ]),
+      );
+    });
+
+    it("says what requests need when they are on and no decision model is set", async () => {
+      mount([entry("artifacts.viewer_requests_enabled", "true")], {
+        GetShareReach: { linksOffered: true, enabled: true, requestsPossible: false },
+      });
+      await toggle();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      expect(await screen.findByText("This needs a decision model.")).toBeTruthy();
+    });
+
+    it("says nothing of a decision model while requests are off, or when one is set", async () => {
+      const off = mount([], {
+        GetShareReach: { linksOffered: true, enabled: true, requestsPossible: false },
+      });
+      await toggle();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      await screen.findByRole("switch", { name: REQUESTS });
+      expect(screen.queryByText("This needs a decision model.")).toBeNull();
+      off.unmount();
+
+      mount([entry("artifacts.viewer_requests_enabled", "true")], {
+        GetShareReach: { linksOffered: true, enabled: true, requestsPossible: true },
+      });
+      await toggle();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      const requests = await screen.findByRole("switch", { name: REQUESTS });
+      expect(requests.getAttribute("aria-checked")).toBe("true");
+      expect(screen.queryByText("This needs a decision model.")).toBeNull();
+    });
+
     it("shows neither control on a hosted Borg, which makes no links", async () => {
       mount([], {
         GetShareReach: { linksOffered: false, enabled: false, canExport: true },
@@ -129,6 +177,7 @@ describe("ViewsSettingsPage", () => {
       );
       fireEvent.click(screen.getByRole("button", { name: /More options/ }));
       expect(screen.queryByLabelText("A new link lasts")).toBeNull();
+      expect(screen.queryByRole("switch", { name: REQUESTS })).toBeNull();
       // What is not about links stays.
       expect(screen.getByLabelText("Sites a page may use")).toBeTruthy();
     });

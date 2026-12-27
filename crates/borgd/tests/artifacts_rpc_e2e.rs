@@ -366,7 +366,72 @@ fn share_of(artifact_id: &str, version: i64, expires_in_days: i32) -> Request<Cr
         version,
         expires_in_days,
         password: String::new(),
+        allow_requests: false,
     })
+}
+
+/// A link is made to take requests only on request, and the reach says
+/// whether one can be: the owner's switch and a decision model, both.
+#[tokio::test]
+async fn a_link_takes_requests_when_asked_and_the_reach_says_when_it_can() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let sales = env.view("s1", "Sales", "{}").await;
+    let reach = || async {
+        let reach = ArtifactsSvc
+            .get_share_reach(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        (reach.requests_possible, reach.requests_offered)
+    };
+    assert_eq!(reach().await, (false, false));
+    env.db
+        .set_setting("artifacts.viewer_requests_enabled", "true")
+        .await
+        .unwrap();
+    // Switched on, with nothing to answer: not offered.
+    assert_eq!(reach().await, (false, false));
+    env.db
+        .set_setting("decision.provider", "custom")
+        .await
+        .unwrap();
+    env.db
+        .set_setting("decision.base_url", "http://127.0.0.1:9")
+        .await
+        .unwrap();
+    assert_eq!(reach().await, (true, true));
+    env.db
+        .set_setting("artifacts.viewer_requests_enabled", "false")
+        .await
+        .unwrap();
+    assert_eq!(reach().await, (true, false));
+
+    let mut asks = share_of(&sales.id, 0, 7);
+    asks.get_mut().allow_requests = true;
+    let made = ArtifactsSvc.create_share(asks).await.unwrap().into_inner();
+    assert!(made.share.unwrap().allow_requests);
+    let plain = ArtifactsSvc
+        .create_share(share_of(&sales.id, 0, 7))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!plain.share.unwrap().allow_requests);
+    let listed = ArtifactsSvc
+        .list_shares(id(&sales.id))
+        .await
+        .unwrap()
+        .into_inner()
+        .shares;
+    assert_eq!(
+        listed
+            .iter()
+            .map(|link| link.allow_requests)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
 }
 
 /// A link made with a password keeps a hash of it, says that it has one,

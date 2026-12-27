@@ -9,6 +9,12 @@
 //!   script and no word of what the link opens; the right password, sent
 //!   back to the same address, gets the artifact. Nothing is kept in the
 //!   browser, so the password is asked for each time.
+//! - `/a/<token>/plan` takes a few words from whoever opened a view and
+//!   answers another layout of the same data (`cortex::artifacts::requests`).
+//!   Only a link its owner made for that, on a Borg whose owner switched it
+//!   on, with a decision model set. The file such a link serves carries a
+//!   ticket, and the route wants it back: a request comes from a file this
+//!   Borg served, so a link with a password takes none before the password.
 //! - `/a/o/<id>` is the owner's own way to open an artifact in a browser
 //!   with no link made. It answers this machine only, and a request that
 //!   came through a proxy or a tunnel is not this machine. Not every proxy
@@ -32,12 +38,15 @@ use std::time::{Duration, Instant};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use cortex::artifacts::document::{self, Document, Viewer};
-use cortex::artifacts::{self, share, store, Kind};
+use cortex::artifacts::{self, requests, share, store, Kind};
 use cortex::config::Config;
 use cortex::db::Database;
+use hmac::{Hmac, KeyInit, Mac};
+use rand::RngExt;
+use sha2::Sha256;
 use tokio::sync::Mutex;
 
 use crate::resilience::rate_limit::SlidingWindowLimiter;
@@ -64,6 +73,75 @@ const TOO_MANY_TRIES: &str = "Too many wrong passwords. Try again in 10 minutes.
 /// here. It has no script to run and nothing to load.
 const FORM_POLICY: &str =
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// The requests one link takes in [`REQUESTS_WINDOW`], whoever sends them.
+/// Each can cost the owner one call to the decision model.
+const REQUESTS_PER_WINDOW: u32 = 20;
+const REQUESTS_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The most a request may send: the words (`requests::MAX_REQUEST_CHARS`,
+/// each at most six bytes as JSON writes it) and the ticket.
+const MAX_REQUEST_BYTES: usize = 2048;
+/// The requests this Borg takes in a day, over all links: the most a day
+/// of strangers can cost its owner in calls to the decision model.
+const REQUESTS_PER_DAY: u32 = 500;
+/// How long a ticket lasts. A view left open overnight asks to be opened
+/// again.
+const TICKET_SECS: i64 = 12 * 60 * 60;
+
+/// Tickets: proof that a request comes from a file this Borg served for
+/// that link, of that version. A ticket is the time it ends and a keyed
+/// hash over the link, the version and that time. A layout is planned over
+/// the version the link shows now, so a file of an older one must be opened
+/// again: its viewer holds other data. The key lives as long as the process, so nothing is
+/// stored and a restart ends every ticket.
+struct Tickets {
+    key: [u8; 32],
+}
+
+impl Tickets {
+    fn new() -> Self {
+        let mut key = [0u8; 32];
+        rand::rng().fill(&mut key);
+        Self { key }
+    }
+
+    fn signed(&self, link: &str, version: i64, ends: i64) -> Option<Hmac<Sha256>> {
+        let mut mac = match Hmac::<Sha256>::new_from_slice(&self.key) {
+            Ok(mac) => mac,
+            Err(e) => {
+                tracing::warn!("share link: ticket key refused: {e}");
+                return None;
+            }
+        };
+        mac.update(format!("{link}\n{version}\n{ends}").as_bytes());
+        Some(mac)
+    }
+
+    /// A ticket for `version` behind `link`, made at `now`.
+    fn mint(&self, link: &str, version: i64, now: i64) -> Option<String> {
+        let ends = now + TICKET_SECS;
+        let mac = self.signed(link, version, ends)?;
+        Some(format!(
+            "{ends}.{}",
+            hex::encode(mac.finalize().into_bytes())
+        ))
+    }
+
+    /// Whether `ticket` was made here for `version` behind `link` and has
+    /// not ended at `now`.
+    fn holds(&self, link: &str, version: i64, ticket: &str, now: i64) -> bool {
+        let Some((ends, hash)) = ticket.split_once('.') else {
+            return false;
+        };
+        let (Ok(ends), Ok(hash)) = (ends.parse::<i64>(), hex::decode(hash)) else {
+            return false;
+        };
+        ends > now
+            && self
+                .signed(link, version, ends)
+                .is_some_and(|mac| mac.verify_slice(&hash).is_ok())
+    }
+}
 
 /// The passwords tried on each link, by the id of the link.
 #[derive(Default)]
@@ -134,6 +212,11 @@ struct Served {
     viewer: ViewerSource,
     limiter: Arc<Mutex<SlidingWindowLimiter>>,
     tries: Arc<std::sync::Mutex<Tries>>,
+    tickets: Arc<Tickets>,
+    /// The requests each link took, by the id of the link.
+    requests: Arc<Mutex<SlidingWindowLimiter>>,
+    /// The requests all links took today, under one key.
+    requests_today: Arc<Mutex<SlidingWindowLimiter>>,
 }
 
 impl Served {
@@ -160,9 +243,20 @@ pub fn router(db_open: DbOpener) -> Router {
 }
 
 fn router_at(db_open: DbOpener, root: Option<PathBuf>, viewer: ViewerSource) -> Router {
+    router_with(db_open, root, viewer, REQUESTS_PER_DAY)
+}
+
+/// The routes, with `requests_a_day` for [`REQUESTS_PER_DAY`].
+fn router_with(
+    db_open: DbOpener,
+    root: Option<PathBuf>,
+    viewer: ViewerSource,
+    requests_a_day: u32,
+) -> Router {
     Router::new()
         .route("/a/o/{id}", get(owner))
         .route("/a/{token}", get(shared).post(unlock))
+        .route("/a/{token}/plan", post(plan))
         .with_state(Served {
             db_open,
             root,
@@ -172,6 +266,15 @@ fn router_at(db_open: DbOpener, root: Option<PathBuf>, viewer: ViewerSource) -> 
                 Duration::from_secs(60),
             ))),
             tries: Arc::default(),
+            tickets: Arc::new(Tickets::new()),
+            requests: Arc::new(Mutex::new(SlidingWindowLimiter::new(
+                REQUESTS_PER_WINDOW,
+                REQUESTS_WINDOW,
+            ))),
+            requests_today: Arc::new(Mutex::new(SlidingWindowLimiter::new(
+                requests_a_day,
+                Duration::from_secs(24 * 60 * 60),
+            ))),
         })
 }
 
@@ -198,6 +301,26 @@ fn file(
         title,
         content,
         hosts,
+    ))
+}
+
+/// A view behind a link that takes requests, with the `ticket` its viewer
+/// sends back with each one.
+fn file_that_asks(
+    viewer: ViewerSource,
+    title: &str,
+    content: &str,
+    ticket: &str,
+) -> Option<Document> {
+    let (script, style) = viewer()?;
+    Some(document::view_that_takes_requests(
+        Viewer {
+            script: &script,
+            style: &style,
+        },
+        title,
+        content,
+        ticket,
     ))
 }
 
@@ -448,13 +571,24 @@ async fn shown(state: &Served, held: Held) -> Response {
         tracing::warn!(artifact = %opened.artifact.id, "share link: content is not text");
         return nothing_here();
     };
-    let Some(made) = file(
-        state.viewer,
-        opened.kind,
-        &opened.title,
-        &content,
-        &config.artifacts.page_allowed_hosts,
-    ) else {
+    // A link made to take requests serves a file that can ask, when the
+    // view is one a request can be answered for. With no ticket to give, it
+    // serves the plain file: the view is still shown.
+    let ticket = (requests::taken_by(&config, &opened.share, opened.kind)
+        && requests::plannable(&content))
+    .then(|| state.tickets.mint(&opened.share.id, opened.version, now))
+    .flatten();
+    let made = match &ticket {
+        Some(ticket) => file_that_asks(state.viewer, &opened.title, &content, ticket),
+        None => file(
+            state.viewer,
+            opened.kind,
+            &opened.title,
+            &content,
+            &config.artifacts.page_allowed_hosts,
+        ),
+    };
+    let Some(made) = made else {
         tracing::warn!("share link: this build carries no viewer; run the web build");
         return not_ready();
     };
@@ -522,6 +656,126 @@ async fn unlock(
         Err(e) => {
             tracing::warn!("share link: check password: {e}");
             not_ready()
+        }
+    }
+}
+
+/// What the viewer sends to ask for another layout.
+#[derive(serde::Deserialize)]
+struct Asked {
+    /// What the person wants to see, in their words.
+    request: String,
+    /// The ticket the file came with.
+    ticket: String,
+}
+
+/// An answer of the request route. The viewer that reads it is a file with
+/// no origin, so to the browser it asks from another site: the answer says
+/// any site may read it. It holds nothing the link does not give, and the
+/// link and a ticket were asked for first.
+fn said(status: StatusCode, body: serde_json::Value) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn not_planned(status: StatusCode, why: &str) -> Response {
+    said(status, serde_json::json!({ "error": why }))
+}
+
+const NOT_NOW: &str = "This cannot be planned right now. Try again later.";
+
+/// Another layout of the view behind a link, for the words somebody typed.
+async fn plan(
+    State(state): State<Served>,
+    Path(token): Path<String>,
+    request: Request,
+) -> Response {
+    let peer = peer_of(&request);
+    let (parts, body) = request.into_parts();
+    let held = match held(&state, &token, peer, &parts.headers).await {
+        Ok(held) => held,
+        // The same answers a look at the link gets, in the form the viewer
+        // reads.
+        Err(answer) => {
+            return match answer.status() {
+                StatusCode::NOT_FOUND => {
+                    not_planned(StatusCode::NOT_FOUND, "This link opens nothing now.")
+                }
+                StatusCode::TOO_MANY_REQUESTS => not_planned(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many requests. Try again in a minute.",
+                ),
+                status => not_planned(status, NOT_NOW),
+            }
+        }
+    };
+    let link = held.opened.share.id.clone();
+    let asked = match axum::body::to_bytes(body, MAX_REQUEST_BYTES).await {
+        Ok(sent) => serde_json::from_slice::<Asked>(&sent).ok(),
+        Err(e) => {
+            tracing::warn!(share = %link, "share link: read request: {e}");
+            None
+        }
+    };
+    let Some(asked) = asked else {
+        return not_planned(StatusCode::BAD_REQUEST, "That request could not be read.");
+    };
+    // The ticket comes first, and every live link gives the same answer to
+    // a request with none: whoever has a link and not the file it serves
+    // (a link with a password, before the password) learns nothing of what
+    // the link is. A ticket is for one version: the file of another holds
+    // other data than the layout would be over.
+    if !state
+        .tickets
+        .holds(&link, held.opened.version, &asked.ticket, held.now)
+    {
+        return not_planned(StatusCode::FORBIDDEN, "Open the link again, then ask.");
+    }
+    // The owner may have switched requests off since the file was served.
+    if !requests::taken_by(&held.config, &held.opened.share, held.opened.kind) {
+        return not_planned(StatusCode::NOT_FOUND, "This link takes no requests.");
+    }
+    if !state.requests.lock().await.check(&link) {
+        return not_planned(
+            StatusCode::TOO_MANY_REQUESTS,
+            "This link has had many requests. Try again in a few minutes.",
+        );
+    }
+    if !state.requests_today.lock().await.check("all") {
+        return not_planned(
+            StatusCode::TOO_MANY_REQUESTS,
+            "This Borg has had many requests today. Try again tomorrow.",
+        );
+    }
+    let Ok(content) = String::from_utf8(held.opened.content) else {
+        tracing::warn!(artifact = %held.opened.artifact.id, "share link: content is not text");
+        return not_planned(StatusCode::NOT_FOUND, "This link opens nothing now.");
+    };
+    match requests::replan(&held.db, &held.config, &content, &asked.request).await {
+        Ok(layout) => said(
+            StatusCode::OK,
+            serde_json::json!({ "widgets": layout.widgets, "filters": layout.filters }),
+        ),
+        Err(refused) => {
+            let status = match &refused {
+                requests::Refused::Empty | requests::Refused::TooLong => StatusCode::BAD_REQUEST,
+                requests::Refused::NothingToPlan => StatusCode::UNPROCESSABLE_ENTITY,
+                requests::Refused::NoAnswer(why) => {
+                    // The reason is the owner's to read, not a stranger's.
+                    tracing::warn!(share = %link, "share link: no layout for a request: {why}");
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            };
+            not_planned(status, &refused.to_string())
         }
     }
 }
@@ -629,6 +883,10 @@ mod tests {
         }
 
         async fn with(viewer: ViewerSource) -> Self {
+            Self::with_requests_a_day(viewer, REQUESTS_PER_DAY).await
+        }
+
+        async fn with_requests_a_day(viewer: ViewerSource, requests_a_day: u32) -> Self {
             let home = tempfile::tempdir().unwrap();
             let path = home.path().join("test.db");
             let opener: DbOpener = Arc::new(move || {
@@ -637,7 +895,12 @@ mod tests {
             });
             let db = (opener)().await.unwrap();
             let root = tempfile::tempdir().unwrap();
-            let app = router_at(opener, Some(root.path().to_path_buf()), viewer);
+            let app = router_with(
+                opener,
+                Some(root.path().to_path_buf()),
+                viewer,
+                requests_a_day,
+            );
             Self {
                 app,
                 db,
@@ -1318,5 +1581,547 @@ mod tests {
             bench.post(&format!("/a/o/{id}"), HERE, "").await.status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
+    }
+
+    // ── requests ────────────────────────────────────────────────────────────
+
+    /// A stored view with numbers to plan: sales by region and channel.
+    fn sales_view() -> String {
+        let datasets = serde_json::from_value(serde_json::json!({ "sales": {
+            "columns": [
+                { "id": "region", "label": "Region", "type": "text" },
+                { "id": "channel", "label": "Channel", "type": "text" },
+                { "id": "revenue", "label": "Revenue", "type": "number" },
+                { "id": "units", "label": "Units", "type": "number" },
+            ],
+            "rows": [
+                ["East", "Online", 1200, 3], ["West", "Retail", 800, 2],
+                ["North", "Online", 650, 2], ["East", "Retail", 400, 1],
+            ],
+        } }))
+        .unwrap();
+        serde_json::to_string(&artifacts::spec::ViewSpec::tables_of(datasets)).unwrap()
+    }
+
+    /// A stand-in for a decision model, on this machine. It wants the
+    /// column the request names: every question about a column whose name
+    /// is in the request gets a yes, every other a no.
+    async fn decision_model() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(|sent: &wiremock::Request| {
+                let sent: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+                let request = sent["state"]["request"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut answers = serde_json::Map::new();
+                for (name, question) in sent["questions"].as_object().unwrap() {
+                    let text = question["instructions"].to_string();
+                    let named = request
+                        .split_whitespace()
+                        .any(|word| text.contains(&format!("`{word}`")));
+                    let answer = match question["type"].as_str().unwrap() {
+                        "noul" => serde_json::json!({
+                            "type": "noul", "noul": if named { 0.95 } else { 0.02 }
+                        }),
+                        "score" => {
+                            let top = question["criteria"].as_array().unwrap().len() - 1;
+                            serde_json::json!({
+                                "type": "score",
+                                "score": if named { top as f64 } else { 0.0 },
+                                "confidence": 0.9,
+                                "probabilities": {},
+                            })
+                        }
+                        _ => {
+                            let first = question["criteria"]
+                                .as_object()
+                                .unwrap()
+                                .keys()
+                                .next()
+                                .unwrap()
+                                .clone();
+                            serde_json::json!({
+                                "type": "choice", "choice": first, "confidence": 0.0,
+                                "probabilities": {},
+                            })
+                        }
+                    };
+                    answers.insert(name.clone(), answer);
+                }
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "stand-in-1",
+                    "answers": answers,
+                    "usage": { "input_tokens": 100, "output_tokens": 2 },
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    impl Bench {
+        async fn set(&self, key: &str, value: &str) {
+            self.db.set_setting(key, value).await.unwrap();
+        }
+
+        /// The owner switched requests on and named a decision model.
+        async fn with_requests_on(&self, model: &wiremock::MockServer) {
+            self.set("artifacts.viewer_requests_enabled", "true").await;
+            self.set("decision.provider", "custom").await;
+            self.set("decision.base_url", &model.uri()).await;
+        }
+
+        async fn link_that_asks(&self, id: &str) -> share::Made {
+            self.link(
+                id,
+                NewShare {
+                    allow_requests: true,
+                    ..NewShare::default()
+                },
+            )
+            .await
+        }
+
+        /// The ticket of the file a link serves, if it carries one.
+        async fn ticket_of(&self, response: Response) -> Option<String> {
+            let html = text(response).await;
+            let open = "<script type=\"application/json\" id=\"borg-artifact\">";
+            let start = html.find(open)? + open.len();
+            let end = html[start..].find("</script>")?;
+            let data: serde_json::Value = serde_json::from_str(&html[start..start + end]).ok()?;
+            data["requests"]["ticket"].as_str().map(str::to_owned)
+        }
+
+        /// The ticket of the file `made` serves this machine now.
+        async fn fresh_ticket(&self, made: &share::Made) -> String {
+            let file = self.get(&format!("/a/{}", made.token), HERE, &[]).await;
+            self.ticket_of(file)
+                .await
+                .expect("the file carries a ticket")
+        }
+
+        /// A request as the viewer sends it: JSON, as plain text.
+        async fn ask(&self, token: &str, ticket: &str, request: &str) -> Response {
+            let body = serde_json::json!({ "request": request, "ticket": ticket }).to_string();
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/a/{token}/plan"))
+                .header("host", "127.0.0.1:7842")
+                .header("content-type", "text/plain;charset=UTF-8")
+                .header("origin", "null")
+                .extension(ConnectInfo(SocketAddr::from((FAR, 40000))))
+                .body(Body::from(body))
+                .unwrap();
+            self.app.clone().oneshot(request).await.unwrap()
+        }
+
+        /// The view gets another version, with `content`.
+        async fn next_version(&self, id: &str, content: &str) {
+            let row = self.db.get_artifact(id).await.unwrap().unwrap();
+            artifacts::add_version(
+                &self.db,
+                self.root.path(),
+                &row,
+                "Sales",
+                content.as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn json(response: Response) -> serde_json::Value {
+        serde_json::from_str(&text(response).await).unwrap()
+    }
+
+    /// The charts of a layout as "y by x".
+    fn charts(layout: &serde_json::Value) -> Vec<String> {
+        layout["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|widget| widget["type"] == "chart")
+            .map(|widget| {
+                format!(
+                    "{} by {}",
+                    widget["y"]["column"].as_str().unwrap_or_default(),
+                    widget["x"].as_str().unwrap_or_default()
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_link_made_for_it_answers_a_request_with_a_layout_and_saves_nothing() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let made = bench.link_that_asks(&id).await;
+
+        // The file may send to where it came from, and carries a ticket.
+        let file = bench.get(&format!("/a/{}", made.token), FAR, &[]).await;
+        let policy = header_of(&file, "content-security-policy");
+        assert!(policy.contains("; connect-src 'self'; "), "{policy}");
+        let ticket = bench
+            .ticket_of(file)
+            .await
+            .expect("the file carries a ticket");
+
+        let answer = bench.ask(&made.token, &ticket, "units by channel").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        // The viewer has no origin: the answer must say it may be read.
+        assert_eq!(header_of(&answer, "access-control-allow-origin"), "*");
+        assert_eq!(header_of(&answer, "cache-control"), "private, no-store");
+        let layout = json(answer).await;
+        assert_eq!(charts(&layout), ["units by channel"]);
+        // Other words, another layout.
+        let other = json(bench.ask(&made.token, &ticket, "revenue by region").await).await;
+        assert_eq!(charts(&other), ["revenue by region"]);
+        // A layout, and none of the data it is over.
+        assert!(layout.get("datasets").is_none() && !layout.to_string().contains("1200"));
+
+        // Nothing was saved, and a request is not an opening.
+        let versions = bench.db.list_artifact_versions(&id).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(bench.openings(&id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_link_takes_no_request_unless_the_owner_the_link_and_a_model_say_so() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let asks = bench.link_that_asks(&id).await;
+        let plain = bench.link(&id, NewShare::default()).await;
+        let page = bench.artifact(Kind::Page, "<h1>a page</h1>").await;
+        let page_link = bench.link_that_asks(&page).await;
+        // The owner never switched it on: the file is the plain file.
+        let file = bench.get(&format!("/a/{}", asks.token), FAR, &[]).await;
+        assert!(!header_of(&file, "content-security-policy").contains("connect-src"));
+        assert_eq!(bench.ticket_of(file).await, None);
+
+        // Switched on, with no decision model to answer.
+        bench.set("artifacts.viewer_requests_enabled", "true").await;
+        let file = bench.get(&format!("/a/{}", asks.token), FAR, &[]).await;
+        assert_eq!(bench.ticket_of(file).await, None);
+
+        // With both: the link made for it asks; the other link and the page
+        // do not.
+        bench.with_requests_on(&model).await;
+        let ticket = bench.fresh_ticket(&asks).await;
+        for (made, what) in [(&plain, "a link not made for it"), (&page_link, "a page")] {
+            let file = bench.get(&format!("/a/{}", made.token), FAR, &[]).await;
+            assert!(
+                !header_of(&file, "content-security-policy").contains("connect-src 'self'"),
+                "{what}"
+            );
+            assert_eq!(bench.ticket_of(file).await, None, "{what}");
+        }
+
+        // A view the model cannot be asked about (too many columns) gets
+        // the plain file too: every request would fail.
+        let columns: Vec<serde_json::Value> = (0..41)
+            .map(|n| serde_json::json!({ "id": format!("c{n}"), "label": format!("C{n}"), "type": "number" }))
+            .collect();
+        let datasets = serde_json::from_value(
+            serde_json::json!({ "wide": { "columns": columns, "rows": [] } }),
+        )
+        .unwrap();
+        let wide = serde_json::to_string(&artifacts::spec::ViewSpec::tables_of(datasets)).unwrap();
+        let wide = bench.artifact(Kind::View, &wide).await;
+        let wide_link = bench.link_that_asks(&wide).await;
+        let file = bench
+            .get(&format!("/a/{}", wide_link.token), FAR, &[])
+            .await;
+        assert_eq!(bench.ticket_of(file).await, None);
+
+        // The owner switches requests off: a file served before, with its
+        // good ticket, asks in vain.
+        bench
+            .set("artifacts.viewer_requests_enabled", "false")
+            .await;
+        let refused = bench.ask(&asks.token, &ticket, "units").await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json(refused).await["error"], "This link takes no requests.");
+        // The decision model was never asked for any of these.
+        assert!(model.received_requests().await.unwrap().is_empty());
+
+        // A link that opens nothing answers that, in the viewer's form.
+        let dead = bench.ask(&"a".repeat(64), "0.00", "units").await;
+        assert_eq!(dead.status(), StatusCode::NOT_FOUND);
+        assert_eq!(header_of(&dead, "access-control-allow-origin"), "*");
+        assert_eq!(json(dead).await["error"], "This link opens nothing now.");
+    }
+
+    #[tokio::test]
+    async fn every_live_link_says_the_same_to_a_request_with_no_good_ticket() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let page = bench.artifact(Kind::Page, "<h1>a page</h1>").await;
+        // Whoever has a link and not the file it serves must not learn what
+        // the link is: made for requests or not, a view or a page, with a
+        // password or with none.
+        let links = [
+            bench.link_that_asks(&id).await,
+            bench.link(&id, NewShare::default()).await,
+            bench.link_that_asks(&page).await,
+            bench
+                .link(
+                    &id,
+                    NewShare {
+                        password: Some("right".to_owned()),
+                        allow_requests: true,
+                        ..NewShare::default()
+                    },
+                )
+                .await,
+            bench.link_with_password(&id, "right").await,
+        ];
+        let mut answers = Vec::new();
+        for made in &links {
+            let refused = bench.ask(&made.token, "0.00", "units by channel").await;
+            answers.push((refused.status(), text(refused).await));
+        }
+        assert_eq!(answers[0].0, StatusCode::FORBIDDEN);
+        assert!(
+            answers.iter().all(|answer| answer == &answers[0]),
+            "{answers:?}"
+        );
+        assert!(model.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_ticket_is_for_one_version_and_dies_with_its_link() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        // A link that follows the view, open in somebody's browser.
+        let made = bench.link_that_asks(&id).await;
+        let ticket = bench.fresh_ticket(&made).await;
+        assert_eq!(
+            bench
+                .ask(&made.token, &ticket, "units by channel")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // The view changes. The open file holds the old data, and a layout
+        // would be over the new: it is told to open the link again.
+        bench.next_version(&id, &sales_view()).await;
+        let stale = bench.ask(&made.token, &ticket, "units by channel").await;
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        assert_eq!(json(stale).await["error"], "Open the link again, then ask.");
+        let fresh = bench.fresh_ticket(&made).await;
+        assert_eq!(
+            bench
+                .ask(&made.token, &fresh, "units by channel")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        // The owner takes the link back: its ticket opens nothing.
+        let row = &bench.db.list_artifact_shares(&id).await.unwrap()[0];
+        bench
+            .db
+            .revoke_artifact_share(&row.id, chrono::Utc::now().timestamp())
+            .await
+            .unwrap();
+        let gone = bench.ask(&made.token, &fresh, "units by channel").await;
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn all_links_together_take_so_many_requests_a_day() {
+        let bench = Bench::with_requests_a_day(viewer, 3).await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let one = bench.link_that_asks(&id).await;
+        let two = bench.link_that_asks(&id).await;
+        let (first, second) = (
+            bench.fresh_ticket(&one).await,
+            bench.fresh_ticket(&two).await,
+        );
+        for (made, ticket) in [(&one, &first), (&two, &second), (&one, &first)] {
+            assert_eq!(
+                bench
+                    .ask(&made.token, ticket, "units by channel")
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        // The day's count is this Borg's, not a link's.
+        let over = bench.ask(&two.token, &second, "units by channel").await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            json(over).await["error"],
+            "This Borg has had many requests today. Try again tomorrow."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_needs_the_ticket_of_a_file_served_for_that_link() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let made = bench.link_that_asks(&id).await;
+        let other = bench.link_that_asks(&id).await;
+        let other_ticket = bench
+            .ticket_of(bench.get(&format!("/a/{}", other.token), FAR, &[]).await)
+            .await
+            .unwrap();
+        let ticket = bench
+            .ticket_of(bench.get(&format!("/a/{}", made.token), FAR, &[]).await)
+            .await
+            .unwrap();
+        let (ends, hash) = ticket.split_once('.').unwrap();
+        let later = format!("{}.{hash}", ends.parse::<i64>().unwrap() + 3600);
+
+        for (bad, why) in [
+            (String::new(), "none"),
+            ("not a ticket".to_owned(), "no ticket at all"),
+            (other_ticket, "another link's"),
+            (later, "its end moved"),
+            (format!("{ends}.{}", "0".repeat(64)), "a made-up hash"),
+        ] {
+            let refused = bench.ask(&made.token, &bad, "units by channel").await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{why}");
+            assert_eq!(
+                json(refused).await["error"],
+                "Open the link again, then ask."
+            );
+        }
+        assert!(model.received_requests().await.unwrap().is_empty());
+
+        // What is not a request at all is refused before the ticket is read.
+        for body in [
+            "",
+            "units by channel",
+            r#"{"request":"units"}"#,
+            &"x".repeat(4000),
+        ] {
+            let refused = bench
+                .post(&format!("/a/{}/plan", made.token), FAR, body)
+                .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{body:.20}");
+        }
+        // Words that are none, or too many, with a good ticket.
+        for words in ["   ", &"a".repeat(requests::MAX_REQUEST_CHARS + 1)] {
+            let refused = bench.ask(&made.token, &ticket, words).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            bench
+                .ask(&made.token, &ticket, "units by channel")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_with_a_password_takes_a_request_only_after_the_password() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let made = bench
+            .link(
+                &id,
+                NewShare {
+                    password: Some("right".to_owned()),
+                    allow_requests: true,
+                    ..NewShare::default()
+                },
+            )
+            .await;
+        let uri = format!("/a/{}", made.token);
+
+        // The form carries no ticket, and the route gives no layout (which
+        // would name the columns) to whoever has only the link.
+        assert_eq!(bench.ticket_of(bench.get(&uri, FAR, &[]).await).await, None);
+        let refused = bench.ask(&made.token, "", "units by channel").await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(!text(refused).await.contains("channel"));
+        assert!(model.received_requests().await.unwrap().is_empty());
+
+        let file = bench.post(&uri, FAR, "password=right").await;
+        let ticket = bench
+            .ticket_of(file)
+            .await
+            .expect("the file carries a ticket");
+        let answer = bench.ask(&made.token, &ticket, "units by channel").await;
+        assert_eq!(charts(&json(answer).await), ["units by channel"]);
+    }
+
+    #[tokio::test]
+    async fn a_link_takes_so_many_requests_and_a_model_that_fails_says_no_more_than_that() {
+        let bench = Bench::new().await;
+        let model = decision_model().await;
+        bench.with_requests_on(&model).await;
+        let id = bench.artifact(Kind::View, &sales_view()).await;
+        let made = bench.link_that_asks(&id).await;
+        let other = bench.link_that_asks(&id).await;
+        let ticket = bench.fresh_ticket(&made).await;
+        let other_ticket = bench.fresh_ticket(&other).await;
+
+        // The count is the link's, whatever address asks. (Plans are kept for
+        // the whole process, so these are words no other test asks.)
+        for nth in 0..REQUESTS_PER_WINDOW {
+            let body = serde_json::json!({ "request": "units by channel over and over", "ticket": ticket });
+            let peer = [198, 51, 100, nth as u8];
+            let answer = bench
+                .post(&format!("/a/{}/plan", made.token), peer, &body.to_string())
+                .await;
+            assert_eq!(answer.status(), StatusCode::OK, "request {nth}");
+        }
+        let over = bench
+            .ask(&made.token, &ticket, "units by channel over and over")
+            .await;
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        // The same words over the same data were asked of the model once.
+        assert_eq!(model.received_requests().await.unwrap().len(), 1);
+
+        // The decision model goes away (nothing listens at this address):
+        // the other link says it cannot plan, and not why.
+        bench.set("decision.base_url", "http://127.0.0.1:9").await;
+        let failed = bench
+            .ask(
+                &other.token,
+                &other_ticket,
+                "revenue by region with the model gone",
+            )
+            .await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json(failed).await,
+            serde_json::json!({ "error": "This cannot be planned right now. Try again later." })
+        );
+    }
+
+    #[test]
+    fn a_ticket_holds_for_its_link_and_version_until_its_time_and_for_no_other_key() {
+        let tickets = Tickets::new();
+        let ticket = tickets.mint("link-a", 2, 1_000).unwrap();
+        assert!(tickets.holds("link-a", 2, &ticket, 1_000));
+        assert!(tickets.holds("link-a", 2, &ticket, 1_000 + TICKET_SECS - 1));
+        assert!(!tickets.holds("link-a", 2, &ticket, 1_000 + TICKET_SECS));
+        assert!(!tickets.holds("link-b", 2, &ticket, 1_000));
+        assert!(!tickets.holds("link-a", 3, &ticket, 1_000));
+        // Another process has another key: a restart ends every ticket.
+        assert!(!Tickets::new().holds("link-a", 2, &ticket, 1_000));
+        for bad in ["", ".", "1.", ".00", "x.00", "9999999999.zz"] {
+            assert!(!tickets.holds("link-a", 2, bad, 1_000), "{bad}");
+        }
     }
 }
