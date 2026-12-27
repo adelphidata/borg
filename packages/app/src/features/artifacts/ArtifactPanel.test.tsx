@@ -97,6 +97,26 @@ describe("ArtifactPanel", () => {
     expect(screen.getByTestId("path").textContent).toBe("/views/viewaaaa?v=1");
   });
 
+  it("shares the version on screen, and not the one the conversation opened", async () => {
+    const { daemon } = mount({
+      GetShareReach: { enabled: true, public: true, canExport: false, defaultExpiryDays: 7 },
+      CheckShare: { findings: [] },
+      ListShares: { shares: [] },
+    });
+    fireEvent.change(await screen.findByLabelText("Version"), { target: { value: "1" } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    expect(await screen.findByRole("dialog", { name: "Share Draft" })).toBeTruthy();
+    await waitFor(() =>
+      expect(daemon.calls.find((c) => c.method === "CheckShare")?.request).toEqual({
+        id: "viewaaaa",
+        version: 1,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("closes from its own button", async () => {
     const { onClose } = mount();
     fireEvent.click(screen.getByRole("button", { name: "Close view" }));

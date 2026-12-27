@@ -40,7 +40,7 @@ pub mod web_search_cache;
 #[cfg(all(test, feature = "phase9-tests-disabled"))]
 mod tests;
 
-pub use artifacts::{ArtifactRow, ArtifactVersionRow};
+pub use artifacts::{ArtifactRow, ArtifactShareRow, ArtifactVersionRow, NewArtifactShare};
 pub use audit_chain::{compute_row_hash, AuditChainOutcome, AuditChainRow, GENESIS_PREV_HASH};
 pub use audit_writer::{audit_events, install_global_audit, try_emit_global, AuditWriter};
 pub use device_pairing::{hash_pairing_code, ConsumeOutcome};

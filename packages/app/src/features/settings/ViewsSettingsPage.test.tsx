@@ -76,6 +76,73 @@ describe("ViewsSettingsPage", () => {
     await waitFor(() => expect(writes(daemon)).toEqual([{ key: "artifacts.enabled", value }]));
   });
 
+  describe("sharing by link", () => {
+    const sharing = () => screen.findByRole("switch", { name: "Let me share views by link" });
+
+    it("is on until it is turned off, and turns off with the daemon's own key", async () => {
+      const { daemon } = mount([]);
+      expect((await sharing()).getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(await sharing());
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([{ key: "artifacts.sharing_enabled", value: "false" }]),
+      );
+    });
+
+    it("turns back on", async () => {
+      const { daemon } = mount([entry("artifacts.sharing_enabled", "false")]);
+      expect((await sharing()).getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(await sharing());
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([{ key: "artifacts.sharing_enabled", value: "true" }]),
+      );
+    });
+
+    it("keeps how long a new link lasts one step deeper, and saves the pick", async () => {
+      const { daemon } = mount([]);
+      await toggle();
+      expect(screen.queryByLabelText("A new link lasts")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      const lasts = screen.getByLabelText("A new link lasts") as HTMLSelectElement;
+      // What the daemon does when it was never told.
+      expect(lasts.value).toBe("7");
+      expect([...lasts.options].map((o) => o.textContent)).toEqual([
+        "1 day",
+        "7 days",
+        "30 days",
+        "Until I take it back",
+      ]);
+      fireEvent.change(lasts, { target: { value: "0" } });
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([
+          { key: "artifacts.share_default_expiry_days", value: "0" },
+        ]),
+      );
+    });
+
+    it("shows neither control on a hosted Borg, which makes no links", async () => {
+      mount([], {
+        GetShareReach: { linksOffered: false, enabled: false, canExport: true },
+      });
+      await toggle();
+      await waitFor(() =>
+        expect(screen.queryByRole("switch", { name: "Let me share views by link" })).toBeNull(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      expect(screen.queryByLabelText("A new link lasts")).toBeNull();
+      // What is not about links stays.
+      expect(screen.getByLabelText("Sites a page may use")).toBeTruthy();
+    });
+
+    it("shows a number of days set elsewhere that is not one of its own", async () => {
+      mount([entry("artifacts.share_default_expiry_days", "90")]);
+      await toggle();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      const lasts = screen.getByLabelText("A new link lasts") as HTMLSelectElement;
+      expect(lasts.value).toBe("90");
+      expect(lasts.selectedOptions[0]?.textContent).toBe("90 days");
+    });
+  });
+
   it("keeps the sites a page may use one step deeper, and saves what is typed", async () => {
     const { daemon } = mount([entry("artifacts.page_allowed_hosts", "cdn.example.com")]);
     await toggle();

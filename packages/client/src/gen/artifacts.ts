@@ -128,6 +128,99 @@ export interface DecisionCatalog {
   problem: string;
 }
 
+export interface ShareReach {
+  /**
+   * Whether links can be made now: `links_offered`, and
+   * `artifacts.sharing_enabled` is on.
+   */
+  enabled: boolean;
+  /**
+   * Whether someone on another machine can open a link. False: links start
+   * at this machine's own address.
+   */
+  public: boolean;
+  /** Where links start, with no slash at its end. */
+  baseUrl: string;
+  /**
+   * How many days a new link lasts unless the owner picks otherwise. 0: it
+   * lasts until it is taken back.
+   */
+  defaultExpiryDays: number;
+  /** Whether this Borg can write an artifact as a file (`ExportArtifact`). */
+  canExport: boolean;
+  /** The longest a link may be made to last, in days. */
+  maxExpiryDays: number;
+  /**
+   * Whether this Borg makes links at all. False on a hosted Borg, where no
+   * setting turns them on: the apps then show no link and no switch for it.
+   */
+  linksOffered: boolean;
+}
+
+export interface ShareFinding {
+  /** `secret`, `loads`, `blocked`, `credentials`, `personal`, `confidential`. */
+  kind: string;
+  /** The warning, in words for the owner. */
+  text: string;
+}
+
+export interface ShareChecks {
+  findings: ShareFinding[];
+}
+
+export interface CreateShareRequest {
+  artifactId: string;
+  /**
+   * The version the link shows and keeps showing. 0: the link follows the
+   * artifact and shows its newest version, whatever it becomes.
+   */
+  version: number;
+  /** How many days the link lasts. 0: until it is taken back. */
+  expiresInDays: number;
+}
+
+export interface Share {
+  id: string;
+  artifactId: string;
+  /** 0: follows the newest version. */
+  version: number;
+  createdAt: number;
+  /** 0: no end. */
+  expiresAt: number;
+  /** 0: not taken back. */
+  revokedAt: number;
+  /** 0: never opened. */
+  lastOpenedAt: number;
+  openCount: number;
+  /**
+   * Whether it opens now: not taken back, not run out, and the version it
+   * shows is still kept.
+   */
+  live: boolean;
+}
+
+export interface ShareCreated {
+  share?:
+    | Share
+    | undefined;
+  /** The link. It holds the token, which is stored nowhere: show it now. */
+  url: string;
+}
+
+export interface ShareList {
+  shares: Share[];
+}
+
+export interface ShareId {
+  id: string;
+}
+
+export interface ArtifactExport {
+  /** A name for the file, from the artifact's title. */
+  fileName: string;
+  html: string;
+}
+
 function createBaseEmpty(): Empty {
   return {};
 }
@@ -1366,6 +1459,1003 @@ export const DecisionCatalog: MessageFns<DecisionCatalog> = {
   },
 };
 
+function createBaseShareReach(): ShareReach {
+  return {
+    enabled: false,
+    public: false,
+    baseUrl: "",
+    defaultExpiryDays: 0,
+    canExport: false,
+    maxExpiryDays: 0,
+    linksOffered: false,
+  };
+}
+
+export const ShareReach: MessageFns<ShareReach> = {
+  encode(message: ShareReach, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.enabled !== false) {
+      writer.uint32(8).bool(message.enabled);
+    }
+    if (message.public !== false) {
+      writer.uint32(16).bool(message.public);
+    }
+    if (message.baseUrl !== "") {
+      writer.uint32(26).string(message.baseUrl);
+    }
+    if (message.defaultExpiryDays !== 0) {
+      writer.uint32(32).int32(message.defaultExpiryDays);
+    }
+    if (message.canExport !== false) {
+      writer.uint32(40).bool(message.canExport);
+    }
+    if (message.maxExpiryDays !== 0) {
+      writer.uint32(48).int32(message.maxExpiryDays);
+    }
+    if (message.linksOffered !== false) {
+      writer.uint32(56).bool(message.linksOffered);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareReach {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareReach();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.enabled = reader.bool();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.public = reader.bool();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.baseUrl = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.defaultExpiryDays = reader.int32();
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.canExport = reader.bool();
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.maxExpiryDays = reader.int32();
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.linksOffered = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareReach {
+    return {
+      enabled: isSet(object.enabled) ? globalThis.Boolean(object.enabled) : false,
+      public: isSet(object.public) ? globalThis.Boolean(object.public) : false,
+      baseUrl: isSet(object.baseUrl)
+        ? globalThis.String(object.baseUrl)
+        : isSet(object.base_url)
+        ? globalThis.String(object.base_url)
+        : "",
+      defaultExpiryDays: isSet(object.defaultExpiryDays)
+        ? globalThis.Number(object.defaultExpiryDays)
+        : isSet(object.default_expiry_days)
+        ? globalThis.Number(object.default_expiry_days)
+        : 0,
+      canExport: isSet(object.canExport)
+        ? globalThis.Boolean(object.canExport)
+        : isSet(object.can_export)
+        ? globalThis.Boolean(object.can_export)
+        : false,
+      maxExpiryDays: isSet(object.maxExpiryDays)
+        ? globalThis.Number(object.maxExpiryDays)
+        : isSet(object.max_expiry_days)
+        ? globalThis.Number(object.max_expiry_days)
+        : 0,
+      linksOffered: isSet(object.linksOffered)
+        ? globalThis.Boolean(object.linksOffered)
+        : isSet(object.links_offered)
+        ? globalThis.Boolean(object.links_offered)
+        : false,
+    };
+  },
+
+  toJSON(message: ShareReach): unknown {
+    const obj: any = {};
+    if (message.enabled !== false) {
+      obj.enabled = message.enabled;
+    }
+    if (message.public !== false) {
+      obj.public = message.public;
+    }
+    if (message.baseUrl !== "") {
+      obj.baseUrl = message.baseUrl;
+    }
+    if (message.defaultExpiryDays !== 0) {
+      obj.defaultExpiryDays = Math.round(message.defaultExpiryDays);
+    }
+    if (message.canExport !== false) {
+      obj.canExport = message.canExport;
+    }
+    if (message.maxExpiryDays !== 0) {
+      obj.maxExpiryDays = Math.round(message.maxExpiryDays);
+    }
+    if (message.linksOffered !== false) {
+      obj.linksOffered = message.linksOffered;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareReach>, I>>(base?: I): ShareReach {
+    return ShareReach.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareReach>, I>>(object: I): ShareReach {
+    const message = createBaseShareReach();
+    message.enabled = object.enabled ?? false;
+    message.public = object.public ?? false;
+    message.baseUrl = object.baseUrl ?? "";
+    message.defaultExpiryDays = object.defaultExpiryDays ?? 0;
+    message.canExport = object.canExport ?? false;
+    message.maxExpiryDays = object.maxExpiryDays ?? 0;
+    message.linksOffered = object.linksOffered ?? false;
+    return message;
+  },
+};
+
+function createBaseShareFinding(): ShareFinding {
+  return { kind: "", text: "" };
+}
+
+export const ShareFinding: MessageFns<ShareFinding> = {
+  encode(message: ShareFinding, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.kind !== "") {
+      writer.uint32(10).string(message.kind);
+    }
+    if (message.text !== "") {
+      writer.uint32(18).string(message.text);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareFinding {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareFinding();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.kind = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.text = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareFinding {
+    return {
+      kind: isSet(object.kind) ? globalThis.String(object.kind) : "",
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+    };
+  },
+
+  toJSON(message: ShareFinding): unknown {
+    const obj: any = {};
+    if (message.kind !== "") {
+      obj.kind = message.kind;
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareFinding>, I>>(base?: I): ShareFinding {
+    return ShareFinding.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareFinding>, I>>(object: I): ShareFinding {
+    const message = createBaseShareFinding();
+    message.kind = object.kind ?? "";
+    message.text = object.text ?? "";
+    return message;
+  },
+};
+
+function createBaseShareChecks(): ShareChecks {
+  return { findings: [] };
+}
+
+export const ShareChecks: MessageFns<ShareChecks> = {
+  encode(message: ShareChecks, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.findings) {
+      ShareFinding.encode(v!, writer.uint32(10).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareChecks {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareChecks();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.findings.push(ShareFinding.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareChecks {
+    return {
+      findings: globalThis.Array.isArray(object?.findings)
+        ? object.findings.map((e: any) => ShareFinding.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: ShareChecks): unknown {
+    const obj: any = {};
+    if (message.findings?.length) {
+      obj.findings = message.findings.map((e) => ShareFinding.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareChecks>, I>>(base?: I): ShareChecks {
+    return ShareChecks.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareChecks>, I>>(object: I): ShareChecks {
+    const message = createBaseShareChecks();
+    message.findings = object.findings?.map((e) => ShareFinding.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseCreateShareRequest(): CreateShareRequest {
+  return { artifactId: "", version: 0, expiresInDays: 0 };
+}
+
+export const CreateShareRequest: MessageFns<CreateShareRequest> = {
+  encode(message: CreateShareRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.artifactId !== "") {
+      writer.uint32(10).string(message.artifactId);
+    }
+    if (message.version !== 0) {
+      writer.uint32(16).int64(message.version);
+    }
+    if (message.expiresInDays !== 0) {
+      writer.uint32(24).int32(message.expiresInDays);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CreateShareRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseCreateShareRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.artifactId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.version = longToNumber(reader.int64());
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.expiresInDays = reader.int32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): CreateShareRequest {
+    return {
+      artifactId: isSet(object.artifactId)
+        ? globalThis.String(object.artifactId)
+        : isSet(object.artifact_id)
+        ? globalThis.String(object.artifact_id)
+        : "",
+      version: isSet(object.version) ? globalThis.Number(object.version) : 0,
+      expiresInDays: isSet(object.expiresInDays)
+        ? globalThis.Number(object.expiresInDays)
+        : isSet(object.expires_in_days)
+        ? globalThis.Number(object.expires_in_days)
+        : 0,
+    };
+  },
+
+  toJSON(message: CreateShareRequest): unknown {
+    const obj: any = {};
+    if (message.artifactId !== "") {
+      obj.artifactId = message.artifactId;
+    }
+    if (message.version !== 0) {
+      obj.version = Math.round(message.version);
+    }
+    if (message.expiresInDays !== 0) {
+      obj.expiresInDays = Math.round(message.expiresInDays);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<CreateShareRequest>, I>>(base?: I): CreateShareRequest {
+    return CreateShareRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<CreateShareRequest>, I>>(object: I): CreateShareRequest {
+    const message = createBaseCreateShareRequest();
+    message.artifactId = object.artifactId ?? "";
+    message.version = object.version ?? 0;
+    message.expiresInDays = object.expiresInDays ?? 0;
+    return message;
+  },
+};
+
+function createBaseShare(): Share {
+  return {
+    id: "",
+    artifactId: "",
+    version: 0,
+    createdAt: 0,
+    expiresAt: 0,
+    revokedAt: 0,
+    lastOpenedAt: 0,
+    openCount: 0,
+    live: false,
+  };
+}
+
+export const Share: MessageFns<Share> = {
+  encode(message: Share, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.id !== "") {
+      writer.uint32(10).string(message.id);
+    }
+    if (message.artifactId !== "") {
+      writer.uint32(18).string(message.artifactId);
+    }
+    if (message.version !== 0) {
+      writer.uint32(24).int64(message.version);
+    }
+    if (message.createdAt !== 0) {
+      writer.uint32(32).int64(message.createdAt);
+    }
+    if (message.expiresAt !== 0) {
+      writer.uint32(40).int64(message.expiresAt);
+    }
+    if (message.revokedAt !== 0) {
+      writer.uint32(48).int64(message.revokedAt);
+    }
+    if (message.lastOpenedAt !== 0) {
+      writer.uint32(56).int64(message.lastOpenedAt);
+    }
+    if (message.openCount !== 0) {
+      writer.uint32(64).int64(message.openCount);
+    }
+    if (message.live !== false) {
+      writer.uint32(72).bool(message.live);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): Share {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShare();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.id = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.artifactId = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.version = longToNumber(reader.int64());
+            continue;
+          }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.createdAt = longToNumber(reader.int64());
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.expiresAt = longToNumber(reader.int64());
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.revokedAt = longToNumber(reader.int64());
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.lastOpenedAt = longToNumber(reader.int64());
+            continue;
+          }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.openCount = longToNumber(reader.int64());
+            continue;
+          }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.live = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): Share {
+    return {
+      id: isSet(object.id) ? globalThis.String(object.id) : "",
+      artifactId: isSet(object.artifactId)
+        ? globalThis.String(object.artifactId)
+        : isSet(object.artifact_id)
+        ? globalThis.String(object.artifact_id)
+        : "",
+      version: isSet(object.version) ? globalThis.Number(object.version) : 0,
+      createdAt: isSet(object.createdAt)
+        ? globalThis.Number(object.createdAt)
+        : isSet(object.created_at)
+        ? globalThis.Number(object.created_at)
+        : 0,
+      expiresAt: isSet(object.expiresAt)
+        ? globalThis.Number(object.expiresAt)
+        : isSet(object.expires_at)
+        ? globalThis.Number(object.expires_at)
+        : 0,
+      revokedAt: isSet(object.revokedAt)
+        ? globalThis.Number(object.revokedAt)
+        : isSet(object.revoked_at)
+        ? globalThis.Number(object.revoked_at)
+        : 0,
+      lastOpenedAt: isSet(object.lastOpenedAt)
+        ? globalThis.Number(object.lastOpenedAt)
+        : isSet(object.last_opened_at)
+        ? globalThis.Number(object.last_opened_at)
+        : 0,
+      openCount: isSet(object.openCount)
+        ? globalThis.Number(object.openCount)
+        : isSet(object.open_count)
+        ? globalThis.Number(object.open_count)
+        : 0,
+      live: isSet(object.live) ? globalThis.Boolean(object.live) : false,
+    };
+  },
+
+  toJSON(message: Share): unknown {
+    const obj: any = {};
+    if (message.id !== "") {
+      obj.id = message.id;
+    }
+    if (message.artifactId !== "") {
+      obj.artifactId = message.artifactId;
+    }
+    if (message.version !== 0) {
+      obj.version = Math.round(message.version);
+    }
+    if (message.createdAt !== 0) {
+      obj.createdAt = Math.round(message.createdAt);
+    }
+    if (message.expiresAt !== 0) {
+      obj.expiresAt = Math.round(message.expiresAt);
+    }
+    if (message.revokedAt !== 0) {
+      obj.revokedAt = Math.round(message.revokedAt);
+    }
+    if (message.lastOpenedAt !== 0) {
+      obj.lastOpenedAt = Math.round(message.lastOpenedAt);
+    }
+    if (message.openCount !== 0) {
+      obj.openCount = Math.round(message.openCount);
+    }
+    if (message.live !== false) {
+      obj.live = message.live;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<Share>, I>>(base?: I): Share {
+    return Share.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<Share>, I>>(object: I): Share {
+    const message = createBaseShare();
+    message.id = object.id ?? "";
+    message.artifactId = object.artifactId ?? "";
+    message.version = object.version ?? 0;
+    message.createdAt = object.createdAt ?? 0;
+    message.expiresAt = object.expiresAt ?? 0;
+    message.revokedAt = object.revokedAt ?? 0;
+    message.lastOpenedAt = object.lastOpenedAt ?? 0;
+    message.openCount = object.openCount ?? 0;
+    message.live = object.live ?? false;
+    return message;
+  },
+};
+
+function createBaseShareCreated(): ShareCreated {
+  return { share: undefined, url: "" };
+}
+
+export const ShareCreated: MessageFns<ShareCreated> = {
+  encode(message: ShareCreated, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.share !== undefined) {
+      Share.encode(message.share, writer.uint32(10).fork()).join();
+    }
+    if (message.url !== "") {
+      writer.uint32(18).string(message.url);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareCreated {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareCreated();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.share = Share.decode(reader, reader.uint32());
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.url = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareCreated {
+    return {
+      share: isSet(object.share) ? Share.fromJSON(object.share) : undefined,
+      url: isSet(object.url) ? globalThis.String(object.url) : "",
+    };
+  },
+
+  toJSON(message: ShareCreated): unknown {
+    const obj: any = {};
+    if (message.share !== undefined) {
+      obj.share = Share.toJSON(message.share);
+    }
+    if (message.url !== "") {
+      obj.url = message.url;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareCreated>, I>>(base?: I): ShareCreated {
+    return ShareCreated.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareCreated>, I>>(object: I): ShareCreated {
+    const message = createBaseShareCreated();
+    message.share = (object.share !== undefined && object.share !== null) ? Share.fromPartial(object.share) : undefined;
+    message.url = object.url ?? "";
+    return message;
+  },
+};
+
+function createBaseShareList(): ShareList {
+  return { shares: [] };
+}
+
+export const ShareList: MessageFns<ShareList> = {
+  encode(message: ShareList, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.shares) {
+      Share.encode(v!, writer.uint32(10).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareList {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareList();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.shares.push(Share.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareList {
+    return { shares: globalThis.Array.isArray(object?.shares) ? object.shares.map((e: any) => Share.fromJSON(e)) : [] };
+  },
+
+  toJSON(message: ShareList): unknown {
+    const obj: any = {};
+    if (message.shares?.length) {
+      obj.shares = message.shares.map((e) => Share.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareList>, I>>(base?: I): ShareList {
+    return ShareList.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareList>, I>>(object: I): ShareList {
+    const message = createBaseShareList();
+    message.shares = object.shares?.map((e) => Share.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseShareId(): ShareId {
+  return { id: "" };
+}
+
+export const ShareId: MessageFns<ShareId> = {
+  encode(message: ShareId, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.id !== "") {
+      writer.uint32(10).string(message.id);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ShareId {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseShareId();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.id = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ShareId {
+    return { id: isSet(object.id) ? globalThis.String(object.id) : "" };
+  },
+
+  toJSON(message: ShareId): unknown {
+    const obj: any = {};
+    if (message.id !== "") {
+      obj.id = message.id;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ShareId>, I>>(base?: I): ShareId {
+    return ShareId.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ShareId>, I>>(object: I): ShareId {
+    const message = createBaseShareId();
+    message.id = object.id ?? "";
+    return message;
+  },
+};
+
+function createBaseArtifactExport(): ArtifactExport {
+  return { fileName: "", html: "" };
+}
+
+export const ArtifactExport: MessageFns<ArtifactExport> = {
+  encode(message: ArtifactExport, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.fileName !== "") {
+      writer.uint32(10).string(message.fileName);
+    }
+    if (message.html !== "") {
+      writer.uint32(18).string(message.html);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ArtifactExport {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseArtifactExport();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.fileName = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.html = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): ArtifactExport {
+    return {
+      fileName: isSet(object.fileName)
+        ? globalThis.String(object.fileName)
+        : isSet(object.file_name)
+        ? globalThis.String(object.file_name)
+        : "",
+      html: isSet(object.html) ? globalThis.String(object.html) : "",
+    };
+  },
+
+  toJSON(message: ArtifactExport): unknown {
+    const obj: any = {};
+    if (message.fileName !== "") {
+      obj.fileName = message.fileName;
+    }
+    if (message.html !== "") {
+      obj.html = message.html;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ArtifactExport>, I>>(base?: I): ArtifactExport {
+    return ArtifactExport.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ArtifactExport>, I>>(object: I): ArtifactExport {
+    const message = createBaseArtifactExport();
+    message.fileName = object.fileName ?? "";
+    message.html = object.html ?? "";
+    return message;
+  },
+};
+
 /**
  * Artifacts: what Borg made for the person to look at and use, beside the
  * conversation it was made in. The agent makes and changes them with its
@@ -1423,6 +2513,63 @@ export const ArtifactsDefinition = {
       requestType: Empty as typeof Empty,
       requestStream: false,
       responseType: DecisionCatalog as typeof DecisionCatalog,
+      responseStream: false,
+      options: {},
+    },
+    /** Whether links can be made here, where they start and who can reach that. */
+    getShareReach: {
+      name: "GetShareReach",
+      requestType: Empty as typeof Empty,
+      requestStream: false,
+      responseType: ShareReach as typeof ShareReach,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * What the owner should look at before one version goes to someone
+     * outside. Warnings only: nothing here stops a link.
+     */
+    checkShare: {
+      name: "CheckShare",
+      requestType: ArtifactContentRequest as typeof ArtifactContentRequest,
+      requestStream: false,
+      responseType: ShareChecks as typeof ShareChecks,
+      responseStream: false,
+      options: {},
+    },
+    /** Make a link. Its address is in the answer and nowhere else afterwards. */
+    createShare: {
+      name: "CreateShare",
+      requestType: CreateShareRequest as typeof CreateShareRequest,
+      requestStream: false,
+      responseType: ShareCreated as typeof ShareCreated,
+      responseStream: false,
+      options: {},
+    },
+    /** The links of one artifact, the newest first, the dead ones included. */
+    listShares: {
+      name: "ListShares",
+      requestType: ArtifactId as typeof ArtifactId,
+      requestStream: false,
+      responseType: ShareList as typeof ShareList,
+      responseStream: false,
+      options: {},
+    },
+    /** Take a link back. It opens nothing from then on. */
+    revokeShare: {
+      name: "RevokeShare",
+      requestType: ShareId as typeof ShareId,
+      requestStream: false,
+      responseType: Empty as typeof Empty,
+      responseStream: false,
+      options: {},
+    },
+    /** One version as a single HTML file that needs no Borg to open. */
+    exportArtifact: {
+      name: "ExportArtifact",
+      requestType: ArtifactContentRequest as typeof ArtifactContentRequest,
+      requestStream: false,
+      responseType: ArtifactExport as typeof ArtifactExport,
       responseStream: false,
       options: {},
     },

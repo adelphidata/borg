@@ -13,6 +13,12 @@ import { CARD, KeyField, MoreOptions, SelectSetting, Status, Switch, TextSetting
 
 /** The daemon's key for the switch. On unless it was turned off. */
 export const VIEWS_ENABLED_KEY = "artifacts.enabled";
+/** Whether the owner may make a link to a view. On unless it was turned off. */
+export const SHARING_ENABLED_KEY = "artifacts.sharing_enabled";
+/** How many days a new link lasts. "0": until it is taken back. */
+export const SHARE_DAYS_KEY = "artifacts.share_default_expiry_days";
+/** The choices for it. One the daemon holds that is not here is added. */
+const SHARE_DAYS = ["1", "7", "30", "0"];
 /** The sites a page may reach, apart by commas. Empty: none. */
 export const PAGE_HOSTS_KEY = "artifacts.page_allowed_hosts";
 
@@ -48,7 +54,7 @@ function LayoutPlanner({
     <>
       <SelectSetting
         label="Decision model"
-        hint="Picks the numbers and charts of a view from what you asked for. It is sent your request, the column names of your data and a few sample values. Off, Borg lays each view out itself."
+        hint="Picks the numbers and charts of a view from what you asked for, and warns you before you share one that looks private. It is sent your request, the column names of your data and a few sample values, or the first words of a page. Off, Borg lays each view out itself."
         value={chosen}
         options={[
           ["none", "Off"],
@@ -96,6 +102,22 @@ function LayoutPlanner({
   );
 }
 
+/** How long a new share link lasts unless the person picks otherwise. */
+function ShareDays({ value, onPick }: { value: string; onPick: (days: string) => void }) {
+  const choices = SHARE_DAYS.includes(value) ? SHARE_DAYS : [value, ...SHARE_DAYS];
+  return (
+    <SelectSetting
+      label="A new link lasts"
+      value={value}
+      options={choices.map((days): [string, string] => [
+        days,
+        days === "0" ? "Until I take it back" : days === "1" ? "1 day" : `${days} days`,
+      ])}
+      onPick={onPick}
+    />
+  );
+}
+
 /** The daemon's reason, with a capital to start it. */
 function sentence(text: string): string {
   return text === "" ? "" : text[0]!.toUpperCase() + text.slice(1);
@@ -112,6 +134,10 @@ function sentence(text: string): string {
 export function ViewsSettingsPage() {
   const isMobile = useIsMobile();
   const { settings, save, saveError } = useSettings();
+  // A hosted Borg makes no links, and no setting changes that: it gets no
+  // switch for them. Until the daemon says so, the switch shows.
+  const reach = useQuery((borg) => borg.artifacts.getShareReach({}), []);
+  const links = !(reach.state === "ready" && !reach.data.linksOffered);
 
   return (
     <PageChrome title="Views">
@@ -138,7 +164,20 @@ export function ViewsSettingsPage() {
                 on={settings.data.get(VIEWS_ENABLED_KEY)?.value !== "false"}
                 onChange={(on) => void save(VIEWS_ENABLED_KEY, String(on))}
               />
+              {links && (
+                <Switch
+                  label="Let me share views by link"
+                  on={settings.data.get(SHARING_ENABLED_KEY)?.value !== "false"}
+                  onChange={(on) => void save(SHARING_ENABLED_KEY, String(on))}
+                />
+              )}
               <MoreOptions>
+                {links && (
+                  <ShareDays
+                    value={settings.data.get(SHARE_DAYS_KEY)?.value ?? "7"}
+                    onPick={(days) => void save(SHARE_DAYS_KEY, days)}
+                  />
+                )}
                 <TextSetting
                   label="Sites a page may use"
                   hint="A page Borg builds cannot reach the internet. It can load from and send to the sites named here."

@@ -406,11 +406,52 @@ fn a_saved_view_shows_its_status_and_not_the_record_the_apps_read() {
         r#"{"artifact": {"id": "viewaaaa", "kind": "view", "title": "Sales", "version": 1}, "note": "n"}"#,
     );
     assert!(saved.contains("Built view"), "{saved}");
-    assert!(!saved.contains("viewaaaa"), "{saved}");
     assert!(!saved.contains("note"), "{saved}");
+    assert!(!saved.contains("version"), "{saved}");
 
     let refused = text("widgets[0].dataset: no dataset `sale`; the data sets are sales");
     assert!(refused.contains("no dataset `sale`"), "{refused}");
+}
+
+/// A person at a terminal has no panel beside the conversation. The line
+/// under a saved view is where a browser on this machine opens it.
+#[test]
+fn a_saved_view_names_the_address_this_machine_opens_it_at() {
+    let lines = |output: &str| -> Vec<String> {
+        let cell = HistoryCell::ToolResult {
+            output: output.to_string(),
+            is_error: false,
+            duration_ms: None,
+            display_label: "Built view".to_string(),
+            tool_name: "artifact".to_string(),
+            args_json: None,
+            collapsed: true,
+        };
+        cell.render(100, None)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    };
+    let saved = r#"{"artifact": {"id": "viewaaaa", "kind": "view", "title": "Sales", "version": 1}, "note": "n"}"#;
+
+    let mut config = cortex::config::Config::default();
+    config.gateway.host = "0.0.0.0".to_owned();
+    config.gateway.port = 7842;
+    show_view_links(&config);
+    let shown = lines(saved);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[1].trim(), "http://127.0.0.1:7842/a/o/viewaaaa");
+
+    // An id that is not the store's own letters never reaches an address.
+    let forged = lines(
+        r#"{"artifact": {"id": "x/../../ui?token=1", "kind": "view", "title": "Sales", "version": 1}}"#,
+    );
+    assert_eq!(forged.len(), 1, "{forged:?}");
+
+    // A gateway that refuses this machine's own address gets none.
+    config.gateway.host = "192.168.1.20".to_owned();
+    show_view_links(&config);
+    assert_eq!(lines(saved).len(), 1);
 }
 
 #[test]

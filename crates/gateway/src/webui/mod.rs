@@ -11,6 +11,7 @@ mod assets;
 mod auth;
 mod grpc_web;
 
+pub use assets::viewer;
 pub use grpc_web::GrpcWebSlot;
 
 use axum::Router;

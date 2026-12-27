@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { CloseIcon } from "@borg/ui";
 import { artifactPath, type ArtifactRef } from "./artifactRef";
 import { ArtifactView, VersionPicker } from "./ArtifactView";
+import { ShareDialog } from "./ShareDialog";
 import { useArtifact } from "./useArtifacts";
 
 /**
@@ -28,6 +29,7 @@ export function ArtifactPanel({
 }) {
   const detail = useArtifact(artifact.id, artifact.version);
   const [picked, setPicked] = useState(artifact.version);
+  const [sharing, setSharing] = useState(false);
   const versions = detail.state === "ready" ? detail.data.versions : [];
   const title = versions.find((v) => v.version === picked)?.title || artifact.title || "Untitled";
 
@@ -39,6 +41,13 @@ export function ArtifactPanel({
       <div className="flex h-14 flex-none items-center gap-2 border-b border-line2 px-4">
         <h2 className="m-0 min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink">{title}</h2>
         <VersionPicker versions={versions} value={picked} onChange={setPicked} />
+        <button
+          type="button"
+          onClick={() => setSharing(true)}
+          className="flex-none cursor-pointer border-0 bg-transparent p-0 text-[12px] text-ink2 underline-offset-2 hover:text-ink hover:underline"
+        >
+          Share
+        </button>
         <Link
           to={artifactPath(artifact.id, picked)}
           className="flex-none text-[12px] text-ink2 underline-offset-2 hover:text-ink hover:underline"
@@ -62,6 +71,14 @@ export function ArtifactPanel({
       >
         <ArtifactView id={artifact.id} version={picked} onSubmit={onSubmit} onDraft={onDraft} />
       </div>
+      {sharing && (
+        <ShareDialog
+          id={artifact.id}
+          title={title}
+          version={picked}
+          onClose={() => setSharing(false)}
+        />
+      )}
     </aside>
   );
 }

@@ -1,9 +1,19 @@
 import { useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { BackLink, Menu, MoreIcon, PageChrome, TrashIcon, scrollCol, useIsMobile } from "@borg/ui";
+import {
+  BackLink,
+  Menu,
+  MoreIcon,
+  PageChrome,
+  ShareIcon,
+  TrashIcon,
+  scrollCol,
+  useIsMobile,
+} from "@borg/ui";
 import { showNotice } from "../../lib/notice";
 import { useMenuEscape } from "../sessions/SessionRowMenu";
 import { ArtifactView, VersionPicker } from "./ArtifactView";
+import { ShareDialog } from "./ShareDialog";
 import { useArtifact, useDeleteArtifact } from "./useArtifacts";
 
 /**
@@ -20,6 +30,7 @@ export function ArtifactDetailPage() {
   const isMobile = useIsMobile();
   const detail = useArtifact(id);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [sharing, setSharing] = useState(false);
   useMenuEscape(menuOpen, () => setMenuOpen(false));
   const remove = useDeleteArtifact(() => {
     showNotice("Deleted the view");
@@ -55,6 +66,12 @@ export function ArtifactDetailPage() {
         label="View actions"
         actions={[
           {
+            id: "share",
+            label: "Share",
+            icon: <ShareIcon size={13} />,
+            onSelect: () => setSharing(true),
+          },
+          {
             id: "delete",
             label: "Delete",
             icon: <TrashIcon size={13} />,
@@ -72,6 +89,14 @@ export function ArtifactDetailPage() {
 
   return (
     <PageChrome title={title} headerActions={actions}>
+      {sharing && summary && (
+        <ShareDialog
+          id={summary.id}
+          title={title}
+          version={version}
+          onClose={() => setSharing(false)}
+        />
+      )}
       <div
         className={
           isPage

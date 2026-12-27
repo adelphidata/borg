@@ -5,13 +5,16 @@
 //! Thin by design: each RPC opens the database, calls `cortex::artifacts`,
 //! and maps the result to the wire.
 
-use cortex::artifacts::{self, store};
+use cortex::artifacts::share::{self, NewShare};
+use cortex::artifacts::{self, checks, store};
 use cortex::config::Config;
-use cortex::db::{ArtifactRow, Database};
+use cortex::db::{ArtifactRow, ArtifactShareRow, Database};
 use protocols::artifacts::artifacts_server::Artifacts;
 use protocols::artifacts::{
-    Artifact, ArtifactContent, ArtifactContentRequest, ArtifactId, ArtifactList, ArtifactSummary,
-    ArtifactVersion, DecisionCatalog, DecisionProvider, Empty, ListArtifactsRequest,
+    Artifact, ArtifactContent, ArtifactContentRequest, ArtifactExport, ArtifactId, ArtifactList,
+    ArtifactSummary, ArtifactVersion, CreateShareRequest, DecisionCatalog, DecisionProvider, Empty,
+    ListArtifactsRequest, Share, ShareChecks, ShareCreated, ShareFinding, ShareId, ShareList,
+    ShareReach,
 };
 use tonic::{Request, Response, Status as TStatus};
 
@@ -53,6 +56,67 @@ pub async fn decision_catalog(config: &Config) -> DecisionCatalog {
         ready: config.decision.enabled() && problem.is_empty(),
         problem,
     }
+}
+
+/// Whether links can be made here, and where they would start. Split out of
+/// the RPC so a test can give it settings.
+///
+/// A hosted Borg makes none: it serves no share links, and who may open
+/// what is the question of whatever fronts it.
+pub fn share_reach(config: &Config, hosted: bool) -> ShareReach {
+    let reach = share::reach(config);
+    ShareReach {
+        links_offered: !hosted,
+        enabled: config.artifacts.sharing_enabled && !hosted,
+        public: reach.public,
+        base_url: reach.base,
+        default_expiry_days: i32::try_from(config.artifacts.share_default_expiry_days)
+            .unwrap_or(i32::MAX),
+        can_export: gateway::webui::viewer().is_some(),
+        max_expiry_days: i32::try_from(share::MAX_EXPIRY_DAYS).unwrap_or(i32::MAX),
+    }
+}
+
+fn is_hosted() -> bool {
+    matches!(cortex::managed::hosted(), Ok(Some(_)))
+}
+
+/// A link for the apps. `opens`: it is not taken back, has not run out, and
+/// the version it shows is still kept.
+fn to_share(row: &ArtifactShareRow, opens: bool) -> Share {
+    Share {
+        id: row.id.clone(),
+        artifact_id: row.artifact_id.clone(),
+        version: row.version.unwrap_or(0),
+        created_at: row.created_at,
+        expires_at: row.expires_at.unwrap_or(0),
+        revoked_at: row.revoked_at.unwrap_or(0),
+        last_opened_at: row.last_opened_at.unwrap_or(0),
+        open_count: row.open_count,
+        live: opens,
+    }
+}
+
+async fn settings() -> Result<Config, TStatus> {
+    Config::load_from_db()
+        .await
+        .map_err(|e| internal("read the settings", e))
+}
+
+/// One version of an artifact as text, with its kind and the title it had.
+async fn version_text(
+    db: &Database,
+    id: &str,
+    version: i64,
+) -> Result<(artifacts::Kind, String, String), TStatus> {
+    let root = store::dir().map_err(|e| internal("find the artifacts", e))?;
+    let wanted = (version > 0).then_some(version);
+    let saved = artifacts::saved(db, &root, id, wanted)
+        .await
+        .map_err(|e| internal("read the artifact", e))?
+        .ok_or_else(not_found)?;
+    let content = String::from_utf8(saved.content).map_err(|e| internal("read the artifact", e))?;
+    Ok((saved.kind, saved.title, content))
 }
 
 async fn db() -> Result<Database, TStatus> {
@@ -202,5 +266,127 @@ impl Artifacts for ArtifactsSvc {
             .await
             .map_err(|e| internal("read the settings", e))?;
         Ok(Response::new(decision_catalog(&config).await))
+    }
+
+    async fn get_share_reach(&self, _req: Request<Empty>) -> Result<Response<ShareReach>, TStatus> {
+        Ok(Response::new(share_reach(&settings().await?, is_hosted())))
+    }
+
+    async fn check_share(
+        &self,
+        req: Request<ArtifactContentRequest>,
+    ) -> Result<Response<ShareChecks>, TStatus> {
+        let req = req.into_inner();
+        let id = known_shape(&req.id)?;
+        let db = db().await?;
+        let (kind, title, content) = version_text(&db, id, req.version).await?;
+        let config = settings().await?;
+        let findings = checks::before_sharing(&db, &config, kind, &title, &content)
+            .await
+            .into_iter()
+            .map(|finding| ShareFinding {
+                kind: finding.kind.to_owned(),
+                text: finding.text,
+            })
+            .collect();
+        Ok(Response::new(ShareChecks { findings }))
+    }
+
+    async fn create_share(
+        &self,
+        req: Request<CreateShareRequest>,
+    ) -> Result<Response<ShareCreated>, TStatus> {
+        let req = req.into_inner();
+        let id = known_shape(&req.artifact_id)?;
+        let config = settings().await?;
+        if !share_reach(&config, is_hosted()).enabled {
+            return Err(TStatus::failed_precondition(
+                "Sharing by link is off. Turn it on in Settings, under Views.",
+            ));
+        }
+        if req.version < 0 || req.expires_in_days < 0 {
+            return Err(TStatus::invalid_argument(
+                "a version and a number of days cannot be less than zero",
+            ));
+        }
+        let new = NewShare {
+            version: (req.version > 0).then_some(req.version),
+            expires_in_days: u32::try_from(req.expires_in_days)
+                .ok()
+                .filter(|days| *days > 0),
+        };
+        let db = db().await?;
+        let root = store::dir().map_err(|e| internal("find the artifacts", e))?;
+        let now = chrono::Utc::now().timestamp();
+        let made = share::create(&db, &root, id, &new, now)
+            .await
+            .map_err(|e| internal("make the link", e))?
+            .map_err(|refused| match refused {
+                share::Refused::NoArtifact | share::Refused::NoVersion => {
+                    TStatus::not_found(refused.to_string())
+                }
+                share::Refused::TooLong => TStatus::invalid_argument(refused.to_string()),
+                share::Refused::TooMany => TStatus::resource_exhausted(refused.to_string()),
+            })?;
+        Ok(Response::new(ShareCreated {
+            url: share::link(&share::reach(&config), &made.token),
+            // It was made a moment ago for a version that is kept.
+            share: Some(to_share(&made.share, true)),
+        }))
+    }
+
+    async fn list_shares(&self, req: Request<ArtifactId>) -> Result<Response<ShareList>, TStatus> {
+        let req = req.into_inner();
+        let id = known_shape(&req.id)?;
+        let now = chrono::Utc::now().timestamp();
+        let links = share::listed(&db().await?, id, now)
+            .await
+            .map_err(|e| internal("list the links", e))?;
+        Ok(Response::new(ShareList {
+            shares: links
+                .iter()
+                .map(|link| to_share(&link.share, link.opens))
+                .collect(),
+        }))
+    }
+
+    async fn revoke_share(&self, req: Request<ShareId>) -> Result<Response<Empty>, TStatus> {
+        let req = req.into_inner();
+        // A link's id has the shape of an artifact's.
+        let id = known_shape(&req.id).map_err(|_| TStatus::not_found("no such link"))?;
+        let now = chrono::Utc::now().timestamp();
+        // Taking back a link that is already taken back is done: the person
+        // asked for a link that opens nothing, and it opens nothing.
+        db().await?
+            .revoke_artifact_share(id, now)
+            .await
+            .map_err(|e| internal("take the link back", e))?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn export_artifact(
+        &self,
+        req: Request<ArtifactContentRequest>,
+    ) -> Result<Response<ArtifactExport>, TStatus> {
+        let req = req.into_inner();
+        let id = known_shape(&req.id)?;
+        let db = db().await?;
+        let (kind, title, content) = version_text(&db, id, req.version).await?;
+        let config = settings().await?;
+        let file = gateway::artifacts::export(
+            kind,
+            &title,
+            &content,
+            &config.artifacts.page_allowed_hosts,
+        )
+        .ok_or_else(|| {
+            TStatus::failed_precondition(
+                "This build of Borg has no web app in it, so it cannot write a file.",
+            )
+        })?;
+        Ok(Response::new(ArtifactExport {
+            file_name: artifacts::document::file_name(&title),
+            html: file.html,
+        }))
     }
 }

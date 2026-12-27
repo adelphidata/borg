@@ -1073,6 +1073,7 @@ fn build_router(
         .merge(build_mcp_http_router(config))
         .merge(web_surface)
         .merge(crate::published::router(None))
+        .merge(crate::artifacts::router(db_open_factory()))
 }
 
 /// Probe `http://{addr}/healthz` to detect an already-running gateway
@@ -1535,13 +1536,17 @@ async fn available_handler(
 /// the entry they wrote is the RIGHTMOST one; everything to its left is
 /// whatever the remote client sent and is attacker-controlled. Taking the
 /// leftmost entry let a client pick its own rate-limit key.
-fn extract_client_ip(
+pub(crate) fn extract_client_ip(
     headers: &HeaderMap,
     connect_info: &ConnectInfo<std::net::SocketAddr>,
 ) -> String {
     let peer_ip = connect_info.0.ip();
 
-    if peer_ip.is_loopback() {
+    // `is_local_request` and not `is_loopback`: a socket bound to every
+    // address reports an IPv4 loopback peer as `::ffff:127.0.0.1`, and a
+    // tunnel on such a machine would otherwise put every visitor under that
+    // one address.
+    if is_local_request(&connect_info.0) {
         if let Some(xff) = headers.get("x-forwarded-for") {
             if let Ok(val) = xff.to_str() {
                 if let Some(last) = val.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
@@ -2003,6 +2008,27 @@ mod tests {
         );
         let info = loopback_connect_info();
         assert_eq!(extract_client_ip(&headers, &info), "5.6.7.8");
+    }
+
+    /// A listener bound to every address reports an IPv4 loopback peer in
+    /// its IPv6 form. That is still the local tunnel: the address it names
+    /// is the visitor's, and each visitor keeps a rate-limit key of their
+    /// own instead of all sharing the tunnel's.
+    #[test]
+    fn extract_client_ip_honors_a_proxy_on_ipv4_mapped_loopback() {
+        let peer: std::net::SocketAddr = "[::ffff:127.0.0.1]:12345".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.50".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&headers, &ConnectInfo(peer)),
+            "203.0.113.50"
+        );
+        // A mapped address that is not loopback speaks for nobody else.
+        let far: std::net::SocketAddr = "[::ffff:8.8.8.8]:12345".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, &ConnectInfo(far)),
+            "::ffff:8.8.8.8"
+        );
     }
 
     #[test]

@@ -290,6 +290,7 @@ pub async fn run(
     crate::openrouter_catalog::spawn_prefetch();
 
     let config = Config::load_from_db().await?;
+    history::show_view_links(&config);
 
     // Same treatment for the local Ollama catalog: the `/model` picker shows
     // the models actually installed on this machine. The configured
