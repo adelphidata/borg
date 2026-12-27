@@ -85,6 +85,17 @@ data set, `dataset` may be left out.
 A measure (`value`, `y`) is `{"column": "revenue", "agg": "sum"}`. `agg` is
 one of `sum`, `avg`, `min`, `max`, `count`. `{"agg": "count"}` counts rows.
 
+Leave `widgets` out and the view is laid out for you: headline numbers, a
+chart over time, charts by category, then the table. Say in `intent` what
+the user wants to see ("average order value by region"). The tool's answer
+says how the layout was arrived at.
+
+- When the tool's description says a decision model plans the layout, do
+  not write `widgets` on create. Give `intent`. Change the result with
+  `update` only if it misses what the user asked for.
+- Otherwise write `widgets` yourself: you lay a view out better than the
+  fixed rules that stand in for you.
+
 ### chart
 
 - `chart`: `bar` (compare categories), `line` (a trend over time), `area`

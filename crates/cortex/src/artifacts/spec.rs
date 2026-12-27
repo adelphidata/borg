@@ -50,7 +50,7 @@ macro_rules! wire_enum {
                 match self { $(Self::$variant => $wire),+ }
             }
 
-            fn from_word(word: &str) -> Option<Self> {
+            pub(crate) fn from_word(word: &str) -> Option<Self> {
                 match word { $($wire => Some(Self::$variant),)+ _ => None }
             }
         }
@@ -327,7 +327,7 @@ impl Heading {
 /// A column name as a person reads it. A name written for a program
 /// (`monthly_revenue`, all lowercase, no spaces) becomes `Monthly revenue`;
 /// a name that already has a capital or a space was written for a person.
-fn readable(name: &str) -> String {
+pub(crate) fn readable(name: &str) -> String {
     let name = name.trim();
     if name.chars().any(|c| c.is_uppercase() || c.is_whitespace()) {
         return name.to_owned();

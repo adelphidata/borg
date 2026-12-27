@@ -535,9 +535,25 @@ pub(crate) async fn core_tool_definitions_for(
     // schema stays small on purpose: the widget catalog is in the
     // `generative-ui` skill, which loads when a request is about one.
     if config.artifacts.enabled {
+        // With a decision model set, the layout of a view can be planned
+        // from the request; without one the model lays it out, which it
+        // does better than the fixed rules that stand in for it.
+        // The rule stands in front: a model that has read the widget
+        // catalog writes a layout unless it is told first not to.
+        // Only a decision model that can be asked earns the rule: one that
+        // lacks a key or an address plans nothing, and the rule would cost
+        // every view the layout the model writes.
+        let (rule, layout) = if crate::decision::set_up(config) {
+            (
+                "RULE: the user set up a decision model to lay views out. When you create a view (action='create', kind='view'), send `datasets` and `intent` (what the user wants to see, in a sentence) and do NOT send `widgets`: the layout is planned for you. Send `widgets` only with action='update', when the planned layout misses what the user asked for. ",
+                "from `datasets`;",
+            )
+        } else {
+            ("", "from `datasets` and `widgets`;")
+        };
         defs.push(ToolDefinition::new(
             tool_names::ARTIFACT,
-            "Show the user something beside the conversation, when a result is easier to see or use than to read. kind='view' (the default): charts, tables, headline numbers and forms, from `datasets` and `widgets`; use it for a dashboard, a comparison, a report with numbers, or questions to answer in a form. kind='page': one self-contained HTML file, for what a view cannot show (a small tool, a calculator, a game, a diagram that moves); a page has no network access. action='create' makes one; action='update' changes one by `id` and keeps whatever it does not name, so change a layout without sending the data again, or a page with `edits`; action='read' returns a view's layout and columns or a page's HTML, or with no id lists what exists. Every change is a new version the user can step back from. The `generative-ui` skill has the widget catalog and the page rules; read it before the first one. A fault comes back as a list to fix.",
+            format!("{rule}Show the user something beside the conversation, when a result is easier to see or use than to read. kind='view' (the default): charts, tables, headline numbers and forms, {layout} use it for a dashboard, a comparison, a report with numbers, or questions to answer in a form. kind='page': one self-contained HTML file, for what a view cannot show (a small tool, a calculator, a game, a diagram that moves); a page has no network access. action='create' makes one; action='update' changes one by `id` and keeps whatever it does not name, so change a layout without sending the data again, or a page with `edits`; action='read' returns a view's layout and columns or a page's HTML, or with no id lists what exists. Every change is a new version the user can step back from. The `generative-ui` skill has the widget catalog and the page rules; read it before the first one. A fault comes back as a list to fix."),
             serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -545,8 +561,9 @@ pub(crate) async fn core_tool_definitions_for(
                     "id": {"type": "string", "description": "The artifact, for update and read."},
                     "kind": {"type": "string", "enum": ["view", "page"], "description": "For create. An artifact keeps its kind."},
                     "title": {"type": "string", "description": "A short name the user sees."},
+                    "intent": {"type": "string", "description": "A view with no `widgets`: what the user wants to see, in a sentence."},
                     "datasets": {"type": "object", "description": "A view's data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred; `columns` sets a label, type or unit."},
-                    "widgets": {"type": "array", "items": {"type": "object"}, "description": "A view's layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out, each data set is shown as a table."},
+                    "widgets": {"type": "array", "items": {"type": "object"}, "description": "A view's layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out on create, the view is laid out for you from the data."},
                     "filters": {"type": "array", "items": {"type": "object"}, "description": "A view's controls that narrow every widget of a data set: [{\"dataset\":\"sales\",\"column\":\"region\"}]."},
                     "html": {"type": "string", "description": "A page: the whole file, its CSS and JavaScript inline."},
                     "edits": {"type": "array", "items": {"type": "object"}, "description": "A page, on update, in place of `html`: [{\"old\":\"text that is in the page once\",\"new\":\"the text in its place\"}], applied in order."}
@@ -1222,6 +1239,63 @@ mod tests {
         let defs = core_tool_definitions(&config).await;
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert!(names.contains(&"generate_image"));
+    }
+
+    #[tokio::test]
+    async fn the_view_tool_says_who_lays_a_view_out() {
+        let description = |config: &Config| {
+            let config = config.clone();
+            async move {
+                core_tool_definitions(&config)
+                    .await
+                    .into_iter()
+                    .find(|def| def.function.name == tool_names::ARTIFACT)
+                    .expect("views are on by default")
+                    .function
+                    .description
+            }
+        };
+        // With nothing to plan a layout, the model writes it.
+        let alone = description(&Config::default()).await;
+        assert!(alone.contains("from `datasets` and `widgets`;"), "{alone}");
+        assert!(!alone.contains("planned for you"), "{alone}");
+        // With a decision model set, it is told first to leave the layout out.
+        let mut config = Config::default();
+        config.decision.provider = "custom".to_owned();
+        // One that lacks what it needs plans nothing, so nothing is said of
+        // it: here an address, and for a hosted one a key.
+        assert_eq!(description(&config).await, alone);
+        let mut hosted = Config::default();
+        hosted.decision.provider = "typesafe".to_owned();
+        if std::env::var("TYPESAFE_API_KEY").is_err() {
+            assert_eq!(description(&hosted).await, alone);
+        }
+        hosted.stored_api_keys.insert(
+            "typesafe".to_owned(),
+            crate::security::secrets_resolve::ApiKeyRouting::Literal {
+                value: "dk-1".to_owned(),
+            },
+        );
+        assert!(description(&hosted).await.starts_with("RULE: "));
+        config.decision.base_url = "http://127.0.0.1:9".to_owned();
+        let planned = description(&config).await;
+        assert!(
+            planned.starts_with("RULE: the user set up a decision model to lay views out."),
+            "{planned}"
+        );
+        assert!(planned.contains("do NOT send `widgets`"), "{planned}");
+        assert!(!alone.contains("decision model"), "{alone}");
+        // What follows the rule is the same text, less the word on widgets.
+        let after_rule = planned
+            .split_once("Show the user")
+            .expect("the common text")
+            .1;
+        assert_eq!(
+            alone
+                .replace("from `datasets` and `widgets`;", "from `datasets`;")
+                .strip_prefix("Show the user"),
+            Some(after_rule)
+        );
     }
 
     #[tokio::test]

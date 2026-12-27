@@ -32,6 +32,10 @@ use std::time::Duration;
 /// Max tokens for tool output before truncation (head + tail preserved).
 pub const TOOL_OUTPUT_MAX_TOKENS: usize = 10_000;
 
+/// How long a decision model may take over one request, in milliseconds.
+/// Default for `decision.timeout_ms`.
+pub const DECISION_TIMEOUT_MS: u64 = 3_000;
+
 /// Token budget for skill metadata + instruction context in the system
 /// prompt. Default cap for `SkillsConfig::max_context_tokens`; also the
 /// threshold asserted by the built-in skills metadata test.

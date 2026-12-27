@@ -11,7 +11,7 @@ use cortex::db::{ArtifactRow, Database};
 use protocols::artifacts::artifacts_server::Artifacts;
 use protocols::artifacts::{
     Artifact, ArtifactContent, ArtifactContentRequest, ArtifactId, ArtifactList, ArtifactSummary,
-    ArtifactVersion, Empty, ListArtifactsRequest,
+    ArtifactVersion, DecisionCatalog, DecisionProvider, Empty, ListArtifactsRequest,
 };
 use tonic::{Request, Response, Status as TStatus};
 
@@ -30,6 +30,29 @@ fn internal(what: &str, e: impl std::fmt::Display) -> TStatus {
 
 fn not_found() -> TStatus {
     TStatus::not_found("no such artifact")
+}
+
+/// The decision models a person can pick, and whether the one the settings
+/// name can be asked. Split out of the RPC so a test can give it settings.
+pub async fn decision_catalog(config: &Config) -> DecisionCatalog {
+    let problem = cortex::decision::problem(config).await;
+    DecisionCatalog {
+        providers: cortex::decision::providers()
+            .map(|row| DecisionProvider {
+                id: row.info.id.to_owned(),
+                label: row.info.label.to_owned(),
+                needs_key: row.info.needs_key(),
+                key_url: row.info.key_url.to_owned(),
+                default_model: row.info.default_model.to_owned(),
+                has_key: row.api_key(config).is_some(),
+                key_label: row.info.key_name(),
+                key_id: row.key_id.to_owned(),
+                needs_base_url: row.needs_base_url,
+            })
+            .collect(),
+        ready: config.decision.enabled() && problem.is_empty(),
+        problem,
+    }
 }
 
 async fn db() -> Result<Database, TStatus> {
@@ -169,5 +192,15 @@ impl Artifacts for ArtifactsSvc {
         } else {
             Err(not_found())
         }
+    }
+
+    async fn get_decision_catalog(
+        &self,
+        _req: Request<Empty>,
+    ) -> Result<Response<DecisionCatalog>, TStatus> {
+        let config = Config::load_from_db()
+            .await
+            .map_err(|e| internal("read the settings", e))?;
+        Ok(Response::new(decision_catalog(&config).await))
     }
 }

@@ -26,6 +26,10 @@ A page cannot reach the internet. To let pages use a site (a script library,
 your own API), name it under More options in the same settings page, or with
 `borg settings set artifacts.page_allowed_hosts "cdn.example.com"`.
 
+A decision model can plan the layout of a view (see "Layout planning"). Pick
+one under More options in the same settings page, or in the TUI under
+`/settings` → Decision model. None is set by default, and nothing needs one.
+
 ## How it works
 
 A view is data and a layout, never code. The agent calls the `artifact` tool
@@ -77,6 +81,69 @@ Rules that hold the parts together:
 
 Limits: 5,000 rows and 50 columns per data set, 12 data sets, 40 widgets,
 8 filters, 2 MB per version.
+
+## Layout planning
+
+A view the agent gives no `widgets` for is laid out by code
+(`crates/cortex/src/artifacts/planner.rs`): headline numbers, a chart over
+time, charts by category, the table. Code owns the order, the widths, the
+titles and the limits. What it cannot read off the data is what the person
+asked to see, and that comes from one of two places:
+
+| Who decides which numbers and splits | When |
+|---|---|
+| The agent, by writing `widgets` | Always accepted; nothing is planned |
+| Fixed rules over the shape of the data | No `widgets`, no decision model |
+| A decision model, then the same code | No `widgets`, `decision.provider` set |
+| Fixed rules, and the tool's answer says why | The decision model failed, timed out or is not ready |
+
+A decision model (`crates/cortex/src/decision/`) answers small typed
+questions with numbers, not prose: a probability, one of a set, a place on a
+scale. The planner asks one request of independent questions: how much the
+request is about each number column, whether it splits by each other column,
+how each number aggregates, and which kind of chart it names. The answers
+move the same signals the rules set, and thresholds in the planner decide
+what they are worth. No answer can make a view fail: the layout goes through
+the same check as one the agent wrote.
+
+Rules:
+
+- **The model sees the request and the shape of the data**: column names,
+  types, units and how many values, and three sample values of each column
+  a question is about. A column that is a list of names (more than 30
+  values) or holds one value is there by its name only. Never the rows.
+  Every text value sent is masked for secrets first, a sample before it is
+  cut to length. Column names are sent as they are.
+- **The request is `intent`, else the title the call gave**, cut at 500
+  characters. A call that brings neither is laid out by the rules and
+  nothing is sent.
+- **It is asked once per request and data shape.** The answers are kept in
+  memory (64 plans), so the same request over the same data costs one call.
+- **It has its own short time limit** (`decision.timeout_ms`, 3 s, at most
+  20 s). A busy provider is retried once, and only when it names a wait of
+  2 s or less.
+- **What a provider says when it refuses a request goes to the log**, not to
+  the agent: the agent is told the status only.
+- **`providers.outbound_allowed` off** leaves only a decision model on this
+  machine or network. A plain-`http` address is taken only there.
+- **Its cost is in the usage log**, under its provider and model.
+- **With a decision model set up, the tool's description changes**: the
+  agent is told to leave `widgets` out and give `intent`. Without one, or
+  with one that lacks its key or its address, it is told to write `widgets`,
+  which it does better than the rules.
+
+Providers are rows in `cortex::decision` (`typesafe`, and `custom` for the
+same wire format at an address of your own). The apps read them through
+`Artifacts.GetDecisionCatalog` and name none themselves. A key is saved by
+the apps under the provider's `key_id`, by the TUI in `decision.api_key`, or
+read from the provider's environment variable. `custom` is also the name of
+a chat provider, so its key is filed as `decision-custom`. `decision.api_key`
+is used before the other two and goes to whichever provider is set, so a
+change of `decision.provider` clears it; the keys the apps save are filed by
+provider and stay.
+
+The thresholds were set by hand against the rules. They have not been tuned
+against a real decision model yet.
 
 ## Pages
 

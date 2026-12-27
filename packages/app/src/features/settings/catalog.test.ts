@@ -23,6 +23,10 @@ describe("advancedCategoryOf", () => {
     expect(category.page?.path).toBe("/settings/views");
   });
 
+  it("files the decision model that plans a view's layout with the views", () => {
+    expect(advancedCategoryOf("decision.timeout_ms").page?.path).toBe("/settings/views");
+  });
+
   it("files the undo-point switch under Security, beside the sandbox", () => {
     expect(advancedCategoryOf("checkpoints.enabled").name).toBe("Security");
     expect(advancedCategoryOf("sandbox.enabled").name).toBe("Security");

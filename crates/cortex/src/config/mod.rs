@@ -4,6 +4,7 @@ pub mod checkpoints;
 pub mod computer_use;
 pub mod consolidation;
 pub mod data;
+pub mod decision;
 pub mod discovery;
 pub mod gateway;
 pub mod goals;
@@ -55,6 +56,7 @@ pub use checkpoints::CheckpointsConfig;
 pub use computer_use::*;
 pub use consolidation::*;
 pub use data::*;
+pub use decision::DecisionConfig;
 pub use discovery::DiscoveryConfig;
 pub use gateway::*;
 pub use goals::*;
@@ -308,6 +310,9 @@ pub struct Config {
     /// Views Borg makes for the person, shown beside the conversation.
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
+    /// The decision model Borg may ask for small typed judgments.
+    #[serde(default)]
+    pub decision: DecisionConfig,
     /// Subprocess process registry — orphan thresholds and auto-reap
     /// whitelist. Consumed by the maintenance sweep.
     #[serde(default)]

@@ -197,6 +197,19 @@ const BASE_URL_KEY: &str = "llm.base_url";
 /// provider's own variable here, so it belongs to that provider too.
 const API_KEY_ENV_KEY: &str = "llm.api_key_env";
 
+/// The setting that selects the decision model's provider.
+const DECISION_PROVIDER_KEY: &str = "decision.provider";
+
+/// A key typed for the decision model. It is sent to whichever provider is
+/// set, so it belongs to the one that was set when it was typed.
+const DECISION_API_KEY_KEY: &str = "decision.api_key";
+
+/// A decision provider as stored, or `None` for no provider (`none`, empty).
+fn decision_provider(stored: &str) -> Option<String> {
+    let id = stored.trim().to_ascii_lowercase();
+    (!id.is_empty() && id != "none").then_some(id)
+}
+
 /// True when a write of `new` over `prior` moves to a different provider.
 /// A first selection (no prior provider) is not a change: a fresh install
 /// has no endpoint of an earlier provider to clear.
@@ -264,6 +277,10 @@ impl SettingsResolver {
             self.reset_route_on_provider_change(prev.as_deref(), value)
                 .await?;
         }
+        if key == DECISION_PROVIDER_KEY {
+            self.drop_decision_key_on_provider_change(prev.as_deref(), value)
+                .await?;
+        }
         self.db.set_setting(key, value).await?;
         emit_settings_changed_if_relevant(key, prev.as_deref(), Some(value)).await;
         if key == PROVIDER_KEY {
@@ -302,6 +319,10 @@ impl SettingsResolver {
             self.reset_route_on_provider_change(prev.as_deref(), &default_value)
                 .await?;
         }
+        if key == DECISION_PROVIDER_KEY {
+            self.drop_decision_key_on_provider_change(prev.as_deref(), &default_value)
+                .await?;
+        }
         self.db.set_setting(key, &default_value).await?;
         emit_settings_changed_if_relevant(key, prev.as_deref(), Some(&default_value)).await;
         if key == PROVIDER_KEY {
@@ -316,6 +337,55 @@ impl SettingsResolver {
         if crate::heartbeat_task::is_schedule_key(key) {
             crate::heartbeat_task::sync_schedule(&self.db).await?;
         }
+        Ok(())
+    }
+
+    /// Take the `decision.api_key` setting away when the decision model's
+    /// provider is left for another, or for none. That key is sent to
+    /// whichever provider is set: kept, a key typed for a hosted provider
+    /// would go to the address of a custom one. The keys saved per provider
+    /// in the apps (`credentials.{provider}`) are filed by provider and stay.
+    ///
+    /// Run before the provider row is written, and a failure is propagated:
+    /// the new provider is never stored beside the key of the old one. A
+    /// key typed before any provider was picked is for the one picked next,
+    /// and stays.
+    async fn drop_decision_key_on_provider_change(
+        &self,
+        prior_provider: Option<&str>,
+        new_provider: &str,
+    ) -> Result<()> {
+        let Some(prior) = prior_provider.and_then(decision_provider) else {
+            return Ok(());
+        };
+        if decision_provider(new_provider).as_deref() == Some(prior.as_str()) {
+            return Ok(());
+        }
+        // A key the organization fixed is not the old provider's leftover.
+        if self
+            .db
+            .managed_settings()
+            .is_some_and(|m| m.is_managed(DECISION_API_KEY_KEY))
+        {
+            return Ok(());
+        }
+        let stale = self.db.get_setting(DECISION_API_KEY_KEY).await?;
+        if stale.as_deref().is_none_or(|key| key.trim().is_empty()) {
+            return Ok(());
+        }
+        self.db
+            .set_setting(DECISION_API_KEY_KEY, "")
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to clear {DECISION_API_KEY_KEY}; the {DECISION_PROVIDER_KEY} is not changed"
+                )
+            })?;
+        tracing::info!(
+            from = prior.as_str(),
+            to = new_provider,
+            "settings: decision provider changed; cleared the key typed for the previous one"
+        );
         Ok(())
     }
 
@@ -600,9 +670,11 @@ impl SettingsResolver {
     /// endpoint of the old provider would stay. For all other keys the
     /// value feeds the audit row only, and the write continues.
     async fn read_prior(&self, key: &str) -> Result<Option<String>> {
-        if key == PROVIDER_KEY {
+        // A provider change resets what belonged to the old provider, so
+        // which one that was must be known.
+        if key == PROVIDER_KEY || key == DECISION_PROVIDER_KEY {
             return self.db.get_setting(key).await.with_context(|| {
-                format!("Failed to read the current {PROVIDER_KEY}; the setting is not changed")
+                format!("Failed to read the current {key}; the setting is not changed")
             });
         }
         Ok(self.read_prior_for_audit(key).await)
@@ -1008,6 +1080,163 @@ mod tests {
             }
         }
         resolver.resolve().await.unwrap().llm.base_url
+    }
+
+    #[tokio::test]
+    async fn a_key_typed_for_one_decision_model_is_not_kept_for_the_next() {
+        const KEY: &str = r#"{"source":"literal","value":"dk-for-the-first"}"#;
+        // Each case: the writes in order (`None` is an unset), and whether
+        // the key is still there after them.
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, &[(&str, Option<&str>)], bool)] = &[
+            (
+                "to another provider",
+                &[
+                    ("decision.provider", Some("typesafe")),
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.provider", Some("custom")),
+                ],
+                false,
+            ),
+            (
+                "off, then to another provider",
+                &[
+                    ("decision.provider", Some("typesafe")),
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.provider", Some("none")),
+                    ("decision.provider", Some("custom")),
+                ],
+                false,
+            ),
+            (
+                "unset of the provider",
+                &[
+                    ("decision.provider", Some("custom")),
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.provider", None),
+                ],
+                false,
+            ),
+            (
+                "the same provider again, in another case",
+                &[
+                    ("decision.provider", Some("typesafe")),
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.provider", Some(" TypeSafe ")),
+                ],
+                true,
+            ),
+            (
+                "the key typed first, then the first provider",
+                &[
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.provider", Some("typesafe")),
+                ],
+                true,
+            ),
+            (
+                "another setting of the decision model",
+                &[
+                    ("decision.provider", Some("custom")),
+                    ("decision.api_key", Some(KEY)),
+                    ("decision.base_url", Some("http://127.0.0.1:9")),
+                    ("decision.model", Some("m-2")),
+                ],
+                true,
+            ),
+        ];
+        for (name, writes, kept) in cases {
+            let resolver = test_resolver().await;
+            for (key, value) in *writes {
+                match value {
+                    Some(value) => {
+                        resolver.set(key, value).await.unwrap();
+                    }
+                    None => resolver.unset(key).await.unwrap(),
+                }
+            }
+            let config = resolver.resolve().await.unwrap();
+            assert_eq!(config.decision.api_key.is_some(), *kept, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_decision_provider_leaves_the_key_where_it_was() {
+        let resolver = test_resolver().await;
+        resolver.set("decision.provider", "typesafe").await.unwrap();
+        resolver
+            .set("decision.api_key", r#"{"source":"literal","value":"dk-1"}"#)
+            .await
+            .unwrap();
+        assert!(resolver.set("decision.provider", "nobody").await.is_err());
+        let config = resolver.resolve().await.unwrap();
+        assert_eq!(config.decision.provider, "typesafe");
+        assert!(config.decision.api_key.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_decision_model_settings_read_back_what_was_set() {
+        let resolver = test_resolver().await;
+        // (key, what is set, what is read back)
+        let rows = [
+            ("decision.provider", "Custom", "custom"),
+            ("decision.provider", "", "none"),
+            ("decision.provider", "none", "none"),
+            ("decision.provider", "typesafe", "typesafe"),
+            ("decision.model", "m-2", "m-2"),
+            (
+                "decision.base_url",
+                "http://127.0.0.1:9",
+                "http://127.0.0.1:9",
+            ),
+            ("decision.timeout_ms", "1500", "1500"),
+        ];
+        for (key, set, read) in rows {
+            resolver.set(key, set).await.unwrap();
+            let config = resolver.resolve().await.unwrap();
+            assert_eq!(
+                config_value_for_key(&config, key).as_deref(),
+                Some(read),
+                "{key} = {set:?}"
+            );
+        }
+        // What cannot be a setting is refused, and what was set stays.
+        for (key, bad) in [
+            ("decision.provider", "nobody"),
+            ("decision.timeout_ms", "50"),
+            ("decision.timeout_ms", "120000"),
+            ("decision.api_key", "not json"),
+        ] {
+            assert!(resolver.set(key, bad).await.is_err(), "{key} = {bad:?}");
+        }
+        let config = resolver.resolve().await.unwrap();
+        assert_eq!(config.decision.provider, "typesafe");
+        assert_eq!(config.decision.timeout_ms, 1500);
+        // A key is stored as a reference and shown masked.
+        resolver
+            .set(
+                "decision.api_key",
+                r#"{"source":"literal","value":"dk-very-secret"}"#,
+            )
+            .await
+            .unwrap();
+        let config = resolver.resolve().await.unwrap();
+        let shown = config_value_for_key(&config, "decision.api_key").unwrap();
+        assert!(!shown.is_empty());
+        assert!(!shown.contains("dk-very-secret"), "{shown}");
+        assert_eq!(
+            config.decision.api_key.as_ref().unwrap().resolve().unwrap(),
+            "dk-very-secret"
+        );
+    }
+
+    #[test]
+    fn the_tui_offers_every_decision_provider_and_no_other() {
+        let offered = tui_select_choices("decision.provider").expect("the picker has choices");
+        let known: Vec<&str> = std::iter::once("none")
+            .chain(crate::decision::providers().map(|p| p.info.id))
+            .collect();
+        assert_eq!(offered, known);
     }
 
     #[tokio::test]
