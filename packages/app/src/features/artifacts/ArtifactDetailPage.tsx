@@ -65,10 +65,21 @@ export function ArtifactDetailPage() {
     </div>
   ) : undefined;
 
+  // A page is a frame that takes the height left under the links and scrolls
+  // in itself; a view is as tall as its widgets and the column scrolls.
+  const isPage = summary?.kind === "page";
+  const edge = isMobile ? "px-[22px] pt-4" : "px-[38px] pt-[26px]";
+
   return (
     <PageChrome title={title} headerActions={actions}>
-      <div className={scrollCol(isMobile, "px-[38px] pt-[26px] pb-[38px]")}>
-        <div className="mb-4 flex items-center gap-4">
+      <div
+        className={
+          isPage
+            ? "flex min-h-0 flex-1 flex-col"
+            : scrollCol(isMobile, "px-[38px] pt-[26px] pb-[38px]")
+        }
+      >
+        <div className={`mb-4 flex flex-none items-center gap-4 ${isPage ? edge : ""}`}>
           <BackLink to="/views" label="Views" />
           {summary && summary.sessionId !== "" && (
             <BackLink to={`/c/${summary.sessionId}`} label="Conversation" />
@@ -79,7 +90,7 @@ export function ArtifactDetailPage() {
         {remove.error && (
           <div
             role="alert"
-            className="mb-4 rounded-[10px] border border-alert bg-alert-soft px-4 py-3 text-[12.5px] leading-[1.45] text-ink2"
+            className={`mb-4 flex-none rounded-[10px] border border-alert bg-alert-soft px-4 py-3 text-[12.5px] leading-[1.45] text-ink2 ${isPage ? "mx-[22px]" : ""}`}
           >
             {remove.error.message}
           </div>
@@ -88,15 +99,17 @@ export function ArtifactDetailPage() {
             draw before that would show the newest, then change to the one the
             link names. A view that is gone still gets its own report. */}
         {detail.state !== "loading" && (
-          <ArtifactView
-            id={id}
-            version={version}
-            sendHint={
-              summary && summary.sessionId !== ""
-                ? "To fill this in, open it from the conversation."
-                : undefined
-            }
-          />
+          <div className={isPage ? "min-h-0 flex-1 border-t border-line2" : undefined}>
+            <ArtifactView
+              id={id}
+              version={version}
+              sendHint={
+                summary && summary.sessionId !== ""
+                  ? "To fill this in, open it from the conversation."
+                  : undefined
+              }
+            />
+          </div>
         )}
       </div>
     </PageChrome>

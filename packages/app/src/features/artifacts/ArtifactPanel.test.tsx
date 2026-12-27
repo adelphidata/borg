@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { BorgError, GrpcStatus } from "@borg/client";
 import { Route, Routes, useLocation } from "react-router-dom";
+import { ThemeProvider } from "@borg/ui";
 import { fakeDaemon, renderApp, type UnaryTable } from "../../test/harness";
 import { content, summary, version, viewJson } from "../../test/artifacts";
 import { ArtifactPanel } from "./ArtifactPanel";
@@ -151,5 +152,40 @@ describe("ArtifactPanel", () => {
   it("reports a view that is gone", async () => {
     mount({ GetArtifactContent: new BorgError(GrpcStatus.NotFound, "no such artifact") });
     await waitFor(() => expect(screen.getByText("Could not load this view.")).toBeTruthy());
+  });
+});
+
+describe("ArtifactPanel with a page", () => {
+  const page = { id: "viewaaaa", version: 1, kind: "page", title: "Clock" };
+
+  function mountPage(policy: string) {
+    const daemon = fakeDaemon({
+      GetArtifact: { summary: summary({ kind: "page", title: "Clock" }), versions: [version(1)] },
+      GetArtifactContent: content({
+        kind: "page",
+        title: "Clock",
+        content: "<h1>Clock</h1><script>tick()</script>",
+        policy,
+      }),
+    });
+    return renderApp(<ArtifactPanel artifact={page} onClose={vi.fn()} />, {
+      daemon,
+      wrapper: (children) => <ThemeProvider>{children}</ThemeProvider>,
+    });
+  }
+
+  it("frames the page under its policy", async () => {
+    mountPage("default-src 'none'");
+    const frame = await screen.findByTitle("Clock");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame.getAttribute("srcdoc")).toContain("default-src 'none'");
+  });
+
+  it("does not show a page that comes with no policy", async () => {
+    // Without the policy the page would have the network.
+    const { container } = mountPage("  ");
+    expect((await screen.findByRole("alert")).textContent).toContain("cannot show this yet");
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).not.toContain("tick()");
   });
 });

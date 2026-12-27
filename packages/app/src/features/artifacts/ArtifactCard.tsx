@@ -3,7 +3,7 @@ import type { ArtifactRef } from "./artifactRef";
 import { useOpenArtifact } from "./openArtifact";
 
 /** What each kind is called on a card. A kind this app does not know is a view. */
-const KIND_LABEL: Record<string, string> = { view: "View" };
+const KIND_LABEL: Record<string, string> = { view: "View", page: "Page" };
 
 /** The line under a card's title: what it is, and which version when not the first. */
 export function cardSubtitle(artifact: ArtifactRef): string {

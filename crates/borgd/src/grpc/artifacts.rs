@@ -6,6 +6,7 @@
 //! and maps the result to the wire.
 
 use cortex::artifacts::{self, store};
+use cortex::config::Config;
 use cortex::db::{ArtifactRow, Database};
 use protocols::artifacts::artifacts_server::Artifacts;
 use protocols::artifacts::{
@@ -135,12 +136,23 @@ impl Artifacts for ArtifactsSvc {
                 .map_or(row.title, |v| v.title)
         };
         let content = String::from_utf8(bytes).map_err(|e| internal("read the artifact", e))?;
+        // A page is shown under the policy of the moment, not of the day it
+        // was made: a host the owner allows or takes away counts at once.
+        let policy = if row.kind == artifacts::Kind::Page.as_str() {
+            let config = Config::load_from_db()
+                .await
+                .map_err(|e| internal("read the settings", e))?;
+            artifacts::page::policy(&config.artifacts.page_allowed_hosts)
+        } else {
+            String::new()
+        };
         Ok(Response::new(ArtifactContent {
             id: row.id,
             version,
             kind: row.kind,
             title,
             content,
+            policy,
         }))
     }
 

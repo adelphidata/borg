@@ -29,7 +29,10 @@ export interface ArtifactSummary {
   id: string;
   /** The conversation it was made in. */
   sessionId: string;
-  /** "view": data sets and a layout of widgets, as JSON. */
+  /**
+   * "view": data sets and a layout of widgets, as JSON. "page": one HTML
+   * file.
+   */
   kind: string;
   title: string;
   /** The newest version; versions count up from 1. */
@@ -70,8 +73,16 @@ export interface ArtifactContent {
   kind: string;
   /** The title at this version. */
   title: string;
-  /** For a view, the checked view as JSON. */
+  /**
+   * For a view, the checked view as JSON. For a page, its HTML as the model
+   * wrote it: untrusted, to be shown only in a frame that has no origin.
+   */
   content: string;
+  /**
+   * For a page, the content security policy that must stand in front of it
+   * in that frame. Empty for a view.
+   */
+  policy: string;
 }
 
 function createBaseEmpty(): Empty {
@@ -826,7 +837,7 @@ export const ArtifactContentRequest: MessageFns<ArtifactContentRequest> = {
 };
 
 function createBaseArtifactContent(): ArtifactContent {
-  return { id: "", version: 0, kind: "", title: "", content: "" };
+  return { id: "", version: 0, kind: "", title: "", content: "", policy: "" };
 }
 
 export const ArtifactContent: MessageFns<ArtifactContent> = {
@@ -845,6 +856,9 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
     }
     if (message.content !== "") {
       writer.uint32(42).string(message.content);
+    }
+    if (message.policy !== "") {
+      writer.uint32(50).string(message.policy);
     }
     return writer;
   },
@@ -902,6 +916,14 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
             message.content = reader.string();
             continue;
           }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.policy = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -921,6 +943,7 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
       kind: isSet(object.kind) ? globalThis.String(object.kind) : "",
       title: isSet(object.title) ? globalThis.String(object.title) : "",
       content: isSet(object.content) ? globalThis.String(object.content) : "",
+      policy: isSet(object.policy) ? globalThis.String(object.policy) : "",
     };
   },
 
@@ -941,6 +964,9 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
     if (message.content !== "") {
       obj.content = message.content;
     }
+    if (message.policy !== "") {
+      obj.policy = message.policy;
+    }
     return obj;
   },
 
@@ -954,6 +980,7 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
     message.kind = object.kind ?? "";
     message.title = object.title ?? "";
     message.content = object.content ?? "";
+    message.policy = object.policy ?? "";
     return message;
   },
 };

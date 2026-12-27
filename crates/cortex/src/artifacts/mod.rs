@@ -7,9 +7,11 @@
 //! ([`crate::db::ArtifactRow`]); the content of each version is a file in
 //! the Borg's home ([`store`]).
 //!
-//! A `view` is the one kind so far: data sets and a layout over a closed
-//! catalog of widgets ([`spec`]), drawn by the clients' own components.
+//! A `view` is data sets and a layout over a closed catalog of widgets
+//! ([`spec`]), drawn by the clients' own components. A `page` is one HTML
+//! file the model wrote ([`page`]), shown as untrusted content in a frame.
 
+pub mod page;
 pub mod spec;
 pub mod store;
 
@@ -29,18 +31,22 @@ pub const UNTITLED: &str = "Untitled";
 pub enum Kind {
     /// A [`spec::ViewSpec`] as JSON.
     View,
+    /// One self-contained HTML file.
+    Page,
 }
 
 impl Kind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::View => "view",
+            Self::Page => "page",
         }
     }
 
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "view" => Some(Self::View),
+            "page" => Some(Self::Page),
             _ => None,
         }
     }
@@ -49,6 +55,7 @@ impl Kind {
     const fn extension(self) -> &'static str {
         match self {
             Self::View => "json",
+            Self::Page => "html",
         }
     }
 }

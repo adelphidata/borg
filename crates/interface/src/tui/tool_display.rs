@@ -44,10 +44,12 @@ pub enum ToolDisplayCategory {
     Listed {
         what: String,
     },
-    /// The agent built, changed or read a view. A terminal cannot draw one, so
-    /// the row names it and says where it shows.
+    /// The agent built, changed or read a view or a page. A terminal cannot
+    /// draw one, so the row names it and says where it shows.
     View {
         verb: &'static str,
+        /// `view` or `page`.
+        noun: &'static str,
         title: Option<String>,
         saved: bool,
     },
@@ -199,7 +201,17 @@ pub fn classify_tool(name: &str, args_json: &str) -> ToolDisplayCategory {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(ToString::to_string);
-            ToolDisplayCategory::View { verb, title, saved }
+            // A change names no kind; what it carries tells a page.
+            let page = args["kind"].as_str() == Some("page")
+                || !args["html"].is_null()
+                || !args["edits"].is_null();
+            let noun = if page { "page" } else { "view" };
+            ToolDisplayCategory::View {
+                verb,
+                noun,
+                title,
+                saved,
+            }
         }
         "list_skills" => ToolDisplayCategory::Listed {
             what: "skills".to_string(),
@@ -276,8 +288,10 @@ pub fn tool_header_spans(cat: &ToolDisplayCategory) -> Vec<Span<'static>> {
         ToolDisplayCategory::Listed { what } => {
             vec![Span::styled(format!("Listed {what}"), bold)]
         }
-        ToolDisplayCategory::View { verb, title, .. } => {
-            let mut spans = vec![Span::styled(format!("{verb} view"), bold)];
+        ToolDisplayCategory::View {
+            verb, noun, title, ..
+        } => {
+            let mut spans = vec![Span::styled(format!("{verb} {noun}"), bold)];
             if let Some(title) = title {
                 spans.push(Span::styled(format!(" {}", truncate(title, 60)), dim));
             }
@@ -380,7 +394,7 @@ pub fn tool_result_label(cat: &ToolDisplayCategory) -> String {
         ToolDisplayCategory::Browsed { action, .. } => format!("Browsed {action}"),
         ToolDisplayCategory::Tasks { action } => format!("Tasks {action}"),
         ToolDisplayCategory::Listed { what } => format!("Listed {what}"),
-        ToolDisplayCategory::View { verb, .. } => format!("{verb} view"),
+        ToolDisplayCategory::View { verb, noun, .. } => format!("{verb} {noun}"),
         ToolDisplayCategory::Generic { name, .. } => format!("Ran {name}"),
     }
 }
@@ -563,6 +577,21 @@ mod tests {
                 "Read view",
                 false,
                 "Read view",
+            ),
+            // A page is named as one, and its code stays out of the row.
+            (
+                r#"{"action":"create","kind":"page","title":"Loan calculator","html":"<h1>West</h1>"}"#
+                    .to_string(),
+                "Built page Loan calculator",
+                true,
+                "Built page",
+            ),
+            (
+                r#"{"action":"update","id":"viewaaaa","edits":[{"old":"West","new":"East"}]}"#
+                    .to_string(),
+                "Updated page",
+                true,
+                "Updated page",
             ),
         ];
         for (args, header, points_to_app, label) in cases {

@@ -14,9 +14,17 @@ the older ones stay.
 - **Views** in the navigation lists every view. It shows once there is one.
 - In a terminal the transcript names the view; open the app to see it.
 
+- For what charts and tables cannot show (a calculator, a small tool, a game)
+  Borg writes a **page**. It opens in the same panel. A button in a page can
+  put text in your message box; you send it.
+
 Turn the feature off in Settings → Advanced → Views, or with
 `borg settings set artifacts.enabled false`. Off, the agent has no tool for it
 and answers in text.
+
+A page cannot reach the internet. To let pages use a site (a script library,
+your own API), name it under More options in the same settings page, or with
+`borg settings set artifacts.page_allowed_hosts "cdn.example.com"`.
 
 ## How it works
 
@@ -30,6 +38,7 @@ draw a saved spec with their own components.
 | Part | Lives in |
 |---|---|
 | Spec, catalog, checks, limits | `crates/cortex/src/artifacts/spec.rs` |
+| Page rules: size, allowed hosts, policy, edits | `crates/cortex/src/artifacts/page.rs` |
 | Content on disk (`~/.borg/artifacts/<id>/v<n>.json.pub`) | `crates/cortex/src/artifacts/store.rs` |
 | Rows (`artifacts`, `artifact_versions`, `artifact_shares`) | `crates/cortex/src/db/artifacts.rs` |
 | The tool | `crates/cortex/src/tool/artifact.rs` |
@@ -68,3 +77,69 @@ Rules that hold the parts together:
 
 Limits: 5,000 rows and 50 columns per data set, 12 data sets, 40 widgets,
 8 filters, 2 MB per version.
+
+## Pages
+
+A page is one HTML file the model wrote (`kind: "page"`, stored as
+`v<n>.html.pub`). It is code nobody has read, so every surface shows it as
+untrusted content. Four things together keep it in:
+
+| What | Where | What it stops |
+|---|---|---|
+| A frame with no origin: `sandbox` without `allow-same-origin`, popups, top navigation or downloads | `PageFrame` in `packages/ui/src/view/PageFrame.tsx` | Reading the app, its storage and cookies; opening a window; replacing the app; saving a file with no click |
+| A content security policy in front of the page | made by `artifacts::page::policy`, sent as `ArtifactContent.policy`, placed by `framedPage` | Every load and every request (script, style, image, font, `fetch`, socket, form post), but for the allowed hosts |
+| `frame-src 'none'` on the app's own document | `apps/web/index.html`, `apps/desktop/index.html` | The frame going to an address, which could carry what the page holds |
+| A `will-frame-navigate` rule | `apps/desktop/electron/harden.ts` | The same, in the desktop app, where a policy cannot be argued with |
+
+Rules:
+
+- **The policy is made once, in Rust, from the settings of the moment.** The
+  apps place it and never write one. A page that arrives with no policy is not
+  shown.
+- **The policy stands before anything the page wrote**, so no script of the
+  page runs ahead of it.
+- **A host reaches the policy only if it is a host name.** `parse_hosts`
+  refuses anything else when the setting is written, and `policy` drops it
+  again when it reads what is stored.
+- **A stopped navigation is told to the person.** The browser empties a frame
+  whose navigation was refused. The frame then loads a second time, and the
+  app says what happened and offers the page again. So that one click does not
+  cost the page, the script in front of the page keeps a link click and a
+  form post from navigating, and scrolls to a `#place` in the page.
+- **A page talks to the app in one way.** `window.borg.send(text)` posts text
+  to the frame's parent. The app takes it only from that frame and only while
+  the frame holds the keyboard focus, cuts it at 4,000 characters, drops it
+  when it starts with `/`, and adds it to the message box. The focus stays in
+  the page: with the box in focus, the Enter a person meant for the page
+  would send what the page wrote. The same offer twice is one, and a box that
+  holds 8,000 characters takes no more. Nothing sends it but the person.
+- **A page gets no peer connection and no frame of its own.** The script in
+  front of the page takes away the WebRTC objects and takes out each frame
+  the page makes before it loads (a frame is a new window with all of those
+  objects). See the limits below.
+- **The model is told what a page cannot load.** `blocked_loads` names the
+  hosts a saved page asks for and the policy refuses, so the model can put
+  the code in the page.
+- **`edits` change a page in place.** Each `old` must be in the page once;
+  otherwise nothing is saved and the fault names the edit.
+
+### Known limits
+
+The policy stops a page from reading anything off the network. It does not
+make a page fully silent. Each of these was seen in Chrome on 2026-12-26:
+
+- **Resource hints.** `<link rel="preconnect">` opens a connection to a host
+  the page names, and `dns-prefetch` looks the name up. No request and no
+  bytes of the page go out, but the page chooses the name, so a name can
+  carry a few characters to a name server the writer of the page controls.
+  No policy a page can be given stops this.
+- **WebRTC.** Chrome does not apply the policy's `webrtc 'block'` rule and
+  sends packets to a server the page names. The script in front of the page
+  removes the objects and the frames that would bring them back. That stops
+  the plain route and the ones tested (a frame in the markup, made by script,
+  in a shadow tree made by script, through `innerHTML` and `document.write`).
+  It is script against script, so treat it as a barrier with gaps, not as
+  the wall the frame and the policy are.
+
+A page holds only what the model wrote into it and what the person types in
+it. Do not let a page hold a secret on the strength of "no network".

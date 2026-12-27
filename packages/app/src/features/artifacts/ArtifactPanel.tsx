@@ -17,11 +17,14 @@ export function ArtifactPanel({
   artifact,
   onClose,
   onSubmit,
+  onDraft,
 }: {
   artifact: ArtifactRef;
   onClose: () => void;
   /** Sends a filled form into the conversation. */
   onSubmit?: (message: string) => void;
+  /** Puts text a page offers into the message box. */
+  onDraft?: (text: string) => void;
 }) {
   const detail = useArtifact(artifact.id, artifact.version);
   const [picked, setPicked] = useState(artifact.version);
@@ -51,8 +54,13 @@ export function ArtifactPanel({
           <CloseIcon size={13} />
         </button>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <ArtifactView id={artifact.id} version={picked} onSubmit={onSubmit} />
+      {/* A page is a frame that fills the panel and scrolls in itself. */}
+      <div
+        className={
+          artifact.kind === "page" ? "min-h-0 flex-1" : "min-h-0 flex-1 overflow-y-auto p-4"
+        }
+      >
+        <ArtifactView id={artifact.id} version={picked} onSubmit={onSubmit} onDraft={onDraft} />
       </div>
     </aside>
   );

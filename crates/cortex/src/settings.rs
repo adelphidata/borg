@@ -2300,6 +2300,36 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_a_page_may_load_from_are_checked_when_they_are_set() {
+        let mut config = Config::default();
+        config
+            .apply_setting(
+                "artifacts.page_allowed_hosts",
+                "cdn.example.com, https://fonts.example.com/",
+            )
+            .unwrap();
+        assert_eq!(
+            config.artifacts.page_allowed_hosts,
+            ["cdn.example.com", "fonts.example.com"]
+        );
+        // What is no host name is refused whole, and what was set stays.
+        let refused = config
+            .apply_setting(
+                "artifacts.page_allowed_hosts",
+                "cdn.example.com; script-src *",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("is not a host name"), "{refused}");
+        assert_eq!(config.artifacts.page_allowed_hosts.len(), 2);
+        // Empty takes every host away again.
+        config
+            .apply_setting("artifacts.page_allowed_hosts", "")
+            .unwrap();
+        assert!(config.artifacts.page_allowed_hosts.is_empty());
+    }
+
+    #[test]
     fn dynamic_skill_entry_setting() {
         let mut config = Config::default();
         config
