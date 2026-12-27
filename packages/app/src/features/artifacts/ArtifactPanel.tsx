@@ -74,6 +74,7 @@ export function ArtifactPanel({
       {sharing && (
         <ShareDialog
           id={artifact.id}
+          kind={artifact.kind}
           title={title}
           version={picked}
           onClose={() => setSharing(false)}

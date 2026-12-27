@@ -15,6 +15,7 @@ pub mod checks;
 pub mod document;
 pub mod page;
 pub mod planner;
+pub mod requests;
 pub mod share;
 pub mod spec;
 pub mod store;

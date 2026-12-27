@@ -79,6 +79,8 @@ export interface NewShare {
   expiresInDays: number;
   /** What whoever opens the link must type first. Empty: nothing. */
   password: string;
+  /** Whether whoever opens the link may ask for another layout. */
+  allowRequests: boolean;
 }
 
 /** A link as it was made: its address is given this once. */

@@ -370,6 +370,13 @@ fn tables_state(datasets: &BTreeMap<String, Dataset>, profiles: &[Profile]) -> V
     )
 }
 
+/// Whether a decision model can be asked about `datasets` at all: they have
+/// a column, and no more columns than it is asked about.
+pub(crate) fn can_be_judged(datasets: &BTreeMap<String, Dataset>) -> bool {
+    let columns: usize = datasets.values().map(|data| data.columns.len()).sum();
+    (1..=MAX_JUDGED_COLUMNS).contains(&columns)
+}
+
 /// The shape of `datasets`, for another question than the layout's. `None`
 /// when there is too much of it to ask about.
 pub(crate) fn shape(datasets: &BTreeMap<String, Dataset>) -> Option<Value> {

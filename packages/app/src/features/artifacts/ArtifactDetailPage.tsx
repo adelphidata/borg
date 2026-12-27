@@ -92,6 +92,7 @@ export function ArtifactDetailPage() {
       {sharing && summary && (
         <ShareDialog
           id={summary.id}
+          kind={summary.kind}
           title={title}
           version={version}
           onClose={() => setSharing(false)}

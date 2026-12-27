@@ -155,6 +155,10 @@ pub struct NewShare {
     /// What whoever opens the link must type first. `None`, or nothing but
     /// spaces: the link alone opens it.
     pub password: Option<String>,
+    /// Whether whoever opens the link may ask for another layout of what it
+    /// shows (`artifacts::requests`). It is kept for a page too and means
+    /// nothing there: a page has no layout to plan.
+    pub allow_requests: bool,
 }
 
 /// Why no link was made, in words for the person who asked.
@@ -240,7 +244,7 @@ pub async fn create(
                 token_hash: &token_hash(&token),
                 version: new.version,
                 password_hash: password_hash.as_deref(),
-                allow_requests: false,
+                allow_requests: new.allow_requests,
                 // A day count of zero is a link that never opens: one day
                 // is the least a link lasts.
                 expires_at: new

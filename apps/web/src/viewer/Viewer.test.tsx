@@ -1,7 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { installMatchMedia } from "@borg/ui/test/matchMedia";
-import { DATA_ELEMENT, readCarried, Viewer, type Carried } from "./Viewer";
+import { DATA_ELEMENT, planAddress, readCarried, Viewer, type Carried } from "./Viewer";
 
 const DARK = "(prefers-color-scheme: dark)";
 let media: ReturnType<typeof installMatchMedia>;
@@ -158,5 +158,141 @@ describe("Viewer", () => {
     expect(media.controller(DARK).listenerCount()).toBe(1);
     unmount();
     expect(media.controller(DARK).listenerCount()).toBe(0);
+  });
+});
+
+describe("planAddress", () => {
+  it.each([
+    ["https://borg.example/a/abcd", "https://borg.example/a/abcd/plan"],
+    // What follows the path is not part of the link.
+    ["http://127.0.0.1:7842/a/abcd/?x=1#top", "http://127.0.0.1:7842/a/abcd/plan"],
+  ])("is the link a file was opened at, and /plan", (href, address) => {
+    expect(planAddress(href)).toBe(address);
+  });
+
+  it.each(["file:///Users/me/Downloads/sales.html", "about:blank", "not an address"])(
+    "is nothing for a file that came from no link",
+    (href) => {
+      expect(planAddress(href)).toBeNull();
+    },
+  );
+});
+
+describe("a view that takes requests", () => {
+  const LINK = "https://borg.example/a/abcd";
+  const BOX = "What do you want to see?";
+  /** Another layout of the same data: the count of rows in place of the sum. */
+  const ASKED = {
+    widgets: [
+      {
+        id: "w1",
+        type: "stat",
+        size: "small",
+        title: "Sales",
+        dataset: "sales",
+        value: { agg: "count" },
+      },
+    ],
+    filters: [],
+  };
+
+  function answer(status: number, body: unknown) {
+    return vi.fn(async () => new Response(JSON.stringify(body), { status }));
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reads the ticket the file carries, and none from a file with none", () => {
+    const text = JSON.stringify({ ...carried(), requests: { ticket: "9.abc" } });
+    expect(readCarried(fileWith(text))?.ticket).toBe("9.abc");
+    for (const requests of [undefined, null, {}, { ticket: "" }, { ticket: 7 }, "9.abc"]) {
+      const none = JSON.stringify({ ...carried(), requests });
+      expect(readCarried(fileWith(none))?.ticket).toBeUndefined();
+    }
+  });
+
+  it("has no box without a ticket, or in a copy saved to disk", () => {
+    const plain = render(<Viewer carried={carried()} href={LINK} />);
+    expect(screen.queryByLabelText(BOX)).toBeNull();
+    plain.unmount();
+    render(<Viewer carried={carried({ ticket: "9.abc" })} href="file:///tmp/sales.html" />);
+    expect(screen.queryByLabelText(BOX)).toBeNull();
+    expect(screen.getByText("$2,000")).toBeTruthy();
+  });
+
+  it("sends the words and the ticket to the link, and draws the layout that comes back", async () => {
+    const fetched = answer(200, ASKED);
+    vi.stubGlobal("fetch", fetched);
+    render(<Viewer carried={carried({ ticket: "9.abc" })} href={LINK} />);
+    // Nothing to send yet.
+    expect((screen.getByRole("button", { name: "Show" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "First layout" })).toBeNull();
+    fireEvent.change(screen.getByLabelText(BOX), { target: { value: "  how many sales " } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+
+    expect(await screen.findByText("Sales")).toBeTruthy();
+    expect(screen.queryByText("$2,000")).toBeNull();
+    const [address, sent] = fetched.mock.calls[0] as unknown as [string, RequestInit];
+    expect(address).toBe(`${LINK}/plan`);
+    expect(sent.method).toBe("POST");
+    // No cookie of the site the file came from goes with it.
+    expect(sent.credentials).toBe("omit");
+    expect(JSON.parse(sent.body as string)).toEqual({ request: "how many sales", ticket: "9.abc" });
+
+    // The first layout is one step back, and nothing was lost.
+    fireEvent.click(screen.getByRole("button", { name: "First layout" }));
+    expect(await screen.findByText("$2,000")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "First layout" })).toBeNull();
+  });
+
+  it("sends on Enter too", async () => {
+    const fetched = answer(200, ASKED);
+    vi.stubGlobal("fetch", fetched);
+    render(<Viewer carried={carried({ ticket: "9.abc" })} href={LINK} />);
+    const box = screen.getByLabelText(BOX);
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(fetched).not.toHaveBeenCalled();
+    fireEvent.change(box, { target: { value: "how many sales" } });
+    fireEvent.keyDown(box, { key: "a" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(fetched).toHaveBeenCalledTimes(1));
+  });
+
+  it("says why in the daemon's words when no layout comes back, and keeps the view", async () => {
+    vi.stubGlobal("fetch", answer(429, { error: "This link has had many requests." }));
+    render(<Viewer carried={carried({ ticket: "9.abc" })} href={LINK} />);
+    fireEvent.change(screen.getByLabelText(BOX), { target: { value: "anything" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("This link has had many requests.");
+    expect(screen.getByText("$2,000")).toBeTruthy();
+  });
+
+  it.each([
+    ["an answer that is no layout", () => answer(200, { widgets: "none" })],
+    ["a widget that is no widget", () => answer(200, { widgets: [7] })],
+    ["a refusal with no words", () => answer(503, {})],
+    [
+      "an answer that is not JSON",
+      () => vi.fn(async () => new Response("<html>", { status: 200 })),
+    ],
+    [
+      "no answer at all",
+      () =>
+        vi.fn(async () => {
+          throw new TypeError("Failed to fetch");
+        }),
+    ],
+  ])("keeps the view and says it cannot plan on %s", async (_, fetched) => {
+    vi.stubGlobal("fetch", fetched());
+    render(<Viewer carried={carried({ ticket: "9.abc" })} href={LINK} />);
+    fireEvent.change(screen.getByLabelText(BOX), { target: { value: "anything" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This cannot be planned right now. Try again later.",
+    );
+    expect(screen.getByText("$2,000")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "First layout" })).toBeNull();
   });
 });

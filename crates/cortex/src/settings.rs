@@ -2563,6 +2563,12 @@ mod tests {
         let mut config = Config::default();
         // What a Borg does when it was never told.
         assert!(config.artifacts.sharing_enabled);
+        // A stranger asks nothing of this Borg until its owner says so.
+        assert!(!config.artifacts.viewer_requests_enabled);
+        config
+            .apply_setting("artifacts.viewer_requests_enabled", "true")
+            .unwrap();
+        assert!(config.artifacts.viewer_requests_enabled);
         assert_eq!(config.artifacts.share_default_expiry_days, 7);
 
         config

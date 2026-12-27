@@ -155,6 +155,17 @@ export interface ShareReach {
    * setting turns them on: the apps then show no link and no switch for it.
    */
   linksOffered: boolean;
+  /**
+   * Whether a new link can be made to take requests: whoever opens it may
+   * ask, in a few words, for another layout of the view. It takes
+   * `artifacts.viewer_requests_enabled` and a decision model.
+   */
+  requestsOffered: boolean;
+  /**
+   * Whether a decision model is set to answer such requests. False: the
+   * switch for them does nothing yet.
+   */
+  requestsPossible: boolean;
 }
 
 export interface ShareFinding {
@@ -182,6 +193,11 @@ export interface CreateShareRequest {
    * opens it. It is kept only as a hash and is never sent back.
    */
   password: string;
+  /**
+   * Whether whoever opens the link may ask for another layout of the view.
+   * It means nothing for a page.
+   */
+  allowRequests: boolean;
 }
 
 export interface Share {
@@ -204,6 +220,8 @@ export interface Share {
   live: boolean;
   /** Whether the link asks for a password. The password itself is not kept. */
   hasPassword: boolean;
+  /** Whether the link was made to take requests. */
+  allowRequests: boolean;
 }
 
 export interface ShareCreated {
@@ -1475,6 +1493,8 @@ function createBaseShareReach(): ShareReach {
     canExport: false,
     maxExpiryDays: 0,
     linksOffered: false,
+    requestsOffered: false,
+    requestsPossible: false,
   };
 }
 
@@ -1500,6 +1520,12 @@ export const ShareReach: MessageFns<ShareReach> = {
     }
     if (message.linksOffered !== false) {
       writer.uint32(56).bool(message.linksOffered);
+    }
+    if (message.requestsOffered !== false) {
+      writer.uint32(64).bool(message.requestsOffered);
+    }
+    if (message.requestsPossible !== false) {
+      writer.uint32(72).bool(message.requestsPossible);
     }
     return writer;
   },
@@ -1573,6 +1599,22 @@ export const ShareReach: MessageFns<ShareReach> = {
             message.linksOffered = reader.bool();
             continue;
           }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.requestsOffered = reader.bool();
+            continue;
+          }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.requestsPossible = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1614,6 +1656,16 @@ export const ShareReach: MessageFns<ShareReach> = {
         : isSet(object.links_offered)
         ? globalThis.Boolean(object.links_offered)
         : false,
+      requestsOffered: isSet(object.requestsOffered)
+        ? globalThis.Boolean(object.requestsOffered)
+        : isSet(object.requests_offered)
+        ? globalThis.Boolean(object.requests_offered)
+        : false,
+      requestsPossible: isSet(object.requestsPossible)
+        ? globalThis.Boolean(object.requestsPossible)
+        : isSet(object.requests_possible)
+        ? globalThis.Boolean(object.requests_possible)
+        : false,
     };
   },
 
@@ -1640,6 +1692,12 @@ export const ShareReach: MessageFns<ShareReach> = {
     if (message.linksOffered !== false) {
       obj.linksOffered = message.linksOffered;
     }
+    if (message.requestsOffered !== false) {
+      obj.requestsOffered = message.requestsOffered;
+    }
+    if (message.requestsPossible !== false) {
+      obj.requestsPossible = message.requestsPossible;
+    }
     return obj;
   },
 
@@ -1655,6 +1713,8 @@ export const ShareReach: MessageFns<ShareReach> = {
     message.canExport = object.canExport ?? false;
     message.maxExpiryDays = object.maxExpiryDays ?? 0;
     message.linksOffered = object.linksOffered ?? false;
+    message.requestsOffered = object.requestsOffered ?? false;
+    message.requestsPossible = object.requestsPossible ?? false;
     return message;
   },
 };
@@ -1816,7 +1876,7 @@ export const ShareChecks: MessageFns<ShareChecks> = {
 };
 
 function createBaseCreateShareRequest(): CreateShareRequest {
-  return { artifactId: "", version: 0, expiresInDays: 0, password: "" };
+  return { artifactId: "", version: 0, expiresInDays: 0, password: "", allowRequests: false };
 }
 
 export const CreateShareRequest: MessageFns<CreateShareRequest> = {
@@ -1832,6 +1892,9 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     }
     if (message.password !== "") {
       writer.uint32(34).string(message.password);
+    }
+    if (message.allowRequests !== false) {
+      writer.uint32(40).bool(message.allowRequests);
     }
     return writer;
   },
@@ -1881,6 +1944,14 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
             message.password = reader.string();
             continue;
           }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.allowRequests = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1907,6 +1978,11 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
         ? globalThis.Number(object.expires_in_days)
         : 0,
       password: isSet(object.password) ? globalThis.String(object.password) : "",
+      allowRequests: isSet(object.allowRequests)
+        ? globalThis.Boolean(object.allowRequests)
+        : isSet(object.allow_requests)
+        ? globalThis.Boolean(object.allow_requests)
+        : false,
     };
   },
 
@@ -1924,6 +2000,9 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     if (message.password !== "") {
       obj.password = message.password;
     }
+    if (message.allowRequests !== false) {
+      obj.allowRequests = message.allowRequests;
+    }
     return obj;
   },
 
@@ -1936,6 +2015,7 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     message.version = object.version ?? 0;
     message.expiresInDays = object.expiresInDays ?? 0;
     message.password = object.password ?? "";
+    message.allowRequests = object.allowRequests ?? false;
     return message;
   },
 };
@@ -1952,6 +2032,7 @@ function createBaseShare(): Share {
     openCount: 0,
     live: false,
     hasPassword: false,
+    allowRequests: false,
   };
 }
 
@@ -1986,6 +2067,9 @@ export const Share: MessageFns<Share> = {
     }
     if (message.hasPassword !== false) {
       writer.uint32(80).bool(message.hasPassword);
+    }
+    if (message.allowRequests !== false) {
+      writer.uint32(88).bool(message.allowRequests);
     }
     return writer;
   },
@@ -2083,6 +2167,14 @@ export const Share: MessageFns<Share> = {
             message.hasPassword = reader.bool();
             continue;
           }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.allowRequests = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2135,6 +2227,11 @@ export const Share: MessageFns<Share> = {
         : isSet(object.has_password)
         ? globalThis.Boolean(object.has_password)
         : false,
+      allowRequests: isSet(object.allowRequests)
+        ? globalThis.Boolean(object.allowRequests)
+        : isSet(object.allow_requests)
+        ? globalThis.Boolean(object.allow_requests)
+        : false,
     };
   },
 
@@ -2170,6 +2267,9 @@ export const Share: MessageFns<Share> = {
     if (message.hasPassword !== false) {
       obj.hasPassword = message.hasPassword;
     }
+    if (message.allowRequests !== false) {
+      obj.allowRequests = message.allowRequests;
+    }
     return obj;
   },
 
@@ -2188,6 +2288,7 @@ export const Share: MessageFns<Share> = {
     message.openCount = object.openCount ?? 0;
     message.live = object.live ?? false;
     message.hasPassword = object.hasPassword ?? false;
+    message.allowRequests = object.allowRequests ?? false;
     return message;
   },
 };

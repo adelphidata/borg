@@ -86,6 +86,33 @@ pub fn document(
     content: &str,
     hosts: &[String],
 ) -> Document {
+    made(viewer, kind, title, content, hosts, None)
+}
+
+/// The file for a view behind a link that takes requests
+/// (`artifacts::requests`).
+///
+/// It differs from [`document`] in two things. Its policy lets the viewer
+/// send to the address the file came from, and to no other. And it carries
+/// `ticket`, which the viewer sends back with a request: proof that the
+/// request comes from a file this Borg served.
+pub fn view_that_takes_requests(
+    viewer: Viewer<'_>,
+    title: &str,
+    content: &str,
+    ticket: &str,
+) -> Document {
+    made(viewer, Kind::View, title, content, &[], Some(ticket))
+}
+
+fn made(
+    viewer: Viewer<'_>,
+    kind: Kind,
+    title: &str,
+    content: &str,
+    hosts: &[String],
+    ticket: Option<&str>,
+) -> Document {
     let script = in_script(viewer.script);
     let frame_policy = match kind {
         Kind::View => String::new(),
@@ -96,8 +123,15 @@ pub fn document(
         // data beside it is not script and is not run.
         Kind::View => format!(
             "default-src 'none'; script-src 'sha256-{}'; style-src 'unsafe-inline'; \
-             img-src data:; font-src data:; base-uri 'none'; form-action 'none'",
-            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()))
+             img-src data:; font-src data:; {}base-uri 'none'; form-action 'none'",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes())),
+            // The viewer is our own code and the one script that runs. With
+            // a ticket it may ask the address it came from, and no other.
+            if ticket.is_some() {
+                "connect-src 'self'; "
+            } else {
+                ""
+            },
         ),
         // A frame with no address of its own is held to the policy of the
         // file that holds it, so the file takes the page's policy: the page
@@ -114,14 +148,16 @@ pub fn document(
     };
     // `<` never stands in the data as itself, so nothing in it can close
     // the element; a JSON reader gives it back.
-    let data = json!({
+    let mut data = json!({
         "kind": kind.as_str(),
         "title": title,
         "content": content,
         "policy": frame_policy,
-    })
-    .to_string()
-    .replace('<', "\\u003c");
+    });
+    if let Some(ticket) = ticket {
+        data["requests"] = json!({ "ticket": ticket });
+    }
+    let data = data.to_string().replace('<', "\\u003c");
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">\n{base}\
@@ -331,5 +367,28 @@ mod tests {
             assert_eq!(file_name(title), name, "{title:?}");
         }
         assert!(file_name(&"long ".repeat(100)).chars().count() <= 66);
+    }
+
+    #[test]
+    fn only_a_view_made_to_take_requests_may_send_anywhere_and_only_home() {
+        let plain = document(VIEWER, Kind::View, "Sales", "{}", &[]);
+        assert!(!plain.policy.contains("connect-src"), "{}", plain.policy);
+        assert!(data_of(&plain.html).get("requests").is_none());
+
+        let asks = view_that_takes_requests(VIEWER, "Sales", "{}", "9.abc</script>");
+        // Everything else is as it was: the one script, and nothing loaded.
+        assert_eq!(
+            asks.policy.replace("connect-src 'self'; ", ""),
+            plain.policy
+        );
+        assert!(
+            asks.policy.contains("; connect-src 'self'; "),
+            "{}",
+            asks.policy
+        );
+        assert!(asks.html.contains(&escaped(&asks.policy)));
+        // The ticket reads back as given and ends no element.
+        assert_eq!(data_of(&asks.html)["requests"]["ticket"], "9.abc</script>");
+        assert_eq!(closers(&asks.html), 2, "{}", asks.html);
     }
 }

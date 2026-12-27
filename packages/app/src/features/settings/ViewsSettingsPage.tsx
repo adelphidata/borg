@@ -17,6 +17,8 @@ export const VIEWS_ENABLED_KEY = "artifacts.enabled";
 export const SHARING_ENABLED_KEY = "artifacts.sharing_enabled";
 /** How many days a new link lasts. "0": until it is taken back. */
 export const SHARE_DAYS_KEY = "artifacts.share_default_expiry_days";
+/** Whether a link may let whoever opens it ask for another layout. Off unless turned on. */
+export const VIEWER_REQUESTS_KEY = "artifacts.viewer_requests_enabled";
 /** The choices for it. One the daemon holds that is not here is added. */
 const SHARE_DAYS = ["1", "7", "30", "0"];
 /** The sites a page may reach, apart by commas. Empty: none. */
@@ -136,8 +138,17 @@ export function ViewsSettingsPage() {
   const { settings, save, saveError } = useSettings();
   // A hosted Borg makes no links, and no setting changes that: it gets no
   // switch for them. Until the daemon says so, the switch shows.
-  const reach = useQuery((borg) => borg.artifacts.getShareReach({}), []);
+  // What the reach says of requests follows the decision model, so it is
+  // asked again when that changes.
+  const decision =
+    settings.state === "ready"
+      ? [DECISION_PROVIDER_KEY, DECISION_MODEL_KEY, DECISION_ADDRESS_KEY]
+          .map((key) => settings.data.get(key)?.value ?? "")
+          .join("\n")
+      : "";
+  const reach = useQuery((borg) => borg.artifacts.getShareReach({}), [decision]);
   const links = !(reach.state === "ready" && !reach.data.linksOffered);
+  const noModel = reach.state === "ready" && !reach.data.requestsPossible;
 
   return (
     <PageChrome title="Views">
@@ -186,6 +197,18 @@ export function ViewsSettingsPage() {
                   onCommit={(value) => save(PAGE_HOSTS_KEY, value)}
                 />
                 <LayoutPlanner settings={settings.data} save={save} />
+                {links && (
+                  <Switch
+                    label="Let people I share with ask for other layouts"
+                    warning={
+                      noModel && settings.data.get(VIEWER_REQUESTS_KEY)?.value === "true"
+                        ? "This needs a decision model."
+                        : undefined
+                    }
+                    on={settings.data.get(VIEWER_REQUESTS_KEY)?.value === "true"}
+                    onChange={(on) => void save(VIEWER_REQUESTS_KEY, String(on))}
+                  />
+                )}
               </MoreOptions>
             </div>
           )}

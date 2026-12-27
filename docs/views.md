@@ -320,6 +320,49 @@ stretched hash (`scrypt`, with its own salt), so it cannot be shown again.
 - The count is kept in memory. A restart of the daemon starts it again.
 - "Save as a file" has no password: the file is the content.
 
+**Requests.** The owner can make a link that lets whoever opens it ask for
+another layout: a line above the view, "What do you want to see?". It is off
+until the owner turns on `artifacts.viewer_requests_enabled`, and it needs a
+decision model: fixed rules do not read words. The share dialog then shows
+"Let people ask for other layouts" for a view. A page has no layout to plan.
+
+- The viewer sends the words to `POST /a/<token>/plan`
+  (`artifacts/requests.rs`). The decision model judges the columns against
+  them and the planner composes a layout, as it does for the owner. No chat
+  model reads the words and no tool runs. The model is sent the words, the
+  column names and three sample values of each column, never the rows.
+- The answer is a list of widgets and filters over the data the file
+  already holds. The viewer shows it in place of the first layout, with
+  "First layout" to go back. Nothing is saved: no version is made.
+- The file of such a link differs from every other file in two things. Its
+  policy has `connect-src 'self'`, so the viewer (the one script that runs)
+  may send to the address the file came from. And it carries a ticket: the
+  time it ends (12 hours) and a keyed hash over the link, the version and
+  that time. The route wants the ticket back, so a request comes from a file
+  this Borg served, of the version the link shows now. A link with a
+  password serves that file only after the password. The key is made when
+  the daemon starts; a restart ends every ticket, and so does a new version
+  behind a link that follows the view. The viewer then says to open the link
+  again.
+- The ticket is checked first. A request with no good ticket gets the same
+  answer from every link that opens, so whoever has a link and not its file
+  learns nothing of what the link is.
+- A view with no data, or with more than 40 columns, gets no request line:
+  the decision model is not asked about it.
+- One link takes 20 requests in 10 minutes, whoever sends them, on top of
+  the limit for each address, and all links together take 500 a day. That is
+  the most a day of strangers can cost in calls to the decision model. The
+  counts are kept in memory. A request has at most 200 characters. The same
+  words over the same data ask the model once.
+- Each request that reaches the model is the owner's cost. It goes in the
+  usage log with no conversation.
+- A request that gets no layout says so in one line and keeps the view.
+  Why the model gave none goes to the daemon's log, not to the stranger.
+- A file saved to disk has no request line: it has nobody to ask.
+- The answers of the route may be read by any site (the viewer has no
+  origin, so the browser treats it as one). They hold a refusal, or a layout
+  that a good ticket was shown for.
+
 ### Known limits of a shared page
 
 - A page behind a link has what a page in the apps has, and the same gaps
@@ -339,3 +382,4 @@ stretched hash (`scrypt`, with its own salt), so it cannot be shown again.
 |---|---|---|
 | `artifacts.sharing_enabled` | on | Off: no link can be made, and every link made before stops opening until it is on again |
 | `artifacts.share_default_expiry_days` | 7 | Days a new link lasts; `0` is until it is taken back |
+| `artifacts.viewer_requests_enabled` | off | On: the owner can make a link that lets whoever opens it ask for another layout. Needs a decision model. Off: no link takes a request, also one made before |

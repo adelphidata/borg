@@ -20,6 +20,11 @@ pub struct ArtifactsConfig {
     /// How many days a new link lasts unless the owner picks otherwise.
     /// 0: a new link lasts until it is taken back.
     pub share_default_expiry_days: u32,
+    /// Whether the owner may let whoever opens a link ask, in a few words,
+    /// for another layout of the data the link shows. It takes a decision
+    /// model: no chat model answers a stranger. Off: no link offers it,
+    /// whatever the link was made with.
+    pub viewer_requests_enabled: bool,
 }
 
 impl Default for ArtifactsConfig {
@@ -29,6 +34,7 @@ impl Default for ArtifactsConfig {
             page_allowed_hosts: Vec::new(),
             sharing_enabled: true,
             share_default_expiry_days: crate::constants::SHARE_DEFAULT_EXPIRY_DAYS,
+            viewer_requests_enabled: false,
         }
     }
 }
