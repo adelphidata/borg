@@ -84,6 +84,9 @@ export function ConversationPage() {
   // whichever was asked for last. A phone has no room for a second column,
   // so there a card goes to the view's own page.
   const [openArtifact, setOpenArtifact] = useState<ArtifactRef>();
+  // Text a page offers for the message box. A new object for each offer.
+  const [pageDraft, setPageDraft] = useState<{ text: string }>();
+  const offerDraft = useCallback((text: string) => setPageDraft({ text }), []);
   const openView = useCallback((artifact: ArtifactRef) => {
     setActivityOpen(false);
     setOpenArtifact(artifact);
@@ -376,6 +379,7 @@ export function ConversationPage() {
               artifact={openArtifact}
               onClose={() => setOpenArtifact(undefined)}
               onSubmit={send}
+              onDraft={offerDraft}
             />
           ) : activityOpen ? (
             // This conversation's own id: an empty one makes the daemon pick its
@@ -554,6 +558,7 @@ export function ConversationPage() {
             onCommand={runCommand}
             onCompact={cells.length > 0 && !busy && !compacting ? runCompact : undefined}
             onRollback={cells.length > 0 && !busy ? rollbackFiles : undefined}
+            offered={pageDraft}
           />
         </div>
       </PageChrome>

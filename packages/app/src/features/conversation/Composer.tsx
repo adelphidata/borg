@@ -37,6 +37,9 @@ const MAX_ROWS_PX = 200;
  */
 const SLASH_RESULT_LIMIT = 8;
 
+/** Past this many characters in the box, an offer from a page is not added. */
+export const MAX_OFFERED_DRAFT_CHARS = 8000;
+
 /** Ties the textarea's `aria-controls` to the list it drives. */
 const SLASH_LIST_ID = "composer-slash-menu";
 
@@ -84,6 +87,11 @@ interface ComposerProps {
   onCompact?: () => void;
   /** Offered in the `/` menu; undefined while files cannot be put back. */
   onRollback?: () => void;
+  /**
+   * Text from elsewhere on the screen (a button in a page the agent built),
+   * put in the box for the person to send. Each offer is a new object.
+   */
+  offered?: { text: string };
 }
 
 /**
@@ -107,6 +115,7 @@ export function Composer({
   onCommand,
   onCompact,
   onRollback,
+  offered,
 }: ComposerProps) {
   const isMobile = useIsMobile();
   // Starts from storage rather than restoring in an effect: the effect that
@@ -194,6 +203,26 @@ export function Composer({
     // half-typed path would open a menu on arrival.
     setCaret(0);
   }, [draftKey]);
+
+  // An offer is added to what is typed, never put in its place, and nothing
+  // here sends it. A page is code nobody read, so it does not get to write a
+  // command: an offer that starts with `/` is dropped. It does not get the
+  // keyboard either: with the box in focus, the Enter the person meant for
+  // the page would send what the page wrote. And it cannot fill the box
+  // without end: the same offer twice is one, and a full box takes no more.
+  const takenOffer = useRef(offered);
+  useEffect(() => {
+    if (!offered || takenOffer.current === offered) return;
+    takenOffer.current = offered;
+    const text = offered.text.trim();
+    if (text === "" || text.startsWith("/")) return;
+    setDraft((typed) => {
+      const kept = typed.trimEnd();
+      if (kept === "") return text;
+      if (kept.endsWith(text) || kept.length + text.length > MAX_OFFERED_DRAFT_CHARS) return typed;
+      return `${kept}\n${text}`;
+    });
+  }, [offered]);
 
   // Attachments belong to the conversation, not to the key naming it. Clearing
   // them on any key change would silently bin an image attached in the moment

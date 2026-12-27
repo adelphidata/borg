@@ -35,7 +35,8 @@ message ArtifactSummary {
   string id = 1;
   // The conversation it was made in.
   string session_id = 2;
-  // "view": data sets and a layout of widgets, as JSON.
+  // "view": data sets and a layout of widgets, as JSON. "page": one HTML
+  // file.
   string kind = 3;
   string title = 4;
   // The newest version; versions count up from 1.
@@ -74,6 +75,10 @@ message ArtifactContent {
   string kind = 3;
   // The title at this version.
   string title = 4;
-  // For a view, the checked view as JSON.
+  // For a view, the checked view as JSON. For a page, its HTML as the model
+  // wrote it: untrusted, to be shown only in a frame that has no origin.
   string content = 5;
+  // For a page, the content security policy that must stand in front of it
+  // in that frame. Empty for a view.
+  string policy = 6;
 }

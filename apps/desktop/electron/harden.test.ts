@@ -27,8 +27,44 @@ const navigate = (url: string) => {
   return event;
 };
 
+/** A navigation some frame of the window wants to start. */
+const frameNavigates = (url: string, isMainFrame: boolean) => {
+  const details = { url, isMainFrame, preventDefault: vi.fn() };
+  win.webContents.emit("will-frame-navigate", details);
+  return details;
+};
+
 beforeEach(() => {
   resetElectron();
+});
+
+describe("hardenWebContents: a frame inside the app", () => {
+  it("holds what was written into it and goes to no address", () => {
+    harden();
+    for (const written of ["about:srcdoc", "about:blank"]) {
+      expect(frameNavigates(written, false).preventDefault).not.toHaveBeenCalled();
+    }
+    for (const address of [
+      "https://example.com/?what=the-page-holds",
+      "http://127.0.0.1:7843/ui/",
+      "data:text/html,<script>go()</script>",
+      "blob:null/1b9d6bcd",
+      "file:///etc/hosts",
+      "about:srcdoc#x",
+      "",
+    ]) {
+      expect(frameNavigates(address, false).preventDefault, address).toHaveBeenCalled();
+    }
+    // Refused, not handed on: the page asked for that address, nobody else.
+    expect(externalOpens).toEqual([]);
+  });
+
+  it("leaves the window's own navigation to the rule for the window", () => {
+    harden();
+    const own = frameNavigates(pathToFileURL(INDEX_HTML).href, true);
+    expect(own.preventDefault).not.toHaveBeenCalled();
+    expect(frameNavigates("https://example.com/", true).preventDefault).not.toHaveBeenCalled();
+  });
 });
 
 describe("hardenWebContents: new windows", () => {

@@ -20,6 +20,7 @@ export { FindBar, type FindBarProps } from "./components/FindBar";
 export { Markdown } from "./components/Markdown";
 export { ViewRenderer } from "./view/ViewRenderer";
 export { parseView, type ViewSpec } from "./view/spec";
+export { PageFrame, type PageTheme } from "./view/PageFrame";
 export { MobileTitle } from "./components/MobileTitle";
 export { PageChrome } from "./components/PageChrome";
 export { Pill } from "./components/Pill";

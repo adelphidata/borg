@@ -4,6 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Borg</title>
+    <!-- A page the agent built is shown in a frame that has no address
+         (PageFrame in @borg/ui). This keeps that frame, and any other, from
+         loading one: without it a page could send what it holds to a site of
+         its choice by going there. -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />
     <!-- Space Grotesk is bundled locally (@borg/ui/styles/fonts.css) — no network needed. -->
     <!-- The pre-paint theme script is injected by borgThemePreload() in vite.config.ts. -->
   </head>

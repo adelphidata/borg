@@ -239,3 +239,65 @@ async fn a_delete_removes_the_view_and_its_content_and_no_other() {
         .into_inner();
     assert_eq!(content.content, r#"{"kept":true}"#);
 }
+
+/// A page comes back as the model wrote it, with the policy its frame must
+/// carry. The policy is the settings of the moment: a host the owner allows
+/// after a page was made counts for it. A view carries no policy.
+#[tokio::test]
+async fn a_page_comes_with_the_policy_of_the_moment_and_a_view_with_none() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let html = "<!doctype html><h1>Clock</h1><script>tick()</script>";
+    let page = artifacts::create(
+        &env.db,
+        &env.root,
+        "s1",
+        Kind::Page,
+        "Clock",
+        html.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let view = env.view("s1", "Sales", "{}").await;
+
+    let read = |id: String| async move {
+        ArtifactsSvc
+            .get_artifact_content(content_of(&id, 0))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+
+    let closed = read(page.id.clone()).await;
+    assert_eq!(
+        (closed.kind.as_str(), closed.content.as_str()),
+        ("page", html)
+    );
+    assert!(
+        closed.policy.contains("default-src 'none'"),
+        "{}",
+        closed.policy
+    );
+    assert!(
+        closed.policy.contains("connect-src 'none'"),
+        "{}",
+        closed.policy
+    );
+    assert!(!closed.policy.contains("https://"), "{}", closed.policy);
+
+    env.db
+        .set_setting("artifacts.page_allowed_hosts", "cdn.example.com")
+        .await
+        .unwrap();
+    let open = read(page.id.clone()).await;
+    assert!(
+        open.policy
+            .contains("script-src 'unsafe-inline' 'unsafe-eval' https://cdn.example.com;"),
+        "{}",
+        open.policy
+    );
+
+    assert_eq!(read(view.id.clone()).await.policy, "");
+}

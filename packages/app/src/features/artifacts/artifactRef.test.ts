@@ -26,7 +26,7 @@ describe("artifactRefOf", () => {
   it.each([
     ["another tool that prints the same shape", call(savedOutput(), { name: "run_shell" })],
     ["a call still running", call(savedOutput(), { done: false })],
-    ["a refusal", call("Error: the view was not saved. Fix these and call again:\n- widgets[0]")],
+    ["a refusal", call("Error: nothing was saved. Fix these and call again:\n- widgets[0]")],
     ["an update that changed nothing", call(JSON.stringify({ unchanged: "viewaaaa" }))],
     ["a read, which saves nothing", call(JSON.stringify({ id: "viewaaaa", widgets: [] }))],
     ["JSON cut off part way", call('{"artifact":{"id":"abc"')],

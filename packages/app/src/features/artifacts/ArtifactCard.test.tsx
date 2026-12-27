@@ -31,6 +31,7 @@ describe("ArtifactCard", () => {
   it("says which version a later card is, and nothing for the first", () => {
     expect(cardSubtitle(artifact)).toBe("View");
     expect(cardSubtitle({ ...artifact, version: 4 })).toBe("View · version 4");
+    expect(cardSubtitle({ ...artifact, kind: "page", version: 2 })).toBe("Page · version 2");
     // A kind from a newer daemon still reads as something.
     expect(cardSubtitle({ ...artifact, kind: "hologram" })).toBe("View");
   });

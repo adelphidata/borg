@@ -101,7 +101,7 @@ pub const TOOL_SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         tool_names::ARTIFACT,
-        "Show the user an interactive view (charts, tables, stats, forms) beside the conversation",
+        "Show the user an interactive view (charts, tables, stats, forms) or a page beside the conversation",
     ),
 ];
 
@@ -537,16 +537,19 @@ pub(crate) async fn core_tool_definitions_for(
     if config.artifacts.enabled {
         defs.push(ToolDefinition::new(
             tool_names::ARTIFACT,
-            "Show the user an interactive view beside the conversation: charts, tables, headline numbers, forms. Use it when a result is easier to see or use than to read, such as a dashboard, a comparison, a report with numbers, or questions to answer in a form. action='create' makes a view from `datasets` and `widgets`; action='update' changes one by `id` and keeps whatever it does not name, so change a layout without sending the data again; action='read' returns a view's layout and columns, or with no id lists the views. Every change is a new version the user can step back from. The `generative-ui` skill has the widget catalog; read it before the first view. A fault in a view comes back as a list to fix.",
+            "Show the user something beside the conversation, when a result is easier to see or use than to read. kind='view' (the default): charts, tables, headline numbers and forms, from `datasets` and `widgets`; use it for a dashboard, a comparison, a report with numbers, or questions to answer in a form. kind='page': one self-contained HTML file, for what a view cannot show (a small tool, a calculator, a game, a diagram that moves); a page has no network access. action='create' makes one; action='update' changes one by `id` and keeps whatever it does not name, so change a layout without sending the data again, or a page with `edits`; action='read' returns a view's layout and columns or a page's HTML, or with no id lists what exists. Every change is a new version the user can step back from. The `generative-ui` skill has the widget catalog and the page rules; read it before the first one. A fault comes back as a list to fix.",
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["create", "update", "read"]},
                     "id": {"type": "string", "description": "The artifact, for update and read."},
+                    "kind": {"type": "string", "enum": ["view", "page"], "description": "For create. An artifact keeps its kind."},
                     "title": {"type": "string", "description": "A short name the user sees."},
-                    "datasets": {"type": "object", "description": "Data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred; `columns` sets a label, type or unit."},
-                    "widgets": {"type": "array", "items": {"type": "object"}, "description": "The layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out, each data set is shown as a table."},
-                    "filters": {"type": "array", "items": {"type": "object"}, "description": "Controls that narrow every widget of a data set: [{\"dataset\":\"sales\",\"column\":\"region\"}]."}
+                    "datasets": {"type": "object", "description": "A view's data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred; `columns` sets a label, type or unit."},
+                    "widgets": {"type": "array", "items": {"type": "object"}, "description": "A view's layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out, each data set is shown as a table."},
+                    "filters": {"type": "array", "items": {"type": "object"}, "description": "A view's controls that narrow every widget of a data set: [{\"dataset\":\"sales\",\"column\":\"region\"}]."},
+                    "html": {"type": "string", "description": "A page: the whole file, its CSS and JavaScript inline."},
+                    "edits": {"type": "array", "items": {"type": "object"}, "description": "A page, on update, in place of `html`: [{\"old\":\"text that is in the page once\",\"new\":\"the text in its place\"}], applied in order."}
                 },
                 "required": ["action"],
                 "additionalProperties": false

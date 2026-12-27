@@ -64,6 +64,7 @@ export function content(over: Partial<artifacts.ArtifactContent> = {}): artifact
     kind: "view",
     title: "Q1 sales",
     content: viewJson(),
+    policy: "",
     ...over,
   };
 }

@@ -7,7 +7,8 @@ import { isRecoveryReload } from "./recovery";
  *
  * The main window, the quick-entry panel and both meeting panels all load the
  * same renderer, so they share one set of rules: no in-app windows, top-level
- * navigation stays on the bundle, and only http(s) is ever handed to the OS.
+ * navigation stays on the bundle, a frame inside the app goes nowhere, and
+ * only http(s) is ever handed to the OS.
  */
 export interface HardenOptions {
   isDev: boolean;
@@ -49,6 +50,14 @@ export function isInternalUrl(url: string, options: HardenOptions): boolean {
   }
 }
 
+/**
+ * True for what a frame inside the app may hold: a document written into it
+ * (`about:srcdoc`) or nothing (`about:blank`). Neither is an address.
+ */
+export function isFrameDocument(url: string): boolean {
+  return url === "about:srcdoc" || url === "about:blank";
+}
+
 export function hardenWebContents(win: BrowserWindow, options: HardenOptions): void {
   // Never spawn in-app windows — external links go to the system browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -67,5 +76,15 @@ export function hardenWebContents(win: BrowserWindow, options: HardenOptions): v
       event.preventDefault();
       openExternally(url);
     }
+  });
+
+  // The one frame the app has shows a page the agent wrote, as text given to
+  // it. Such a page must not reach the network, and going to an address is a
+  // way to: the address can carry whatever the page holds. The app's own
+  // policy (`frame-src 'none'` in index.html) refuses that; this refuses it
+  // again where a policy cannot be argued with. Not sent to the browser
+  // either: nobody asked for that address but the page.
+  win.webContents.on("will-frame-navigate", (details) => {
+    if (!details.isMainFrame && !isFrameDocument(details.url)) details.preventDefault();
   });
 }

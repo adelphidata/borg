@@ -561,6 +561,15 @@ define_settings! {
             Ok(format!("{key} = {value}"))
         };
 
+        // artifacts.page_allowed_hosts: host names apart by commas or spaces.
+        // Each is checked: the list becomes part of a page's network policy.
+        "artifacts.page_allowed_hosts" => |s, key, value| {
+            let hosts = crate::artifacts::page::parse_hosts(value)
+                .map_err(|why| anyhow::anyhow!("{key}: {why}"))?;
+            s.artifacts.page_allowed_hosts = hosts.clone();
+            Ok(format!("{key} = {}", hosts.join(", ")))
+        };
+
         // memory.extra_paths: comma-separated list
         "memory.extra_paths" => |s, key, value| {
             let paths: Vec<String> = value
@@ -933,6 +942,7 @@ define_settings! {
             .map(crate::security::secrets_resolve::SecretRef::display_value)
             .unwrap_or_default();
         "memory.extra_paths" => |c| c.memory.extra_paths.join(", ");
+        "artifacts.page_allowed_hosts" => |c| c.artifacts.page_allowed_hosts.join(", ");
         "conversation.collaboration_mode" => |c| format!("{}", c.conversation.collaboration_mode);
         // browser backend / engine: FromStr-validated enums, round-trip via Display.
         "browser.backend" => |c| format!("{}", c.browser.backend);
@@ -1088,6 +1098,7 @@ define_settings! {
 
         // — Generated UI — views Borg makes and shows beside the conversation.
         "artifacts.enabled" => "Let Borg build views", Bool, "Generated UI";
+        "artifacts.page_allowed_hosts" => "Sites a page may use", Text, "Generated UI";
 
         // — Meetings — recording happens in the desktop app; these rows are
         // the feature's whole configuration on every surface.

@@ -1,5 +1,5 @@
 import { Component, useMemo, type ErrorInfo, type ReactNode } from "react";
-import { parseView, ViewRenderer } from "@borg/ui";
+import { PageFrame, parseView, useTheme, ViewRenderer } from "@borg/ui";
 import { DaemonState } from "../../components/DaemonState";
 import { useArtifactContent, type ArtifactContent, type ArtifactVersion } from "./useArtifacts";
 
@@ -8,18 +8,22 @@ import { useArtifactContent, type ArtifactContent, type ArtifactVersion } from "
  *
  * `version` 0 is the newest. `onSubmit` gets a filled form as a message; leave
  * it out where there is no conversation to send to, and forms cannot be sent.
+ * A page fills the height it is given, so give it one.
  */
 export function ArtifactView({
   id,
   version,
   onSubmit,
   sendHint,
+  onDraft,
 }: {
   id: string;
   version: number;
   onSubmit?: (message: string) => void;
   /** Where a form can be sent, said under one that cannot be sent here. */
   sendHint?: string;
+  /** Takes text a page offers for the message box. */
+  onDraft?: (text: string) => void;
 }) {
   const content = useArtifactContent(id, version);
   return (
@@ -29,7 +33,12 @@ export function ArtifactView({
         // filtered, sorted, typed or sent in one does not carry to the next,
         // and one that failed to draw does not hide the next.
         <DrawGuard key={`${loaded.id}@${loaded.version}`}>
-          <ArtifactBody content={loaded} onSubmit={onSubmit} sendHint={sendHint} />
+          <ArtifactBody
+            content={loaded}
+            onSubmit={onSubmit}
+            sendHint={sendHint}
+            onDraft={onDraft}
+          />
         </DrawGuard>
       )}
     </DaemonState>
@@ -72,18 +81,43 @@ function ArtifactBody({
   content,
   onSubmit,
   sendHint,
+  onDraft,
 }: {
   content: ArtifactContent;
   onSubmit?: (message: string) => void;
   sendHint?: string;
+  onDraft?: (text: string) => void;
 }) {
   const spec = useMemo(
     () => (content.kind === "view" ? parseView(content.content) : null),
     [content],
   );
+  if (content.kind === "page") return <PageBody content={content} onDraft={onDraft} />;
   // A kind or a shape from a newer daemon.
   if (!spec) return <CannotShow />;
   return <ViewRenderer spec={spec} onSubmit={onSubmit} sendHint={sendHint} />;
+}
+
+function PageBody({
+  content,
+  onDraft,
+}: {
+  content: ArtifactContent;
+  onDraft?: (text: string) => void;
+}) {
+  const { theme } = useTheme();
+  // The policy is what keeps a page off the network. A page that comes with
+  // none is not shown.
+  if (content.policy.trim() === "") return <CannotShow />;
+  return (
+    <PageFrame
+      html={content.content}
+      policy={content.policy}
+      title={content.title || "Page"}
+      theme={theme}
+      onDraft={onDraft}
+    />
+  );
 }
 
 /** Picks one of an artifact's versions. Nothing to pick from one. */

@@ -1,6 +1,6 @@
 ---
 name: generative-ui
-description: "Build an interactive view beside the conversation with the artifact tool: dashboards, charts, tables, headline numbers, forms"
+description: "Build an interactive view or page beside the conversation with the artifact tool: dashboards, charts, tables, headline numbers, forms, small tools and calculators"
 category: core
 triggers:
   - "dashboard"
@@ -11,6 +11,10 @@ triggers:
   - "build a report"
   - "make a form"
   - "compare these numbers"
+  - "calculator"
+  - "interactive page"
+  - "mini app"
+  - "build a game"
 ---
 
 # Generative UI
@@ -18,6 +22,9 @@ triggers:
 The `artifact` tool shows a **view** beside the conversation. A view is data
 plus a layout of widgets. The user can sort, filter and step back through
 versions.
+
+The tool can also show a **page**: one HTML file you write. Prefer a view. See
+[Pages](#pages) for when a page is right and the rules it must meet.
 
 ## When to build a view
 
@@ -130,6 +137,48 @@ Call `artifact` with `action: "update"` and the `id`. Send only what
 changes: new `widgets` keep the data, new `datasets` keep the layout. Each
 update is a new version. Use `action: "read"` to see a view's columns and
 layout before you change one you did not just make.
+
+## Pages
+
+A page is one HTML file, shown in a frame beside the conversation. A view is
+native, sortable and cheap to change, so build a page only for what the
+widgets cannot show: a small tool or calculator, a game, an animation, a
+diagram that moves, a layout of your own.
+
+```json
+{"action": "create", "kind": "page", "title": "Loan calculator", "html": "<!doctype html>..."}
+```
+
+Rules a page must meet:
+
+- One file. CSS in `<style>`, JavaScript in `<script>`, pictures as inline
+  SVG or `data:` URLs.
+- No network. Nothing loads from a CDN and `fetch` fails. Do not link a
+  script, a style sheet, a font or an image from another site: write the code
+  in the page. The tool names a host the page cannot load from.
+- No storage. `localStorage`, `sessionStorage` and cookies throw. Keep state
+  in variables.
+- Links to other sites and new windows do not open, and a page that sets
+  `location` is stopped. A link to a place in the page (`#id`) scrolls there.
+  A form posts nowhere: handle `submit` in script.
+- No frames and no downloads. An `<iframe>` is removed, and a page cannot
+  save a file. Show the result in the page; write a file for the user with
+  your other tools when they ask for one.
+- The frame is a side panel (about 400 to 700 px wide) or a full page. Use
+  fluid widths that work in both.
+- `<html>` carries `data-theme="dark"` or `data-theme="light"`, the theme of
+  the app. Style both, for example `:root[data-theme="dark"] { ... }`.
+- `window.borg.send("text")` puts text in the user's message box for them to
+  send, for a button such as "Ask about this result". It sends nothing by
+  itself, and it works only from a click or a key press in the page. Where
+  no conversation is open beside the page it does nothing, so the page must
+  be complete without it.
+
+Change a page with `action: "update"`. Give `edits` for a change in place:
+`[{"old": "text that is in the page once", "new": "the text in its place"}]`.
+Give `html` for a rewrite. `action: "read"` returns the HTML of a page you
+did not just write. A long page can come back cut; rewrite that one with
+`html`.
 
 ## Example
 

@@ -734,3 +734,89 @@ describe("ConversationPage — views", () => {
     expect(screen.getByTestId("path").textContent).toBe("/c/agent-1");
   });
 });
+
+describe("ConversationPage — pages", () => {
+  const PAGE_HTML = "<!doctype html><h1>Clock</h1><button>Ask</button>";
+  const POLICY = "default-src 'none'; script-src 'unsafe-inline'";
+  const PAGES = {
+    GetArtifact: {
+      summary: summary({ kind: "page", title: "Clock" }),
+      versions: [version(1, "Clock")],
+    },
+    GetArtifactContent: content({
+      kind: "page",
+      title: "Clock",
+      content: PAGE_HTML,
+      policy: POLICY,
+    }),
+  };
+
+  async function openPage() {
+    const daemon = fakeDaemon({ ...OPEN, ...PAGES });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    emit(daemon, { preparing: {} as never });
+    emit(daemon, {
+      toolExecuting: { toolCallId: "c1", name: "artifact", argsJson: "{}" },
+    } as never);
+    emit(daemon, {
+      toolResult: {
+        toolCallId: "c1",
+        result: savedOutput({ kind: "page", title: "Clock" }),
+        images: [],
+      },
+    } as never);
+    const frame = (await screen.findByTitle("Clock")) as HTMLIFrameElement;
+    return { daemon, frame };
+  }
+
+  /** What a window hears from `source`. */
+  function hear(source: unknown, data: unknown) {
+    const event = new MessageEvent("message", { data });
+    Object.defineProperty(event, "source", { value: source });
+    act(() => {
+      window.dispatchEvent(event);
+    });
+  }
+
+  it("shows a page in a frame with no origin, under the policy the daemon made", async () => {
+    const { frame } = await openPage();
+    const sandbox = frame.getAttribute("sandbox") ?? "";
+    expect(sandbox).toContain("allow-scripts");
+    expect(sandbox).not.toContain("allow-same-origin");
+    const framed = frame.getAttribute("srcdoc") ?? "";
+    expect(framed.endsWith(PAGE_HTML)).toBe(true);
+    const parsed = new DOMParser().parseFromString(framed, "text/html");
+    expect(
+      parsed.head
+        .querySelector('meta[http-equiv="Content-Security-Policy"]')
+        ?.getAttribute("content"),
+    ).toBe(POLICY);
+    // The page is never part of the app's own document.
+    expect(screen.queryByRole("heading", { name: "Clock", level: 1 })).toBeNull();
+    // The transcript names it as a page.
+    expect(screen.getByRole("button", { name: /Clock.*Page/ })).toBeTruthy();
+  });
+
+  it("puts what a page offers in the message box and sends nothing", async () => {
+    const { daemon, frame } = await openPage();
+    const before = daemon.calls.length;
+    // A turn runs, so the box is the one that steers; it is the same box.
+    const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+    // The person types in the box: the page cannot add to it under their hands.
+    act(() => box().focus());
+    hear(frame.contentWindow, { borg: "draft", text: "sent while they type" });
+    expect(box().value).toBe("");
+    // They press a button in the page.
+    act(() => frame.focus());
+    hear(frame.contentWindow, { borg: "draft", text: "Why is the clock an hour off?" });
+    expect(box().value).toBe("Why is the clock an hour off?");
+    // The keyboard stays in the page: their next Enter is not a send.
+    expect(document.activeElement).toBe(frame);
+    // Another window on the same screen has no say.
+    hear(window, { borg: "draft", text: "from somewhere else" });
+    expect(box().value).toBe("Why is the clock an hour off?");
+    await act(async () => {});
+    expect(daemon.calls.length).toBe(before);
+  });
+});
