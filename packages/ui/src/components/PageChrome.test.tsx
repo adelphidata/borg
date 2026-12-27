@@ -169,6 +169,29 @@ describe("PageChrome", () => {
     expect(screen.getByText("agents")).toBeTruthy();
   });
 
+  it("keeps the page mounted when the companion panel opens and closes", () => {
+    // A panel that opens while a reply streams must not cost the page its
+    // scroll position, its focus or a half-typed message: the body has to be
+    // the same node before, during and after.
+    breakpoint.set(false);
+    const body = <textarea aria-label="draft" />;
+    const { rerender } = render(<PageChrome title="Conversation">{body}</PageChrome>);
+    const before = screen.getByLabelText("draft");
+    fireEvent.change(before, { target: { value: "half a thought" } });
+
+    rerender(
+      <PageChrome title="Conversation" aside={<aside>agents</aside>}>
+        {body}
+      </PageChrome>,
+    );
+    expect(screen.getByText("agents")).toBeTruthy();
+    expect(screen.getByLabelText("draft")).toBe(before);
+
+    rerender(<PageChrome title="Conversation">{body}</PageChrome>);
+    expect(screen.getByLabelText("draft")).toBe(before);
+    expect((screen.getByLabelText("draft") as HTMLTextAreaElement).value).toBe("half a thought");
+  });
+
   it("drops the companion panel at phone width, without the caller knowing", () => {
     // There is no room for two columns, and the page should not have to ask.
     breakpoint.set(true);
