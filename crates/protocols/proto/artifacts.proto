@@ -16,6 +16,9 @@ service Artifacts {
   rpc GetArtifactContent(ArtifactContentRequest) returns (ArtifactContent);
   // Remove an artifact and every version of it.
   rpc DeleteArtifact(ArtifactId) returns (Empty);
+  // The decision models that can plan a view's layout, and whether the one
+  // the settings name can be asked right now.
+  rpc GetDecisionCatalog(Empty) returns (DecisionCatalog);
 }
 
 message Empty {}
@@ -81,4 +84,37 @@ message ArtifactContent {
   // For a page, the content security policy that must stand in front of it
   // in that frame. Empty for a view.
   string policy = 6;
+}
+
+// A service that hosts a decision model. The list exists once, in the
+// daemon: a surface shows these rows and never names a provider itself.
+message DecisionProvider {
+  // The value of the `decision.provider` setting.
+  string id = 1;
+  string label = 2;
+  // Whether a key can be saved for it.
+  bool needs_key = 3;
+  // Where a person gets a key. Empty when there is no such place.
+  string key_url = 4;
+  // The model used when `decision.model` is empty. Empty when the person
+  // must name one.
+  string default_model = 5;
+  // Whether a key is there: saved, set in `decision.api_key`, or in the
+  // environment.
+  bool has_key = 6;
+  string key_label = 7;
+  // What `Admin.SetApiKey` files this provider's key under. Not always
+  // `id`: `custom` is also the name of a chat provider.
+  string key_id = 8;
+  // Whether the person names the address (`decision.base_url`).
+  bool needs_base_url = 9;
+}
+
+message DecisionCatalog {
+  repeated DecisionProvider providers = 1;
+  // Whether the settings name a decision model that can be asked.
+  bool ready = 2;
+  // What the settings lack, in plain words. Empty when ready, and when no
+  // decision model is asked for.
+  string problem = 3;
 }

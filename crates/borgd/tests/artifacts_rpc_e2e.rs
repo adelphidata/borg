@@ -301,3 +301,59 @@ async fn a_page_comes_with_the_policy_of_the_moment_and_a_view_with_none() {
 
     assert_eq!(read(view.id.clone()).await.policy, "");
 }
+
+#[tokio::test]
+async fn the_decision_catalog_lists_the_providers_and_says_what_the_settings_lack() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let catalog = || async {
+        ArtifactsSvc
+            .get_decision_catalog(Request::new(protocols::artifacts::Empty {}))
+            .await
+            .unwrap()
+            .into_inner()
+    };
+
+    // Nothing asked for: nothing is wrong, and nothing is ready.
+    let off = catalog().await;
+    let ids: Vec<&str> = off.providers.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["typesafe", "custom"]);
+    assert_eq!((off.ready, off.problem.as_str()), (false, ""));
+    let custom = &off.providers[1];
+    // The custom provider's key is filed apart from the chat provider's.
+    assert_eq!(custom.key_id, "decision-custom");
+    assert!(custom.needs_base_url && custom.default_model.is_empty());
+    assert!(!off.providers[0].needs_base_url);
+    assert_eq!(off.providers[0].default_model, "jev-1.16.0");
+
+    env.db
+        .set_setting("decision.provider", "custom")
+        .await
+        .unwrap();
+    let no_address = catalog().await;
+    assert!(!no_address.ready);
+    assert_eq!(
+        no_address.problem,
+        "the custom decision model needs an address"
+    );
+
+    env.db
+        .set_setting("decision.base_url", "http://127.0.0.1:9")
+        .await
+        .unwrap();
+    let ready = catalog().await;
+    assert_eq!((ready.ready, ready.problem.as_str()), (true, ""));
+
+    // A key saved under the provider's own name is seen.
+    assert!(!ready.providers[1].has_key || std::env::var("DECISION_API_KEY").is_ok());
+    env.db
+        .set_setting(
+            "credentials.decision-custom",
+            r#"{"type":"literal","value":"dk-test"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(catalog().await.providers[1].has_key);
+}

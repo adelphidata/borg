@@ -71,6 +71,8 @@ pub mod conversation;
 pub mod daily_summary;
 /// SQLite database with versioned migrations.
 pub mod db;
+/// Small typed judgments from a decision model, for code that composes them.
+pub mod decision;
 /// Diagnostic checks for `borg doctor`.
 pub mod doctor;
 /// Global emergency stop (`borg pause` / `borg resume`) gate helpers.

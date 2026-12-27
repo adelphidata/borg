@@ -185,6 +185,7 @@ pub const HOSTED_ALLOWED: &[&str] = &[
     "borg.artifacts.v1.Artifacts/GetArtifact",
     "borg.artifacts.v1.Artifacts/GetArtifactContent",
     "borg.artifacts.v1.Artifacts/DeleteArtifact",
+    "borg.artifacts.v1.Artifacts/GetDecisionCatalog",
 ];
 
 /// Methods the browser surface carries that a hosted Borg refuses. Listed so

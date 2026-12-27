@@ -7,8 +7,37 @@ import { fakeDaemon, renderApp, type UnaryTable } from "../../test/harness";
 import { entry } from "../../test/meetings";
 import { ViewsSettingsPage } from "./ViewsSettingsPage";
 
+/** A provider of decision models as the daemon lists one. */
+function decisionProvider(id: string, label: string, extra: Record<string, unknown> = {}) {
+  return {
+    id,
+    label,
+    needsKey: true,
+    keyUrl: "",
+    defaultModel: "",
+    hasKey: false,
+    keyLabel: `${label} API key`,
+    keyId: id,
+    needsBaseUrl: false,
+    ...extra,
+  };
+}
+
+const PROVIDERS = [
+  decisionProvider("typesafe", "TypeSafe", {
+    keyUrl: "https://keys.example",
+    defaultModel: "jev-1.16.0",
+  }),
+  decisionProvider("custom", "Custom", { keyId: "decision-custom", needsBaseUrl: true }),
+];
+
 function mount(entries: ReturnType<typeof entry>[], table: UnaryTable = {}) {
-  const daemon = fakeDaemon({ GetSettings: { entries }, SetSetting: {}, ...table });
+  const daemon = fakeDaemon({
+    GetSettings: { entries },
+    SetSetting: {},
+    GetDecisionCatalog: { providers: PROVIDERS, ready: false, problem: "" },
+    ...table,
+  });
   const view = renderApp(<ViewsSettingsPage />, {
     daemon,
     wrapper: (children) => (
@@ -87,5 +116,98 @@ describe("ViewsSettingsPage", () => {
     mount([], { SetSetting: new BorgError(GrpcStatus.Unavailable, "daemon down") });
     fireEvent.click(await toggle());
     expect((await screen.findByRole("alert")).textContent).toContain("daemon down");
+  });
+
+  describe("the decision model that plans a layout", () => {
+    const open = async () => {
+      await toggle();
+      fireEvent.click(screen.getByRole("button", { name: /More options/ }));
+      return (await screen.findByLabelText("Decision model")) as HTMLSelectElement;
+    };
+
+    it("is off, one step deeper, and lists the providers the daemon has", async () => {
+      const { daemon } = mount([entry("decision.provider", "none")]);
+      await toggle();
+      expect(screen.queryByLabelText("Decision model")).toBeNull();
+      const picker = await open();
+      expect(picker.value).toBe("none");
+      expect([...picker.options].map((o) => o.textContent)).toEqual(["Off", "TypeSafe", "Custom"]);
+      // Off asks for nothing more.
+      expect(screen.queryByLabelText("Model")).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
+
+      fireEvent.change(picker, { target: { value: "typesafe" } });
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([{ key: "decision.provider", value: "typesafe" }]),
+      );
+    });
+
+    it("asks a hosted provider for its key and offers its own model", async () => {
+      const { daemon } = mount([entry("decision.provider", "typesafe")], {
+        GetDecisionCatalog: {
+          providers: PROVIDERS,
+          ready: false,
+          problem: "the decision model needs an API key",
+        },
+        SetApiKey: {},
+      });
+      await open();
+      // What is missing, in the daemon's words.
+      expect(screen.getByRole("status").textContent).toBe("The decision model needs an API key");
+      expect(screen.queryByLabelText("Address")).toBeNull();
+      expect((screen.getByLabelText("Model") as HTMLInputElement).placeholder).toBe("jev-1.16.0");
+
+      const before = daemon.calls.filter((c) => c.method === "GetDecisionCatalog").length;
+      fireEvent.change(screen.getByLabelText("TypeSafe API key"), { target: { value: " dk-1 " } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(daemon.calls.find((c) => c.method === "SetApiKey")?.request).toMatchObject({
+          provider: "typesafe",
+          literal: "dk-1",
+        }),
+      );
+      // A key is no setting: the page asks again whether the model is ready.
+      await waitFor(() =>
+        expect(
+          daemon.calls.filter((c) => c.method === "GetDecisionCatalog").length,
+        ).toBeGreaterThan(before),
+      );
+    });
+
+    it("asks a model of your own for its address and files its key apart from chat's", async () => {
+      const { daemon } = mount(
+        [
+          entry("decision.provider", "custom"),
+          entry("decision.base_url", "http://127.0.0.1:8080"),
+          entry("decision.model", "local-1"),
+        ],
+        {
+          GetDecisionCatalog: { providers: PROVIDERS, ready: true, problem: "" },
+          SetApiKey: {},
+        },
+      );
+      await open();
+      expect(screen.getByRole("status").textContent).toBe("Ready");
+      const address = screen.getByLabelText("Address") as HTMLInputElement;
+      expect(address.value).toBe("http://127.0.0.1:8080");
+      expect((screen.getByLabelText("Model") as HTMLInputElement).value).toBe("local-1");
+
+      fireEvent.change(address, { target: { value: "http://127.0.0.1:9000" } });
+      fireEvent.blur(address);
+      await waitFor(() =>
+        expect(writes(daemon)).toEqual([
+          { key: "decision.base_url", value: "http://127.0.0.1:9000" },
+        ]),
+      );
+
+      fireEvent.change(screen.getByLabelText("Custom API key"), { target: { value: "dk-2" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      // `custom` is also a chat provider; its saved key must not be this one.
+      await waitFor(() =>
+        expect(daemon.calls.find((c) => c.method === "SetApiKey")?.request).toMatchObject({
+          provider: "decision-custom",
+        }),
+      );
+    });
   });
 });

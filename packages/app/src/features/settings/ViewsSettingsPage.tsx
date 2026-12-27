@@ -6,20 +6,108 @@ import {
   scrollCol,
   useIsMobile,
 } from "@borg/ui";
-import { useSettings } from "../../lib/settings";
-import { CARD, MoreOptions, Switch, TextSetting } from "./fields";
+import type { artifacts } from "@borg/client";
+import { type DaemonSetting, useSettings } from "../../lib/settings";
+import { useQuery } from "../../lib/useDaemon";
+import { CARD, KeyField, MoreOptions, SelectSetting, Status, Switch, TextSetting } from "./fields";
 
 /** The daemon's key for the switch. On unless it was turned off. */
 export const VIEWS_ENABLED_KEY = "artifacts.enabled";
 /** The sites a page may reach, apart by commas. Empty: none. */
 export const PAGE_HOSTS_KEY = "artifacts.page_allowed_hosts";
 
+/** The decision model that plans a layout. "none": Borg lays a view out itself. */
+export const DECISION_PROVIDER_KEY = "decision.provider";
+export const DECISION_MODEL_KEY = "decision.model";
+export const DECISION_ADDRESS_KEY = "decision.base_url";
+
+/**
+ * The decision model that plans the layout of a view, for the people who
+ * have one. The providers come from the daemon; the page names none.
+ */
+function LayoutPlanner({
+  settings,
+  save,
+}: {
+  settings: Map<string, DaemonSetting>;
+  save: (key: string, value: string) => Promise<boolean>;
+}) {
+  const value = (key: string) => settings.get(key)?.value ?? "";
+  // A saved key is no setting, so the catalog is also asked again by hand.
+  const fingerprint = [DECISION_PROVIDER_KEY, DECISION_MODEL_KEY, DECISION_ADDRESS_KEY]
+    .map(value)
+    .join("\n");
+  const catalog = useQuery((borg) => borg.artifacts.getDecisionCatalog({}), [fingerprint]);
+  if (catalog.state !== "ready") return null;
+
+  const chosen = value(DECISION_PROVIDER_KEY) || "none";
+  const provider: artifacts.DecisionProvider | undefined = catalog.data.providers.find(
+    (p) => p.id === chosen,
+  );
+  return (
+    <>
+      <SelectSetting
+        label="Decision model"
+        hint="Picks the numbers and charts of a view from what you asked for. It is sent your request, the column names of your data and a few sample values. Off, Borg lays each view out itself."
+        value={chosen}
+        options={[
+          ["none", "Off"],
+          ...catalog.data.providers.map((p): [string, string] => [p.id, p.label]),
+        ]}
+        onPick={(id) => void save(DECISION_PROVIDER_KEY, id)}
+      />
+      {provider && (
+        <>
+          {provider.needsBaseUrl && (
+            <TextSetting
+              label="Address"
+              value={value(DECISION_ADDRESS_KEY)}
+              placeholder="http://127.0.0.1:8080"
+              onCommit={(address) => save(DECISION_ADDRESS_KEY, address)}
+            />
+          )}
+          <KeyField
+            key={provider.id}
+            provider={{
+              // The key is filed under a name of its own: `custom` is also
+              // a chat provider, and its key must not come here.
+              id: provider.keyId,
+              label: provider.label,
+              needsKey: provider.needsKey,
+              keyUrl: provider.keyUrl,
+              defaultModel: provider.defaultModel,
+              defaultVoice: "",
+              requiresCommand: false,
+              hasKey: provider.hasKey,
+              keyLabel: provider.keyLabel,
+            }}
+            onSaved={catalog.refetch}
+          />
+          <TextSetting
+            label="Model"
+            value={value(DECISION_MODEL_KEY)}
+            placeholder={provider.defaultModel}
+            onCommit={(model) => save(DECISION_MODEL_KEY, model)}
+          />
+          <Status ok={catalog.data.ready} okText="Ready" problem={sentence(catalog.data.problem)} />
+        </>
+      )}
+    </>
+  );
+}
+
+/** The daemon's reason, with a capital to start it. */
+function sentence(text: string): string {
+  return text === "" ? "" : text[0]!.toUpperCase() + text.slice(1);
+}
+
 /**
  * Settings → Views. One switch: whether Borg may build a view beside the
  * conversation. Off, the agent has no tool for it and answers in text.
  *
- * One step deeper: the sites a page Borg wrote may reach. None by default,
- * and most people never need one.
+ * One step deeper: the sites a page Borg wrote may reach, and the decision
+ * model that plans a layout. None of either by default, and most people
+ * never need one.
  */
 export function ViewsSettingsPage() {
   const isMobile = useIsMobile();
@@ -40,7 +128,7 @@ export function ViewsSettingsPage() {
             >
               {/* The daemon names the key in front of its reason. A person
                   reads the reason. */}
-              {saveError.message.replace(/^artifacts\.[a-z_.]+:\s*/, "")}
+              {saveError.message.replace(/^(artifacts|decision)\.[a-z_.]+:\s*/, "")}
             </div>
           )}
           {settings.state === "ready" && (
@@ -58,6 +146,7 @@ export function ViewsSettingsPage() {
                   placeholder="cdn.example.com, fonts.example.com"
                   onCommit={(value) => save(PAGE_HOSTS_KEY, value)}
                 />
+                <LayoutPlanner settings={settings.data} save={save} />
               </MoreOptions>
             </div>
           )}

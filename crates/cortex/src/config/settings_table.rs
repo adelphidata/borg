@@ -445,6 +445,10 @@ define_settings! {
         // ── Per-session goals (/goal) ──
         "goals.enabled" => goals.enabled, parsed(bool);
         "artifacts.enabled" => artifacts.enabled, parsed(bool);
+        "decision.model" => decision.model, string;
+        "decision.base_url" => decision.base_url, string;
+        // The ceiling is under the time the HTTP client gives any call.
+        "decision.timeout_ms" => decision.timeout_ms, range(u64, 200_u64, 20_000);
         "meetings.enabled" => meetings.enabled, parsed(bool);
         "meetings.dir" => meetings.dir, opt_string;
         "meetings.keep_audio" => meetings.keep_audio, parsed(bool);
@@ -568,6 +572,34 @@ define_settings! {
                 .map_err(|why| anyhow::anyhow!("{key}: {why}"))?;
             s.artifacts.page_allowed_hosts = hosts.clone();
             Ok(format!("{key} = {}", hosts.join(", ")))
+        };
+
+        // decision.provider: a row of the decision providers, or none.
+        "decision.provider" => |s, key, value| {
+            let id = value.trim().to_ascii_lowercase();
+            if id.is_empty() || id == "none" {
+                s.decision.provider = String::new();
+                return Ok(format!("{key} = none"));
+            }
+            if crate::decision::provider(&id).is_none() {
+                anyhow::bail!(
+                    "{key}: unknown decision model provider '{value}'. Valid: none, {}",
+                    crate::decision::providers().map(|p| p.info.id).collect::<Vec<_>>().join(", ")
+                );
+            }
+            s.decision.provider = id.clone();
+            Ok(format!("{key} = {id}"))
+        };
+        "decision.api_key" => |s, key, value| {
+            if value.is_empty() {
+                s.decision.api_key = None;
+            } else {
+                s.decision.api_key = Some(
+                    serde_json::from_str(value)
+                        .with_context(|| format!("Invalid JSON for {key}"))?,
+                );
+            }
+            Ok(format!("{key} = (set)"))
         };
 
         // memory.extra_paths: comma-separated list
@@ -943,6 +975,14 @@ define_settings! {
             .unwrap_or_default();
         "memory.extra_paths" => |c| c.memory.extra_paths.join(", ");
         "artifacts.page_allowed_hosts" => |c| c.artifacts.page_allowed_hosts.join(", ");
+        "decision.provider" => |c| if c.decision.enabled() {
+            c.decision.provider.clone()
+        } else {
+            "none".to_owned()
+        };
+        "decision.api_key" => |c| c.decision.api_key.as_ref()
+            .map(crate::security::secrets_resolve::SecretRef::display_value)
+            .unwrap_or_default();
         "conversation.collaboration_mode" => |c| format!("{}", c.conversation.collaboration_mode);
         // browser backend / engine: FromStr-validated enums, round-trip via Display.
         "browser.backend" => |c| format!("{}", c.browser.backend);
@@ -1099,6 +1139,13 @@ define_settings! {
         // — Generated UI — views Borg makes and shows beside the conversation.
         "artifacts.enabled" => "Let Borg build views", Bool, "Generated UI";
         "artifacts.page_allowed_hosts" => "Sites a page may use", Text, "Generated UI";
+
+        // — Decision model — plans the layout of a view. Off: fixed rules do.
+        "decision.provider" => "Decision model", Select, "Decision model";
+        "decision.api_key" => "Decision model API key", Secret, "Decision model";
+        "decision.model" => "Model", Text, "Decision model";
+        "decision.base_url" => "Address (custom provider)", Text, "Decision model";
+        "decision.timeout_ms" => "Time limit (ms)", Uint, "Decision model";
 
         // — Meetings — recording happens in the desktop app; these rows are
         // the feature's whole configuration on every surface.
@@ -1264,6 +1311,7 @@ pub const TUI_SELECT_CHOICES: &[(&str, &[&str])] = &[
         "tunnel.provider",
         &["none", "cloudflare", "ngrok", "tailscale", "custom"],
     ),
+    ("decision.provider", &["none", "typesafe", "custom"]),
     // Builtin themes only — `/settings` cycles this static list AND fires
     // the same `AppAction::UpdateSetting` plumbing that `/theme` uses, so
     // a cycle here DOES live-swap the theme (not just persist the value).

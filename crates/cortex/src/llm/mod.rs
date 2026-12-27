@@ -1221,7 +1221,7 @@ async fn bedrock_endpoint_is_private(endpoint_override: Option<&str>) -> bool {
 /// that answers private now and public later is not fully closed off.
 /// Exploiting it needs DNS control over the operator-configured endpoint
 /// plus a real public route, which a true air-gap does not provide.
-async fn custom_endpoint_is_private(base_url: Option<&str>) -> bool {
+pub(crate) async fn custom_endpoint_is_private(base_url: Option<&str>) -> bool {
     let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };

@@ -12,6 +12,7 @@
 //! file the model wrote ([`page`]), shown as untrusted content in a frame.
 
 pub mod page;
+pub mod planner;
 pub mod spec;
 pub mod store;
 

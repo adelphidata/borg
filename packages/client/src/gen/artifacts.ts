@@ -85,6 +85,49 @@ export interface ArtifactContent {
   policy: string;
 }
 
+/**
+ * A service that hosts a decision model. The list exists once, in the
+ * daemon: a surface shows these rows and never names a provider itself.
+ */
+export interface DecisionProvider {
+  /** The value of the `decision.provider` setting. */
+  id: string;
+  label: string;
+  /** Whether a key can be saved for it. */
+  needsKey: boolean;
+  /** Where a person gets a key. Empty when there is no such place. */
+  keyUrl: string;
+  /**
+   * The model used when `decision.model` is empty. Empty when the person
+   * must name one.
+   */
+  defaultModel: string;
+  /**
+   * Whether a key is there: saved, set in `decision.api_key`, or in the
+   * environment.
+   */
+  hasKey: boolean;
+  keyLabel: string;
+  /**
+   * What `Admin.SetApiKey` files this provider's key under. Not always
+   * `id`: `custom` is also the name of a chat provider.
+   */
+  keyId: string;
+  /** Whether the person names the address (`decision.base_url`). */
+  needsBaseUrl: boolean;
+}
+
+export interface DecisionCatalog {
+  providers: DecisionProvider[];
+  /** Whether the settings name a decision model that can be asked. */
+  ready: boolean;
+  /**
+   * What the settings lack, in plain words. Empty when ready, and when no
+   * decision model is asked for.
+   */
+  problem: string;
+}
+
 function createBaseEmpty(): Empty {
   return {};
 }
@@ -985,6 +1028,344 @@ export const ArtifactContent: MessageFns<ArtifactContent> = {
   },
 };
 
+function createBaseDecisionProvider(): DecisionProvider {
+  return {
+    id: "",
+    label: "",
+    needsKey: false,
+    keyUrl: "",
+    defaultModel: "",
+    hasKey: false,
+    keyLabel: "",
+    keyId: "",
+    needsBaseUrl: false,
+  };
+}
+
+export const DecisionProvider: MessageFns<DecisionProvider> = {
+  encode(message: DecisionProvider, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.id !== "") {
+      writer.uint32(10).string(message.id);
+    }
+    if (message.label !== "") {
+      writer.uint32(18).string(message.label);
+    }
+    if (message.needsKey !== false) {
+      writer.uint32(24).bool(message.needsKey);
+    }
+    if (message.keyUrl !== "") {
+      writer.uint32(34).string(message.keyUrl);
+    }
+    if (message.defaultModel !== "") {
+      writer.uint32(42).string(message.defaultModel);
+    }
+    if (message.hasKey !== false) {
+      writer.uint32(48).bool(message.hasKey);
+    }
+    if (message.keyLabel !== "") {
+      writer.uint32(58).string(message.keyLabel);
+    }
+    if (message.keyId !== "") {
+      writer.uint32(66).string(message.keyId);
+    }
+    if (message.needsBaseUrl !== false) {
+      writer.uint32(72).bool(message.needsBaseUrl);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): DecisionProvider {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseDecisionProvider();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.id = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.label = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.needsKey = reader.bool();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.keyUrl = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.defaultModel = reader.string();
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.hasKey = reader.bool();
+            continue;
+          }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.keyLabel = reader.string();
+            continue;
+          }
+          case 8: {
+            if (tag !== 66) {
+              break;
+            }
+
+            message.keyId = reader.string();
+            continue;
+          }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.needsBaseUrl = reader.bool();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): DecisionProvider {
+    return {
+      id: isSet(object.id) ? globalThis.String(object.id) : "",
+      label: isSet(object.label) ? globalThis.String(object.label) : "",
+      needsKey: isSet(object.needsKey)
+        ? globalThis.Boolean(object.needsKey)
+        : isSet(object.needs_key)
+        ? globalThis.Boolean(object.needs_key)
+        : false,
+      keyUrl: isSet(object.keyUrl)
+        ? globalThis.String(object.keyUrl)
+        : isSet(object.key_url)
+        ? globalThis.String(object.key_url)
+        : "",
+      defaultModel: isSet(object.defaultModel)
+        ? globalThis.String(object.defaultModel)
+        : isSet(object.default_model)
+        ? globalThis.String(object.default_model)
+        : "",
+      hasKey: isSet(object.hasKey)
+        ? globalThis.Boolean(object.hasKey)
+        : isSet(object.has_key)
+        ? globalThis.Boolean(object.has_key)
+        : false,
+      keyLabel: isSet(object.keyLabel)
+        ? globalThis.String(object.keyLabel)
+        : isSet(object.key_label)
+        ? globalThis.String(object.key_label)
+        : "",
+      keyId: isSet(object.keyId)
+        ? globalThis.String(object.keyId)
+        : isSet(object.key_id)
+        ? globalThis.String(object.key_id)
+        : "",
+      needsBaseUrl: isSet(object.needsBaseUrl)
+        ? globalThis.Boolean(object.needsBaseUrl)
+        : isSet(object.needs_base_url)
+        ? globalThis.Boolean(object.needs_base_url)
+        : false,
+    };
+  },
+
+  toJSON(message: DecisionProvider): unknown {
+    const obj: any = {};
+    if (message.id !== "") {
+      obj.id = message.id;
+    }
+    if (message.label !== "") {
+      obj.label = message.label;
+    }
+    if (message.needsKey !== false) {
+      obj.needsKey = message.needsKey;
+    }
+    if (message.keyUrl !== "") {
+      obj.keyUrl = message.keyUrl;
+    }
+    if (message.defaultModel !== "") {
+      obj.defaultModel = message.defaultModel;
+    }
+    if (message.hasKey !== false) {
+      obj.hasKey = message.hasKey;
+    }
+    if (message.keyLabel !== "") {
+      obj.keyLabel = message.keyLabel;
+    }
+    if (message.keyId !== "") {
+      obj.keyId = message.keyId;
+    }
+    if (message.needsBaseUrl !== false) {
+      obj.needsBaseUrl = message.needsBaseUrl;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<DecisionProvider>, I>>(base?: I): DecisionProvider {
+    return DecisionProvider.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<DecisionProvider>, I>>(object: I): DecisionProvider {
+    const message = createBaseDecisionProvider();
+    message.id = object.id ?? "";
+    message.label = object.label ?? "";
+    message.needsKey = object.needsKey ?? false;
+    message.keyUrl = object.keyUrl ?? "";
+    message.defaultModel = object.defaultModel ?? "";
+    message.hasKey = object.hasKey ?? false;
+    message.keyLabel = object.keyLabel ?? "";
+    message.keyId = object.keyId ?? "";
+    message.needsBaseUrl = object.needsBaseUrl ?? false;
+    return message;
+  },
+};
+
+function createBaseDecisionCatalog(): DecisionCatalog {
+  return { providers: [], ready: false, problem: "" };
+}
+
+export const DecisionCatalog: MessageFns<DecisionCatalog> = {
+  encode(message: DecisionCatalog, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.providers) {
+      DecisionProvider.encode(v!, writer.uint32(10).fork()).join();
+    }
+    if (message.ready !== false) {
+      writer.uint32(16).bool(message.ready);
+    }
+    if (message.problem !== "") {
+      writer.uint32(26).string(message.problem);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): DecisionCatalog {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseDecisionCatalog();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.providers.push(DecisionProvider.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.ready = reader.bool();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.problem = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): DecisionCatalog {
+    return {
+      providers: globalThis.Array.isArray(object?.providers)
+        ? object.providers.map((e: any) => DecisionProvider.fromJSON(e))
+        : [],
+      ready: isSet(object.ready) ? globalThis.Boolean(object.ready) : false,
+      problem: isSet(object.problem) ? globalThis.String(object.problem) : "",
+    };
+  },
+
+  toJSON(message: DecisionCatalog): unknown {
+    const obj: any = {};
+    if (message.providers?.length) {
+      obj.providers = message.providers.map((e) => DecisionProvider.toJSON(e));
+    }
+    if (message.ready !== false) {
+      obj.ready = message.ready;
+    }
+    if (message.problem !== "") {
+      obj.problem = message.problem;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<DecisionCatalog>, I>>(base?: I): DecisionCatalog {
+    return DecisionCatalog.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<DecisionCatalog>, I>>(object: I): DecisionCatalog {
+    const message = createBaseDecisionCatalog();
+    message.providers = object.providers?.map((e) => DecisionProvider.fromPartial(e)) || [];
+    message.ready = object.ready ?? false;
+    message.problem = object.problem ?? "";
+    return message;
+  },
+};
+
 /**
  * Artifacts: what Borg made for the person to look at and use, beside the
  * conversation it was made in. The agent makes and changes them with its
@@ -1030,6 +1411,18 @@ export const ArtifactsDefinition = {
       requestType: ArtifactId as typeof ArtifactId,
       requestStream: false,
       responseType: Empty as typeof Empty,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * The decision models that can plan a view's layout, and whether the one
+     * the settings name can be asked right now.
+     */
+    getDecisionCatalog: {
+      name: "GetDecisionCatalog",
+      requestType: Empty as typeof Empty,
+      requestStream: false,
+      responseType: DecisionCatalog as typeof DecisionCatalog,
       responseStream: false,
       options: {},
     },

@@ -224,7 +224,7 @@ export const ADVANCED_CATEGORIES: readonly AdvancedCategory[] = [
   {
     id: "views",
     name: "Views",
-    prefixes: ["artifacts"],
+    prefixes: ["artifacts", "decision"],
     page: {
       path: "/settings/views",
       name: "Views",

@@ -15,8 +15,10 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::artifacts::spec::{ColumnNotes, Dataset, Faults, ViewSpec, MAX_SPEC_BYTES};
-use crate::artifacts::{self, page, Kind};
+use crate::artifacts::spec::{
+    ColumnNotes, Dataset, Faults, ViewSpec, WidgetBody, MAX_DATASETS, MAX_SPEC_BYTES,
+};
+use crate::artifacts::{self, page, planner, Kind};
 use crate::config::Config;
 use crate::db::{ArtifactRow, Database};
 use crate::execution_context::ExecutionContext;
@@ -26,6 +28,11 @@ use crate::tool_handlers::filesystem::{is_read_denied, read_bounded, special_fil
 const MAX_DATA_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// How many artifacts `read` lists when it is given no id.
 const LISTED: u32 = 20;
+/// How many widgets of a planned layout the model is told about.
+const SHOWN_IN_NOTE: usize = 12;
+/// How much of what the person asked for a planner is given: a sentence or
+/// two says it, and more is the model's own prose.
+const MAX_INTENT_CHARS: usize = 500;
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ArtifactArgs {
@@ -51,6 +58,9 @@ pub(crate) struct ArtifactArgs {
     /// The layout.
     #[serde(default)]
     pub widgets: Option<Value>,
+    /// With no `widgets`: what the person wants to see, for the planner.
+    #[serde(default)]
+    pub intent: Option<String>,
     #[serde(default)]
     pub filters: Option<Value>,
 }
@@ -354,8 +364,14 @@ fn finish(
     let Some(spec) = spec.filter(|_| faults.is_empty()) else {
         return Err(faults_reply(faults));
     };
-    let bytes = serde_json::to_vec(&spec)
-        .map_err(|e| refusal(&format!("could not store the view: {e}")))?;
+    let bytes = stored_form(&spec)?;
+    Ok((spec, bytes))
+}
+
+/// A checked view as the store keeps it, or a refusal when it is too large.
+fn stored_form(spec: &ViewSpec) -> Result<Vec<u8>, String> {
+    let bytes =
+        serde_json::to_vec(spec).map_err(|e| refusal(&format!("could not store the view: {e}")))?;
     if bytes.len() > MAX_SPEC_BYTES {
         return Err(refusal(&format!(
             "the view is {} KB and one may hold {} KB; aggregate the data or drop columns no widget uses",
@@ -363,7 +379,83 @@ fn finish(
             MAX_SPEC_BYTES / 1024
         )));
     }
-    Ok((spec, bytes))
+    Ok(bytes)
+}
+
+/// A layout for data that came with none. A decision model, when one is
+/// set, judges what the request is about; fixed rules do the rest, and all
+/// of it when there is no model or no answer. What the model is told says
+/// which it was, so it can tell the person or lay the view out itself.
+async fn planned(
+    args: &ArtifactArgs,
+    datasets: BTreeMap<String, Dataset>,
+    db: &Database,
+    session_id: &str,
+    config: &Config,
+) -> (ViewSpec, String) {
+    // What the person asked for, in the words the call brings: `intent`,
+    // else the title it gave. A call that brings neither has no request,
+    // and the name a view gets for want of one is not a request either.
+    let said = |text: &Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(MAX_INTENT_CHARS).collect::<String>())
+    };
+    let request = said(&args.intent)
+        .or_else(|| said(&args.title))
+        .unwrap_or_default();
+    let client = crate::decision::Client::from_config(config).await;
+    let decision = match &client {
+        Ok(Some(client)) => planner::Decision::On(client),
+        Ok(None) => planner::Decision::Off,
+        Err(e) => planner::Decision::Broken(e.to_string()),
+    };
+    let plan = planner::plan(&request, datasets, decision).await;
+    if let Some(judgments) = &plan.judgments {
+        crate::agent::Agent::log_usage(
+            db,
+            &judgments.usage(),
+            Some(session_id),
+            crate::config::CacheTtl::Auto,
+        )
+        .await;
+    }
+    const OWN_LAYOUT: &str =
+        "To lay it out yourself, read it (action='read') and update `widgets`.";
+    // What the view shows, so the reply to the person says no more than is
+    // on screen.
+    let shown = plan
+        .spec
+        .widgets
+        .iter()
+        .filter_map(|widget| {
+            let kind = match &widget.body {
+                WidgetBody::Stat { .. } => "number".to_owned(),
+                WidgetBody::Chart { chart, .. } => format!("{} chart", chart.as_str()),
+                WidgetBody::Table { .. } => "table".to_owned(),
+                _ => return None,
+            };
+            Some(match &widget.title {
+                Some(title) => format!("{title} ({kind})"),
+                None => kind,
+            })
+        })
+        .take(SHOWN_IN_NOTE)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let note = match plan.source {
+        planner::Source::Rules => {
+            format!("No `widgets` were given, so the view is laid out by fixed rules. {OWN_LAYOUT}")
+        }
+        planner::Source::Judged => {
+            format!("The layout was planned from what the user asked for. {OWN_LAYOUT}")
+        }
+        planner::Source::Fallback(why) => format!(
+            "The decision model planned nothing ({why}), so the view is laid out by fixed rules. {OWN_LAYOUT}"
+        ),
+    };
+    (plan.spec, format!("{note} The view shows: {shown}."))
 }
 
 /// The kind a `create` asks for: named, or told by what the call carries.
@@ -396,17 +488,48 @@ async fn create(
         Kind::View => {
             let mut datasets = BTreeMap::new();
             read_datasets(args.datasets.as_ref(), files, &mut datasets, &mut faults).await;
-            let bytes = match finish(
-                datasets,
-                args.widgets.as_ref(),
-                args.filters.as_ref(),
-                faults,
-            ) {
-                Ok((_, bytes)) => bytes,
-                Err(reply) => return Ok(reply),
+            let laid_out = args.widgets.as_ref().is_some_and(|w| !w.is_null());
+            // Too many data sets is a fault whoever lays the view out. The
+            // check of a layout says so itself; with no layout it is said
+            // here, before anybody is asked to plan one.
+            if !laid_out && datasets.len() > MAX_DATASETS {
+                faults.note(
+                    "datasets",
+                    format!(
+                        "{} data sets; a view holds at most {MAX_DATASETS}",
+                        datasets.len()
+                    ),
+                );
+            }
+            let (bytes, more) = if laid_out || datasets.is_empty() || !faults.is_empty() {
+                match finish(
+                    datasets,
+                    args.widgets.as_ref(),
+                    args.filters.as_ref(),
+                    faults,
+                ) {
+                    Ok((_, bytes)) => (bytes, None),
+                    Err(reply) => return Ok(reply),
+                }
+            } else {
+                let (spec, note) = planned(args, datasets, db, session_id, files.config).await;
+                // Filters the call names stand in for the planner's.
+                let spec = match args.filters.as_ref().filter(|f| !f.is_null()) {
+                    Some(filters) => {
+                        match ViewSpec::check(spec.datasets, &json!(spec.widgets), Some(filters)) {
+                            Ok(spec) => spec,
+                            Err(faults) => return Ok(faults_reply(faults)),
+                        }
+                    }
+                    None => spec,
+                };
+                match stored_form(&spec) {
+                    Ok(bytes) => (bytes, Some(note)),
+                    Err(reply) => return Ok(reply),
+                }
             };
             let row = artifacts::create(db, root, session_id, kind, &title, &bytes).await?;
-            Ok(saved_reply(&row, None))
+            Ok(saved_reply(&row, more))
         }
         Kind::Page => {
             let html = given_html(args).unwrap_or_default();
@@ -640,15 +763,254 @@ mod tests {
         assert_eq!(bench.stored(&id).await.datasets["sales"].rows.len(), 2);
     }
 
+    /// The widgets of a stored view as "type title".
+    fn laid_out(outline: &Value) -> Vec<String> {
+        outline["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|widget| {
+                let kind = widget["chart"]
+                    .as_str()
+                    .or(widget["type"].as_str())
+                    .unwrap();
+                format!("{kind} {}", widget["title"].as_str().unwrap_or_default())
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn data_with_no_layout_is_shown_as_tables() {
+    async fn data_with_no_layout_is_laid_out_by_rule_and_the_model_is_told() {
         let bench = Bench::new().await;
-        let (id, _) = bench
-            .saved(json!({ "action": "create", "datasets": sales() }))
+        let reply = bench
+            .call(json!({ "action": "create", "title": "Sales", "datasets": sales() }))
             .await;
-        let outline = bench.stored(&id).await.outline();
-        assert_eq!(outline["widgets"][0]["type"], json!("table"));
-        assert_eq!(outline["widgets"][0]["dataset"], json!("sales"));
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let note = value["note"].as_str().unwrap();
+        assert!(note.contains("laid out by fixed rules"), "{note}");
+        assert!(note.contains("update `widgets`"), "{note}");
+        // The model is told what is on screen, so it claims no more.
+        assert!(
+            note.ends_with(
+                "The view shows: Total Revenue (number); Revenue by Region (donut chart); Sales (table)."
+            ),
+            "{note}"
+        );
+        let id = value["artifact"]["id"].as_str().unwrap();
+        assert_eq!(
+            laid_out(&bench.stored(id).await.outline()),
+            [
+                "stat Total Revenue",
+                "donut Revenue by Region",
+                "table Sales"
+            ]
+        );
+        // A layout the call brings is the call's own: nothing is planned.
+        let reply = bench
+            .call(json!({
+                "action": "create", "datasets": sales(), "intent": "revenue by region",
+                "widgets": [{ "type": "table", "dataset": "sales" }],
+            }))
+            .await;
+        assert!(!reply.contains("fixed rules"), "{reply}");
+    }
+
+    /// A decision model on this machine that answers as `answers` say.
+    async fn decision_model(
+        bench: &mut Bench,
+        reply: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/systemone"))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+        bench.config.decision.provider = "custom".to_owned();
+        bench.config.decision.base_url = server.uri();
+        server
+    }
+
+    #[tokio::test]
+    async fn a_decision_model_plans_the_layout_from_the_intent_and_its_cost_is_logged() {
+        let mut bench = Bench::new().await;
+        // Columns in order: region (0), revenue (1). The request wants bars.
+        let answers = json!({
+            "model": "local-1",
+            "answers": {
+                "relevance.1": { "type": "score", "score": 3.0, "confidence": 0.9 },
+                "agg.1": { "type": "choice", "choice": "avg", "confidence": 0.8, "probabilities": {} },
+                "split.0": { "type": "noul", "noul": 0.95 },
+                "chart": { "type": "choice", "choice": "bar", "confidence": 0.9, "probabilities": {} },
+            },
+            "usage": { "input_tokens": 300, "output_tokens": 4 },
+        });
+        let server = decision_model(
+            &mut bench,
+            wiremock::ResponseTemplate::new(200).set_body_json(answers),
+        )
+        .await;
+        let before = bench.db.monthly_token_total().await.unwrap();
+        let reply = bench
+            .call(json!({
+                "action": "create", "title": "Sales", "datasets": sales(),
+                "intent": "average revenue per region as a bar chart",
+            }))
+            .await;
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let note = value["note"].as_str().unwrap();
+        assert!(
+            note.contains("planned from what the user asked for"),
+            "{note}"
+        );
+        let id = value["artifact"]["id"].as_str().unwrap();
+        assert_eq!(
+            laid_out(&bench.stored(id).await.outline()),
+            [
+                "stat Average Revenue",
+                "bar Average Revenue by Region",
+                "table Sales"
+            ]
+        );
+        // The model saw the request and the shape of the data, not the rows.
+        let sent = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(
+            body["state"]["request"],
+            json!("average revenue per region as a bar chart")
+        );
+        assert_eq!(body["state"]["tables"]["sales"]["rows"], json!(2));
+        assert!(body["state"]["tables"]["sales"].get("data").is_none());
+        assert_eq!(bench.db.monthly_token_total().await.unwrap() - before, 304);
+    }
+
+    #[tokio::test]
+    async fn a_view_with_no_request_is_not_sent_to_the_decision_model() {
+        let mut bench = Bench::new().await;
+        let server = decision_model(&mut bench, wiremock::ResponseTemplate::new(500)).await;
+        // No `intent` and no title: the name the view gets for want of one
+        // is not something the person asked for.
+        for call in [
+            json!({ "action": "create", "datasets": sales() }),
+            json!({ "action": "create", "title": "  ", "intent": " ", "datasets": sales() }),
+        ] {
+            let reply = bench.call(call).await;
+            let value: Value = serde_json::from_str(&reply).unwrap();
+            let note = value["note"].as_str().unwrap();
+            assert!(note.contains("laid out by fixed rules"), "{note}");
+            assert!(!note.contains("planned nothing"), "{note}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // A title is a request when there is no other.
+        bench
+            .call(json!({ "action": "create", "title": "Revenue by region", "datasets": sales() }))
+            .await;
+        let sent = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["state"]["request"], json!("Revenue by region"));
+    }
+
+    #[tokio::test]
+    async fn a_long_intent_is_cut_before_it_is_sent() {
+        let mut bench = Bench::new().await;
+        let server = decision_model(&mut bench, wiremock::ResponseTemplate::new(500)).await;
+        let long = "revenue by region ".repeat(200);
+        bench
+            .call(json!({ "action": "create", "datasets": sales(), "intent": long }))
+            .await;
+        let sent = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let request = body["state"]["request"].as_str().unwrap();
+        assert_eq!(request.chars().count(), MAX_INTENT_CHARS);
+        assert!(
+            request.starts_with("revenue by region revenue"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_the_call_names_stand_in_for_the_planned_ones() {
+        let bench = Bench::new().await;
+        let more = json!({ "sales": { "rows": [
+            { "region": "East", "channel": "web", "revenue": 120 },
+            { "region": "West", "channel": "shop", "revenue": 80 },
+            { "region": "East", "channel": "shop", "revenue": 60 },
+        ]}});
+        let reply = bench
+            .call(json!({
+                "action": "create", "title": "Sales", "datasets": more.clone(),
+                "filters": [{ "dataset": "sales", "column": "channel" }],
+            }))
+            .await;
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let id = value["artifact"]["id"].as_str().unwrap();
+        let outline = bench.stored(id).await.outline();
+        let filters: Vec<&str> = outline["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["column"].as_str().unwrap())
+            .collect();
+        assert_eq!(filters, ["channel"]);
+        // The layout is still the planned one.
+        assert!(laid_out(&outline).len() > 1, "{outline}");
+        // A filter that names no column of the data is a fault, as it is in
+        // a layout the model wrote, and nothing is saved.
+        let reply = bench
+            .call(json!({
+                "action": "create", "title": "Sales", "datasets": more,
+                "filters": [{ "dataset": "sales", "column": "nowhere" }],
+            }))
+            .await;
+        assert!(reply.contains("nowhere"), "{reply}");
+        assert!(!reply.contains("\"artifact\""), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn too_many_data_sets_are_refused_and_nobody_plans_them() {
+        let mut bench = Bench::new().await;
+        let server = decision_model(&mut bench, wiremock::ResponseTemplate::new(500)).await;
+        let mut sets = serde_json::Map::new();
+        for i in 0..=MAX_DATASETS {
+            sets.insert(format!("set_{i}"), sales()["sales"].clone());
+        }
+        let reply = bench
+            .call(json!({ "action": "create", "title": "Many", "datasets": sets, "intent": "all of it" }))
+            .await;
+        assert!(reply.contains("a view holds at most 12"), "{reply}");
+        assert!(!reply.contains("\"artifact\""), "{reply}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_model_that_gives_no_plan_is_named_and_the_view_is_still_made() {
+        let mut bench = Bench::new().await;
+        let _server = decision_model(
+            &mut bench,
+            wiremock::ResponseTemplate::new(400)
+                .set_body_json(json!({ "detail": "unknown model" })),
+        )
+        .await;
+        let reply = bench
+            .call(json!({ "action": "create", "title": "Sales", "datasets": sales(), "intent": "revenue" }))
+            .await;
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let note = value["note"].as_str().unwrap();
+        assert!(
+            note.contains("The decision model planned nothing (the decision model refused the request (status 400))"),
+            "{note}"
+        );
+        // What the other machine wrote is not passed on to the model.
+        assert!(!note.contains("unknown model"), "{note}");
+        let id = value["artifact"]["id"].as_str().unwrap();
+        assert_eq!(
+            laid_out(&bench.stored(id).await.outline()),
+            [
+                "stat Total Revenue",
+                "donut Revenue by Region",
+                "table Sales"
+            ]
+        );
     }
 
     #[tokio::test]
