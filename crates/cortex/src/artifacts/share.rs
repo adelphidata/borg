@@ -4,7 +4,9 @@
 //! random bits, written as [`crate::published::letters`]. Only its hash is
 //! stored, so the links that exist cannot be read back out of the database.
 //! A link shows one version, or the newest when it was made to follow the
-//! artifact; it can run out, and its owner can take it back.
+//! artifact; it can run out, and its owner can take it back. A link can ask
+//! for a password too: a second thing to know, for a link that may be
+//! passed on further than its owner meant.
 //!
 //! Making a link is the owner's act, in the apps. Nothing here is reachable
 //! from the model's tools.
@@ -30,6 +32,100 @@ pub const MAX_LIVE_LINKS: usize = 20;
 /// The longest a link may be made to last.
 pub const MAX_EXPIRY_DAYS: u32 = 365;
 const DAY_SECS: i64 = 24 * 60 * 60;
+/// The longest password a link may be given, in characters.
+pub const MAX_PASSWORD_CHARS: usize = 128;
+
+/// How a password is stretched before it is stored. A person picks it, so
+/// it is short: whoever reads the database must not get it back by trying
+/// words. These numbers cost about a twentieth of a second and 32 MiB a try.
+const SCRYPT_LOG_N: u8 = 15;
+const SCRYPT_R: u32 = 8;
+const SCRYPT_P: u32 = 1;
+const SALT_BYTES: usize = 16;
+const KEY_BYTES: usize = 32;
+/// The first field of a stored password: how it was stretched.
+const SCHEME: &str = "scrypt";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    // Digits only: a parser of numbers would take a sign too.
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
+        .collect()
+}
+
+fn stretched(password: &str, salt: &[u8], log_n: u8, r: u32, p: u32) -> Result<[u8; KEY_BYTES]> {
+    let params =
+        scrypt::Params::new(log_n, r, p).map_err(|e| anyhow::anyhow!("scrypt parameters: {e}"))?;
+    let mut key = [0u8; KEY_BYTES];
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key)
+        .map_err(|e| anyhow::anyhow!("scrypt: {e}"))?;
+    Ok(key)
+}
+
+/// What a password is stored as: how it was stretched, its salt and the
+/// result. The password itself is kept nowhere.
+fn password_hash(password: &str) -> Result<String> {
+    let mut salt = [0u8; SALT_BYTES];
+    rand::rng().fill(&mut salt);
+    let key = stretched(password, &salt, SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P)?;
+    Ok(format!(
+        "{SCHEME}${SCRYPT_LOG_N}${SCRYPT_R}${SCRYPT_P}${}${}",
+        hex(&salt),
+        hex(&key)
+    ))
+}
+
+/// A password as it is stored and compared. Spaces around it are not part
+/// of it, so one copied with a space still opens the link.
+fn clean_password(password: &str) -> &str {
+    password.trim()
+}
+
+/// Whether `given` is the password `stored` was made from. This takes as
+/// long as making the hash did: call it off the async threads.
+pub fn password_matches(stored: &str, given: &str) -> bool {
+    let given = clean_password(given);
+    // No password a link can have is longer, so none this long is tried.
+    if given.is_empty() || given.chars().count() > MAX_PASSWORD_CHARS {
+        return false;
+    }
+    let fields: Vec<&str> = stored.split('$').collect();
+    let [scheme, log_n, r, p, salt, key] = fields.as_slice() else {
+        return false;
+    };
+    let (Ok(log_n), Ok(r), Ok(p), Some(salt), Some(key)) = (
+        log_n.parse::<u8>(),
+        r.parse::<u32>(),
+        p.parse::<u32>(),
+        unhex(salt),
+        unhex(key),
+    ) else {
+        return false;
+    };
+    // A row that asks for more work than this code ever stores is not ours.
+    if *scheme != SCHEME || log_n > SCRYPT_LOG_N || r > SCRYPT_R || p > SCRYPT_P {
+        return false;
+    }
+    let Ok(made) = stretched(given, &salt, log_n, r, p) else {
+        return false;
+    };
+    // Every byte is compared, so the time it takes does not say where the
+    // two part.
+    made.len() == key.len()
+        && made
+            .iter()
+            .zip(&key)
+            .fold(0u8, |differ, (a, b)| differ | (a ^ b))
+            == 0
+}
 
 /// A new token. It is shown once, in the link, and never stored.
 fn new_token() -> String {
@@ -46,10 +142,7 @@ pub fn is_token(token: &str) -> bool {
 
 /// What a token is stored and looked up as.
 fn token_hash(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&Sha256::digest(token.as_bytes()))
 }
 
 /// What a link is made with.
@@ -59,6 +152,9 @@ pub struct NewShare {
     pub version: Option<i64>,
     /// How long the link lasts. `None` lasts until it is taken back.
     pub expires_in_days: Option<u32>,
+    /// What whoever opens the link must type first. `None`, or nothing but
+    /// spaces: the link alone opens it.
+    pub password: Option<String>,
 }
 
 /// Why no link was made, in words for the person who asked.
@@ -72,6 +168,8 @@ pub enum Refused {
     TooLong,
     #[error("this view has {MAX_LIVE_LINKS} links already; take one back first")]
     TooMany,
+    #[error("a password has at most {MAX_PASSWORD_CHARS} characters")]
+    PasswordTooLong,
 }
 
 /// A link that was just made. `token` is in no other place: lose it and the
@@ -96,6 +194,14 @@ pub async fn create(
     {
         return Ok(Err(Refused::TooLong));
     }
+    let password = new
+        .password
+        .as_deref()
+        .map(clean_password)
+        .filter(|password| !password.is_empty());
+    if password.is_some_and(|password| password.chars().count() > MAX_PASSWORD_CHARS) {
+        return Ok(Err(Refused::PasswordTooLong));
+    }
     // A link to a version that is gone would open nothing.
     if super::content(db, root, artifact_id, new.version)
         .await?
@@ -117,6 +223,14 @@ pub async fn create(
     if standing >= MAX_LIVE_LINKS {
         return Ok(Err(Refused::TooMany));
     }
+    let password_hash = match password {
+        Some(password) => {
+            let password = password.to_owned();
+            // Slow by design: not on a thread that serves other work.
+            Some(tokio::task::spawn_blocking(move || password_hash(&password)).await??)
+        }
+        None => None,
+    };
     let token = new_token();
     let share = db
         .insert_artifact_share(
@@ -125,7 +239,7 @@ pub async fn create(
                 artifact_id,
                 token_hash: &token_hash(&token),
                 version: new.version,
-                password_hash: None,
+                password_hash: password_hash.as_deref(),
                 allow_requests: false,
                 // A day count of zero is a link that never opens: one day
                 // is the least a link lasts.
@@ -353,6 +467,7 @@ mod tests {
             .share(NewShare {
                 version: Some(1),
                 expires_in_days: None,
+                ..NewShare::default()
             })
             .await;
         assert!(is_token(&made.token), "{}", made.token);
@@ -410,6 +525,7 @@ mod tests {
             .share(NewShare {
                 version: None,
                 expires_in_days: Some(7),
+                ..NewShare::default()
             })
             .await;
         assert_eq!(week.share.expires_at, Some(NOW + 7 * DAY_SECS));
@@ -453,6 +569,7 @@ mod tests {
             .share(NewShare {
                 version: Some(1),
                 expires_in_days: None,
+                ..NewShare::default()
             })
             .await;
         let opens = |listed: Vec<Listed>| -> Vec<(Option<i64>, bool)> {
@@ -522,7 +639,8 @@ mod tests {
                 id.clone(),
                 NewShare {
                     version: Some(9),
-                    expires_in_days: None
+                    expires_in_days: None,
+                    ..NewShare::default()
                 }
             )
             .await,
@@ -533,7 +651,8 @@ mod tests {
                 id.clone(),
                 NewShare {
                     version: None,
-                    expires_in_days: Some(MAX_EXPIRY_DAYS + 1)
+                    expires_in_days: Some(MAX_EXPIRY_DAYS + 1),
+                    ..NewShare::default()
                 }
             )
             .await,
@@ -545,6 +664,7 @@ mod tests {
             NewShare {
                 version: None,
                 expires_in_days: Some(0),
+                ..NewShare::default()
             },
         )
         .await
@@ -673,6 +793,108 @@ mod tests {
         // loopback, so no address is given for it.
         for host in ["192.168.1.20", "borg.example.com"] {
             assert_eq!(at(host), None, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_keeps_a_stretched_password_and_only_that_password_matches() {
+        let bench = Bench::new().await;
+        let with = |password: &str| NewShare {
+            password: Some(password.to_owned()),
+            ..NewShare::default()
+        };
+        let made = bench.share(with("  open sesame ")).await;
+        let stored = made
+            .share
+            .password_hash
+            .clone()
+            .expect("a password is kept");
+        assert!(!stored.contains("sesame"), "{stored}");
+        // The token still finds the link: the password is asked for by
+        // whoever serves it, not by the lookup.
+        let found = bench.open(&made.token, NOW).await.unwrap();
+        assert_eq!(found.share.password_hash.as_deref(), Some(stored.as_str()));
+
+        assert!(password_matches(&stored, "open sesame"));
+        // Spaces around it are not part of it, on either side.
+        assert!(password_matches(&stored, " open sesame\n"));
+        for wrong in [
+            "",
+            "   ",
+            "open  sesame",
+            "Open sesame",
+            "open sesam",
+            &stored,
+        ] {
+            assert!(!password_matches(&stored, wrong), "{wrong:?}");
+        }
+
+        // The same password twice is not the same stored value.
+        let again = bench.share(with("open sesame")).await;
+        assert_ne!(again.share.password_hash.as_deref(), Some(stored.as_str()));
+
+        // Nothing typed, or only spaces: a link with no password.
+        for none in [NewShare::default(), with(""), with("   ")] {
+            assert_eq!(bench.share(none).await.share.password_hash, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_has_a_longest_length_and_a_longer_one_is_never_tried() {
+        let bench = Bench::new().await;
+        let ask = |password: String| {
+            let (db, root, id) = (&bench.db, bench.root.path(), bench.artifact.id.clone());
+            async move {
+                let new = NewShare {
+                    password: Some(password),
+                    ..NewShare::default()
+                };
+                create(db, root, &id, &new, NOW).await.unwrap()
+            }
+        };
+        // The length is counted in characters, not bytes.
+        let longest = "é".repeat(MAX_PASSWORD_CHARS);
+        let made = ask(longest.clone()).await.unwrap();
+        let stored = made.share.password_hash.unwrap();
+        assert!(password_matches(&stored, &longest));
+        assert_eq!(
+            ask("é".repeat(MAX_PASSWORD_CHARS + 1)).await,
+            Err(Refused::PasswordTooLong)
+        );
+        assert!(!password_matches(
+            &stored,
+            &"é".repeat(MAX_PASSWORD_CHARS + 1)
+        ));
+    }
+
+    #[test]
+    fn a_stored_password_that_is_not_ours_matches_nothing() {
+        let stored = password_hash("word").unwrap();
+        assert!(password_matches(&stored, "word"));
+        let fields: Vec<&str> = stored.split('$').collect();
+        let with = |at: usize, value: &str| {
+            let mut fields = fields.clone();
+            fields[at] = value;
+            fields.join("$")
+        };
+        for not_ours in [
+            String::new(),
+            "word".to_owned(),
+            // Another way to stretch, or more work than is ever stored: a
+            // row somebody wrote must not make the server work for hours.
+            with(0, "plain"),
+            with(1, "30"),
+            with(2, "4096"),
+            with(3, "64"),
+            // A salt or a result that is not hex, or cut short.
+            with(4, "zz"),
+            with(4, &format!("+{}", &fields[4][1..])),
+            with(5, "é"),
+            with(5, &fields[5][..62]),
+            with(5, ""),
+            format!("{stored}$more"),
+        ] {
+            assert!(!password_matches(&not_ours, "word"), "{not_ours}");
         }
     }
 }

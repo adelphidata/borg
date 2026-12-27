@@ -29,6 +29,7 @@ function share(over: Partial<artifacts.Share> = {}): artifacts.Share {
     lastOpenedAt: 0,
     openCount: 0,
     live: true,
+    hasPassword: false,
     ...over,
   };
 }
@@ -40,7 +41,11 @@ function mount(table: UnaryTable = {}) {
     GetShareReach: reach(),
     CheckShare: { findings: [] },
     ListShares: { shares: [] },
-    CreateShare: { share: share(), url: URL_MADE },
+    // As the daemon does: the link has a password when one was sent.
+    CreateShare: (request: artifacts.CreateShareRequest) => ({
+      share: share({ hasPassword: request.password !== "" }),
+      url: URL_MADE,
+    }),
     RevokeShare: {},
     ...table,
   });
@@ -65,6 +70,7 @@ describe("shareLine", () => {
     [share(), "Version 2 · no end · not opened yet"],
     [share({ version: 0, openCount: 1 }), "Newest version · no end · opened 1 time"],
     [share({ openCount: 4 }), "Version 2 · no end · opened 4 times"],
+    [share({ hasPassword: true }), "Version 2 · with a password · no end · not opened yet"],
   ])("says what a link shows and how often it was opened", (row, line) => {
     expect(shareLine(row)).toBe(line);
   });
@@ -88,7 +94,7 @@ describe("ShareDialog", () => {
     const link = (await screen.findByLabelText("Link")) as HTMLInputElement;
     expect(link.value).toBe(URL_MADE);
     expect(asked(daemon, "CreateShare")).toEqual([
-      { artifactId: "viewaaaa", version: 2, expiresInDays: 7 },
+      { artifactId: "viewaaaa", version: 2, expiresInDays: 7, password: "" },
     ]);
     // The address is given once: the form that made it is gone.
     expect(screen.queryByRole("button", { name: "Create link" })).toBeNull();
@@ -101,8 +107,57 @@ describe("ShareDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     await screen.findByLabelText("Link");
     expect(asked(daemon, "CreateShare")).toEqual([
-      { artifactId: "viewaaaa", version: 0, expiresInDays: 0 },
+      { artifactId: "viewaaaa", version: 0, expiresInDays: 0, password: "" },
     ]);
+  });
+
+  it("makes a link that asks for the password the owner typed, and shows it this once", async () => {
+    const { daemon } = mount();
+    fireEvent.change(await screen.findByLabelText("Password (optional)"), {
+      target: { value: "  open sesame " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await screen.findByLabelText("Link");
+    // Spaces around it are not part of it: what is shown is what was sent.
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("open sesame");
+    expect(asked(daemon, "CreateShare")).toMatchObject([{ password: "open sesame" }]);
+  });
+
+  it("shows the password that was sent, not what is typed while the link is made", async () => {
+    let answer: (made: artifacts.ShareCreated) => void = () => {};
+    const made = new Promise<artifacts.ShareCreated>((resolve) => (answer = resolve));
+    mount({ CreateShare: made });
+    const field = (await screen.findByLabelText("Password (optional)")) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "open sesame" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    // The field takes no more while the link is made.
+    await waitFor(() => expect(field.disabled).toBe(true));
+    answer({ share: share({ hasPassword: true }), url: URL_MADE });
+    await screen.findByLabelText("Link");
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("open sesame");
+  });
+
+  it("says so when the daemon made the link with no password", async () => {
+    mount({ CreateShare: { share: share({ hasPassword: false }), url: URL_MADE } });
+    fireEvent.change(await screen.findByLabelText("Password (optional)"), {
+      target: { value: "open sesame" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await screen.findByLabelText("Link");
+    // A password that opens nothing is not offered to copy.
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(screen.getByText(/This link has no password/)).toBeTruthy();
+  });
+
+  it("asks for no password when none was typed", async () => {
+    const { daemon } = mount();
+    fireEvent.change(await screen.findByLabelText("Password (optional)"), {
+      target: { value: "   " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create link" }));
+    await screen.findByLabelText("Link");
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(asked(daemon, "CreateShare")).toMatchObject([{ password: "" }]);
   });
 
   it("offers a default the owner set that is not one of the usual spans", async () => {
@@ -230,6 +285,9 @@ describe("ShareDialog", () => {
   it("stops offering the address of a new link that is taken back", async () => {
     const { daemon } = mount();
     await screen.findByRole("button", { name: "Create link" });
+    fireEvent.change(screen.getByLabelText("Password (optional)"), {
+      target: { value: "open sesame" },
+    });
     daemon.answer("ListShares", { shares: [share(), share({ id: "sharebbbb", version: 0 })] });
     fireEvent.click(screen.getByRole("button", { name: "Create link" }));
     await screen.findByLabelText("Link");
@@ -248,6 +306,9 @@ describe("ShareDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Take back" }));
     expect(await screen.findByRole("button", { name: "Create link" })).toBeTruthy();
     expect(screen.queryByLabelText("Link")).toBeNull();
+    // Its password went with it: the next link starts with none.
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect((screen.getByLabelText("Password (optional)") as HTMLInputElement).value).toBe("");
   });
 
   it("lists a new link at once", async () => {

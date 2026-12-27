@@ -25,9 +25,13 @@ function day(seconds: number): string {
   });
 }
 
+/** The longest password a link takes (`MAX_PASSWORD_CHARS` in the daemon). */
+const MAX_PASSWORD = 128;
+
 /** One line for a link that stands: what it shows, until when, how often opened. */
 export function shareLine(share: Share): string {
   const parts = [share.version > 0 ? `Version ${share.version}` : "Newest version"];
+  if (share.hasPassword) parts.push("with a password");
   parts.push(share.expiresAt > 0 ? `until ${day(share.expiresAt)}` : "no end");
   parts.push(
     share.openCount === 0
@@ -69,10 +73,14 @@ export function ShareDialog({
   const shares = useShares(id);
   const [days, setDays] = useState<number>();
   const [follow, setFollow] = useState(false);
+  const [password, setPassword] = useState("");
   const create = useCreateShare(() => shares.refetch());
   const revoke = useRevokeShare((taken) => {
     // The address of a link that was taken back opens nothing: do not offer it.
-    if (taken === create.data?.id) create.reset();
+    if (taken === create.data?.id) {
+      create.reset();
+      setPassword("");
+    }
     shares.refetch();
   });
   const save = useExportArtifact();
@@ -190,7 +198,19 @@ export function ShareDialog({
               </p>
             )}
             {create.data ? (
-              <CopyField label="Link" value={create.data.url} />
+              <>
+                <CopyField label="Link" value={create.data.url} />
+                {/* The password is kept nowhere: this is the one time it can be copied. */}
+                {create.data.password && (
+                  <CopyField label="Password" value={create.data.password} />
+                )}
+                {create.data.passwordNotSet && (
+                  <p role="alert" className="m-0 text-[12.5px] leading-[1.5] text-alert">
+                    This link has no password: this Borg is too old to set one. Take the link back
+                    if it needs one.
+                  </p>
+                )}
+              </>
             ) : (
               <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
                 <label className="flex flex-col gap-1 text-[12px] text-ink2">
@@ -215,6 +235,19 @@ export function ShareDialog({
                   />
                   Show later versions too
                 </label>
+                <label className="flex basis-full flex-col gap-1 text-[12px] text-ink2">
+                  Password (optional)
+                  <input
+                    type="text"
+                    value={password}
+                    maxLength={MAX_PASSWORD}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={create.pending}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="h-8 rounded-[8px] border border-field bg-surface px-2 text-[12.5px] text-ink outline-none focus:border-focus"
+                  />
+                </label>
                 <button
                   type="button"
                   className={`${primary} ml-auto`}
@@ -224,6 +257,7 @@ export function ShareDialog({
                       artifactId: id,
                       version: follow ? 0 : version,
                       expiresInDays: picked,
+                      password: password.trim(),
                     })
                   }
                 >

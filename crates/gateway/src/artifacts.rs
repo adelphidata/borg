@@ -5,6 +5,10 @@
 //!   route asks nothing else of whoever opens it and is limited per client
 //!   address. A token that opens nothing gets the same answer whatever the
 //!   reason: never made, taken back, run out, or sharing switched off.
+//!   A link with a password answers a form first. The form is ours, with no
+//!   script and no word of what the link opens; the right password, sent
+//!   back to the same address, gets the artifact. Nothing is kept in the
+//!   browser, so the password is asked for each time.
 //! - `/a/o/<id>` is the owner's own way to open an artifact in a browser
 //!   with no link made. It answers this machine only, and a request that
 //!   came through a proxy or a tunnel is not this machine. Not every proxy
@@ -19,10 +23,11 @@
 //! viewer, the one script the response's policy names. A page is shown in a
 //! frame with no origin under the policy the apps hold it to.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -40,6 +45,65 @@ use crate::DbOpener;
 
 /// How often one client address may open share links, a minute.
 const OPENS_PER_MINUTE: u32 = 60;
+
+/// The passwords one link lets be tried in [`TRIES_WINDOW`]. The right one
+/// is not counted. This holds whoever has the link to 1,440 guesses a
+/// day, whatever number of addresses they come from; the price is
+/// that they can keep the link shut to the others who have it.
+const TRIES_PER_WINDOW: usize = 10;
+const TRIES_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The most a password form may send. A password has at most
+/// `share::MAX_PASSWORD_CHARS` characters; written for a form, each is at
+/// most twelve bytes.
+const MAX_FORM_BYTES: usize = 2048;
+
+const WRONG_PASSWORD: &str = "That password is not right.";
+const TOO_MANY_TRIES: &str = "Too many wrong passwords. Try again in 10 minutes.";
+
+/// What the password form may do: show its own style and send itself back
+/// here. It has no script to run and nothing to load.
+const FORM_POLICY: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+/// The passwords tried on each link, by the id of the link.
+#[derive(Default)]
+struct Tries {
+    by_link: HashMap<String, VecDeque<Instant>>,
+}
+
+impl Tries {
+    /// Take one try on `link` at `now`, or `false` when it has none left.
+    /// A try is taken before the password is looked at, so tries made at
+    /// the same moment cannot pass the count together.
+    fn begin(&mut self, link: &str, now: Instant) -> bool {
+        // A link nobody tries any more is forgotten.
+        self.by_link.retain(|_, tries| {
+            while tries
+                .front()
+                .is_some_and(|at| now.duration_since(*at) >= TRIES_WINDOW)
+            {
+                tries.pop_front();
+            }
+            !tries.is_empty()
+        });
+        let tries = self.by_link.entry(link.to_owned()).or_default();
+        if tries.len() >= TRIES_PER_WINDOW {
+            return false;
+        }
+        tries.push_back(now);
+        true
+    }
+
+    /// Give back the try a right password took.
+    fn give_back(&mut self, link: &str) {
+        if let Some(tries) = self.by_link.get_mut(link) {
+            tries.pop_back();
+            if tries.is_empty() {
+                self.by_link.remove(link);
+            }
+        }
+    }
+}
 
 /// What the frame of a page is given (`PAGE_SANDBOX` in `PageFrame.tsx`).
 /// A frame gets no more than the document around it, so the served file
@@ -69,6 +133,17 @@ struct Served {
     root: Option<PathBuf>,
     viewer: ViewerSource,
     limiter: Arc<Mutex<SlidingWindowLimiter>>,
+    tries: Arc<std::sync::Mutex<Tries>>,
+}
+
+impl Served {
+    fn tries(&self) -> std::sync::MutexGuard<'_, Tries> {
+        // The count is plain data: one that a panic left locked is still
+        // right to read.
+        self.tries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// The routes, over this Borg's own artifacts.
@@ -87,7 +162,7 @@ pub fn router(db_open: DbOpener) -> Router {
 fn router_at(db_open: DbOpener, root: Option<PathBuf>, viewer: ViewerSource) -> Router {
     Router::new()
         .route("/a/o/{id}", get(owner))
-        .route("/a/{token}", get(shared))
+        .route("/a/{token}", get(shared).post(unlock))
         .with_state(Served {
             db_open,
             root,
@@ -96,6 +171,7 @@ fn router_at(db_open: DbOpener, root: Option<PathBuf>, viewer: ViewerSource) -> 
                 OPENS_PER_MINUTE,
                 Duration::from_secs(60),
             ))),
+            tries: Arc::default(),
         })
 }
 
@@ -158,7 +234,20 @@ fn not_ready() -> Response {
 /// rules a file cannot give itself: it has no origin here, and no other
 /// site may put it in a frame.
 fn page(document: Document) -> Response {
-    let mut out = document.html.into_response();
+    html(
+        StatusCode::OK,
+        document.html,
+        &format!(
+            "{}; sandbox {FILE_SANDBOX}; frame-ancestors 'none'",
+            document.policy
+        ),
+    )
+}
+
+/// A page of ours or an artifact, under `policy`, kept out of frames,
+/// caches and search engines.
+fn html(status: StatusCode, body: String, policy: &str) -> Response {
+    let mut out = (status, body).into_response();
     let headers = out.headers_mut();
     let mut set = |name: HeaderName, value: &str| match HeaderValue::from_str(value) {
         Ok(value) => {
@@ -167,13 +256,7 @@ fn page(document: Document) -> Response {
         Err(e) => tracing::warn!(header = %name, error = %e, "artifact response header dropped"),
     };
     set(header::CONTENT_TYPE, "text/html; charset=utf-8");
-    set(
-        header::CONTENT_SECURITY_POLICY,
-        &format!(
-            "{}; sandbox {FILE_SANDBOX}; frame-ancestors 'none'",
-            document.policy
-        ),
-    );
+    set(header::CONTENT_SECURITY_POLICY, policy);
     set(header::X_FRAME_OPTIONS, "DENY");
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "no-referrer");
@@ -224,20 +307,80 @@ fn asked_for_this_machine(headers: &HeaderMap) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-async fn shared(
-    State(state): State<Served>,
-    Path(token): Path<String>,
-    request: Request,
-) -> Response {
-    // Every opening is counted against the address it came from, before
+/// The form a link with a password answers first. It says nothing of what
+/// the link opens: whoever has the link and not the password learns only
+/// that there is one.
+fn password_form(status: StatusCode, said: Option<&'static str>) -> Response {
+    let said = said
+        .map(|said| format!("<p role=\"alert\">{said}</p>\n"))
+        .unwrap_or_default();
+    let body = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Password</title>
+<style>
+:root {{ color-scheme: light dark; --ink: #1a1a1a; --soft: #5f5f5f; --line: #c9c9c9; --paper: #fff; --warn: #a4262c; }}
+@media (prefers-color-scheme: dark) {{
+  :root {{ --ink: #ededed; --soft: #a8a8a8; --line: #4a4a4a; --paper: #161616; --warn: #ff9b9b; }}
+}}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+  background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }}
+form {{ width: 100%; max-width: 320px; display: grid; gap: 12px; }}
+h1 {{ margin: 0; font-size: 18px; font-weight: 600; }}
+p {{ margin: 0; color: var(--warn); }}
+label {{ color: var(--soft); font-size: 13px; }}
+input, button {{ font: inherit; min-height: 40px; border-radius: 8px; padding: 0 12px; }}
+input {{ width: 100%; border: 1px solid var(--line); background: transparent; color: inherit; }}
+button {{ border: 0; background: var(--ink); color: var(--paper); font-weight: 600; cursor: pointer; }}
+input:focus-visible, button:focus-visible {{ outline: 2px solid var(--ink); outline-offset: 2px; }}
+</style>
+</head>
+<body>
+<main>
+<form method="post">
+<h1>This link needs a password</h1>
+{said}<label for="password">Password</label>
+<input id="password" name="password" type="password" required autofocus autocomplete="off">
+<button type="submit">Open</button>
+</form>
+</main>
+</body>
+</html>
+"#
+    );
+    html(status, body, FORM_POLICY)
+}
+
+/// A live link, and what was read to find it.
+struct Held {
+    db: Database,
+    config: Config,
+    opened: share::Opened,
+    now: i64,
+}
+
+/// What `token` opens for a request from `peer`, or the answer to give in
+/// its place.
+async fn held(
+    state: &Served,
+    token: &str,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> Result<Held, Response> {
+    // Every request is counted against the address it came from, before
     // anything is read for it. A request from this machine that names no
     // proxy is the owner's own and is free, unless (below) others can
     // reach this Borg.
-    let peer = peer_of(&request);
     let direct = peer.is_some_and(|peer| crate::server::is_local_request(&peer))
-        && !came_through_a_proxy(request.headers());
+        && !came_through_a_proxy(headers);
     let counted_as = match peer {
-        Some(peer) => crate::server::extract_client_ip(request.headers(), &ConnectInfo(peer)),
+        Some(peer) => crate::server::extract_client_ip(headers, &ConnectInfo(peer)),
         // No address to hold an opening against: all such share one count.
         None => "unknown".to_owned(),
     };
@@ -248,43 +391,59 @@ async fn shared(
         )
     };
     if !direct && !state.limiter.lock().await.check(&counted_as) {
-        return too_many();
+        return Err(too_many());
     }
     let Some(root) = state.root.as_deref() else {
-        return nothing_here();
+        return Err(nothing_here());
     };
     let db = match (state.db_open)().await {
         Ok(db) => db,
         Err(e) => {
             tracing::warn!("share link: open db: {e:#}");
-            return not_ready();
+            return Err(not_ready());
         }
     };
     let config = match settings(&db).await {
         Ok(config) => config,
         Err(e) => {
             tracing::warn!("share link: read settings: {e:#}");
-            return not_ready();
+            return Err(not_ready());
         }
     };
     // Behind a tunnel a request from outside comes from this machine too,
     // and not every tunnel names the far address. While others can reach
     // this Borg, this machine's own address is counted like any other.
     if direct && share::reach(&config).public && !state.limiter.lock().await.check(&counted_as) {
-        return too_many();
+        return Err(too_many());
     }
-    if !share::is_token(&token) || !config.artifacts.sharing_enabled {
-        return nothing_here();
+    if !share::is_token(token) || !config.artifacts.sharing_enabled {
+        return Err(nothing_here());
     }
     let now = chrono::Utc::now().timestamp();
-    let opened = match share::open(&db, root, &token, now).await {
-        Ok(Some(opened)) => opened,
-        Ok(None) => return nothing_here(),
+    match share::open(&db, root, token, now).await {
+        Ok(Some(opened)) => Ok(Held {
+            db,
+            config,
+            opened,
+            now,
+        }),
+        Ok(None) => Err(nothing_here()),
         Err(e) => {
             tracing::warn!("share link: read: {e:#}");
-            return not_ready();
+            Err(not_ready())
         }
-    };
+    }
+}
+
+/// The artifact behind a link, as the response, and one more opening on
+/// the link's count.
+async fn shown(state: &Served, held: Held) -> Response {
+    let Held {
+        db,
+        config,
+        opened,
+        now,
+    } = held;
     let Ok(content) = String::from_utf8(opened.content) else {
         tracing::warn!(artifact = %opened.artifact.id, "share link: content is not text");
         return nothing_here();
@@ -305,6 +464,66 @@ async fn shared(
         tracing::warn!(share = %opened.share.id, "share link: count opening: {e:#}");
     }
     page(made)
+}
+
+async fn shared(
+    State(state): State<Served>,
+    Path(token): Path<String>,
+    request: Request,
+) -> Response {
+    let held = match held(&state, &token, peer_of(&request), request.headers()).await {
+        Ok(held) => held,
+        Err(answer) => return answer,
+    };
+    if held.opened.share.password_hash.is_some() {
+        return password_form(StatusCode::OK, None);
+    }
+    shown(&state, held).await
+}
+
+/// The password form, sent back.
+async fn unlock(
+    State(state): State<Served>,
+    Path(token): Path<String>,
+    request: Request,
+) -> Response {
+    let peer = peer_of(&request);
+    let (parts, body) = request.into_parts();
+    let held = match held(&state, &token, peer, &parts.headers).await {
+        Ok(held) => held,
+        Err(answer) => return answer,
+    };
+    let Some(stored) = held.opened.share.password_hash.clone() else {
+        // Nothing to unlock: the link alone opens it.
+        return shown(&state, held).await;
+    };
+    // A form too long to hold a password holds a wrong one.
+    let given = match axum::body::to_bytes(body, MAX_FORM_BYTES).await {
+        Ok(sent) => url::form_urlencoded::parse(&sent)
+            .find(|(name, _)| name == "password")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(share = %held.opened.share.id, "share link: read password form: {e}");
+            String::new()
+        }
+    };
+    let link = held.opened.share.id.clone();
+    if !state.tries().begin(&link, Instant::now()) {
+        return password_form(StatusCode::TOO_MANY_REQUESTS, Some(TOO_MANY_TRIES));
+    }
+    // Slow by design: not on a thread that serves other requests.
+    match tokio::task::spawn_blocking(move || share::password_matches(&stored, &given)).await {
+        Ok(true) => {
+            state.tries().give_back(&link);
+            shown(&state, held).await
+        }
+        Ok(false) => password_form(StatusCode::FORBIDDEN, Some(WRONG_PASSWORD)),
+        Err(e) => {
+            tracing::warn!("share link: check password: {e}");
+            not_ready()
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -475,6 +694,36 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             self.app.clone().oneshot(request).await.unwrap()
+        }
+    }
+
+    impl Bench {
+        /// The password form sent back from `peer`, as a browser sends it.
+        async fn post(&self, uri: &str, peer: [u8; 4], form: &str) -> Response {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "127.0.0.1:7842")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(ConnectInfo(SocketAddr::from((peer, 40000))))
+                .body(Body::from(form.to_owned()))
+                .unwrap();
+            self.app.clone().oneshot(request).await.unwrap()
+        }
+
+        async fn link_with_password(&self, id: &str, password: &str) -> share::Made {
+            self.link(
+                id,
+                NewShare {
+                    password: Some(password.to_owned()),
+                    ..NewShare::default()
+                },
+            )
+            .await
+        }
+
+        async fn openings(&self, id: &str) -> i64 {
+            self.db.list_artifact_shares(id).await.unwrap()[0].open_count
         }
     }
 
@@ -834,6 +1083,7 @@ mod tests {
                 NewShare {
                     version: Some(1),
                     expires_in_days: None,
+                    ..NewShare::default()
                 },
             )
             .await;
@@ -866,5 +1116,207 @@ mod tests {
         let own = bench.get(&format!("/a/o/{id}"), HERE, &[]).await;
         assert_eq!(own.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(text(own).await.contains("web-build"));
+    }
+
+    #[tokio::test]
+    async fn a_link_with_a_password_shows_a_form_that_tells_nothing_of_what_it_opens() {
+        let bench = Bench::new().await;
+        let id = bench.artifact(Kind::View, VIEW).await;
+        let made = bench.link_with_password(&id, "open sesame").await;
+        let uri = format!("/a/{}", made.token);
+
+        let response = bench.get(&uri, FAR, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // The form runs no script, loads nothing and sends itself only here.
+        assert_eq!(
+            header_of(&response, "content-security-policy"),
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        );
+        assert_eq!(header_of(&response, "x-frame-options"), "DENY");
+        assert_eq!(header_of(&response, "cache-control"), "private, no-store");
+        assert_eq!(header_of(&response, "referrer-policy"), "no-referrer");
+        assert_eq!(header_of(&response, "x-robots-tag"), "noindex, nofollow");
+        let form = text(response).await;
+        assert!(
+            form.contains(r#"<form method="post">"#) && form.contains(r#"name="password""#),
+            "{form}"
+        );
+        // Not the title, not the content, not the viewer.
+        for kept_back in ["Sales", "hello", "<script", "window.viewer"] {
+            assert!(!form.contains(kept_back), "{kept_back}: {form}");
+        }
+        // To look at the form is not to open the link.
+        assert_eq!(bench.openings(&id).await, 0);
+
+        // A request for the headers alone gets the form's, not the view's.
+        let request = axum::http::Request::builder()
+            .method("HEAD")
+            .uri(&uri)
+            .header("host", "127.0.0.1:7842")
+            .extension(ConnectInfo(SocketAddr::from((FAR, 40000))))
+            .body(Body::empty())
+            .unwrap();
+        let head = bench.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(
+            header_of(&head, "content-security-policy")
+                .starts_with("default-src 'none'; style-src"),
+            "{head:?}"
+        );
+        assert_eq!(bench.openings(&id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_right_password_opens_the_link_and_only_that_is_counted() {
+        let bench = Bench::new().await;
+        let id = bench.artifact(Kind::View, VIEW).await;
+        let made = bench.link_with_password(&id, "open sesame & more").await;
+        let uri = format!("/a/{}", made.token);
+
+        for wrong in [
+            "password=open+sesame",
+            "password=",
+            "",
+            "other=open+sesame+%26+more",
+            // Too long to be a password at all.
+            &format!("password={}", "a".repeat(MAX_FORM_BYTES)),
+        ] {
+            let response = bench.post(&uri, FAR, wrong).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{wrong}");
+            let form = text(response).await;
+            assert!(
+                form.contains(WRONG_PASSWORD) && form.contains(r#"<form method="post">"#),
+                "{form}"
+            );
+            assert!(!form.contains("hello") && !form.contains("Sales"), "{form}");
+        }
+        assert_eq!(bench.openings(&id).await, 0);
+
+        // As a browser writes it: a space as `+`, `&` as `%26`.
+        let response = bench.post(&uri, FAR, "password=open+sesame+%26+more").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let policy = header_of(&response, "content-security-policy");
+        assert!(
+            policy.contains("script-src 'sha256-") && policy.contains("; sandbox "),
+            "{policy}"
+        );
+        let shown = text(response).await;
+        assert!(
+            shown.contains("<title>Sales</title>") && shown.contains("hello"),
+            "{shown}"
+        );
+        assert_eq!(bench.openings(&id).await, 1);
+
+        // Nothing was kept: the next look asks again.
+        let again = text(bench.get(&uri, FAR, &[]).await).await;
+        assert!(
+            again.contains(r#"name="password""#) && !again.contains("hello"),
+            "{again}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_lets_so_many_wrong_passwords_be_tried_and_then_not_even_the_right_one() {
+        let bench = Bench::new().await;
+        let id = bench.artifact(Kind::View, VIEW).await;
+        let made = bench.link_with_password(&id, "right").await;
+        let other = bench.link_with_password(&id, "right").await;
+        let uri = format!("/a/{}", made.token);
+
+        // The right password takes no try, however often it is given.
+        for _ in 0..2 {
+            assert_eq!(
+                bench.post(&uri, FAR, "password=right").await.status(),
+                StatusCode::OK
+            );
+        }
+        // The tries are the link's, whatever address they come from.
+        for nth in 0..TRIES_PER_WINDOW {
+            let peer = [198, 51, 100, nth as u8];
+            assert_eq!(
+                bench.post(&uri, peer, "password=wrong").await.status(),
+                StatusCode::FORBIDDEN,
+                "try {nth}"
+            );
+        }
+        let shut = bench.post(&uri, FAR, "password=right").await;
+        assert_eq!(shut.status(), StatusCode::TOO_MANY_REQUESTS);
+        let form = text(shut).await;
+        assert!(
+            form.contains(TOO_MANY_TRIES) && !form.contains("hello"),
+            "{form}"
+        );
+        // Another link of the same view is not shut with it.
+        assert_eq!(
+            bench
+                .post(&format!("/a/{}", other.token), FAR, "password=right")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn tries_come_back_when_their_time_has_passed_or_the_password_was_right() {
+        let mut tries = Tries::default();
+        let start = Instant::now();
+        for _ in 0..TRIES_PER_WINDOW {
+            assert!(tries.begin("a", start));
+        }
+        assert!(!tries.begin("a", start + TRIES_WINDOW - Duration::from_secs(1)));
+        // Another link has its own.
+        assert!(tries.begin("b", start));
+        // A right password gives its try back.
+        tries.give_back("a");
+        assert!(tries.begin("a", start));
+        assert!(!tries.begin("a", start));
+        // When the time has passed they are all back, and a link nobody
+        // tries is not kept.
+        let later = start + TRIES_WINDOW;
+        assert!(tries.begin("a", later));
+        assert_eq!(tries.by_link.len(), 1);
+        tries.give_back("a");
+        assert!(tries.by_link.is_empty());
+        tries.give_back("never tried");
+    }
+
+    #[tokio::test]
+    async fn a_form_sent_to_a_link_with_no_password_or_to_no_link_gets_what_a_look_gets() {
+        let bench = Bench::new().await;
+        let id = bench.artifact(Kind::View, VIEW).await;
+        let open = bench.link(&id, NewShare::default()).await;
+        let response = bench
+            .post(&format!("/a/{}", open.token), FAR, "password=any")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(text(response).await.contains("hello"));
+
+        let locked = bench.link_with_password(&id, "right").await;
+        let shares = bench.db.list_artifact_shares(&id).await.unwrap();
+        let row = shares
+            .iter()
+            .find(|share| share.password_hash.is_some())
+            .unwrap();
+        bench
+            .db
+            .revoke_artifact_share(&row.id, chrono::Utc::now().timestamp())
+            .await
+            .unwrap();
+        let never = "a".repeat(64);
+        for dead in [locked.token.as_str(), never.as_str(), "short"] {
+            let response = bench
+                .post(&format!("/a/{dead}"), FAR, "password=right")
+                .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{dead}");
+            assert_eq!(
+                text(response).await,
+                "This link opens nothing. It may have run out, or its owner took it back."
+            );
+        }
+        // The owner's own address takes no form.
+        assert_eq!(
+            bench.post(&format!("/a/o/{id}"), HERE, "").await.status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 }

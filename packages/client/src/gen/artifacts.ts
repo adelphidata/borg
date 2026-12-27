@@ -177,6 +177,11 @@ export interface CreateShareRequest {
   version: number;
   /** How many days the link lasts. 0: until it is taken back. */
   expiresInDays: number;
+  /**
+   * What whoever opens the link must type first. Empty: the link alone
+   * opens it. It is kept only as a hash and is never sent back.
+   */
+  password: string;
 }
 
 export interface Share {
@@ -197,6 +202,8 @@ export interface Share {
    * shows is still kept.
    */
   live: boolean;
+  /** Whether the link asks for a password. The password itself is not kept. */
+  hasPassword: boolean;
 }
 
 export interface ShareCreated {
@@ -1809,7 +1816,7 @@ export const ShareChecks: MessageFns<ShareChecks> = {
 };
 
 function createBaseCreateShareRequest(): CreateShareRequest {
-  return { artifactId: "", version: 0, expiresInDays: 0 };
+  return { artifactId: "", version: 0, expiresInDays: 0, password: "" };
 }
 
 export const CreateShareRequest: MessageFns<CreateShareRequest> = {
@@ -1822,6 +1829,9 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     }
     if (message.expiresInDays !== 0) {
       writer.uint32(24).int32(message.expiresInDays);
+    }
+    if (message.password !== "") {
+      writer.uint32(34).string(message.password);
     }
     return writer;
   },
@@ -1863,6 +1873,14 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
             message.expiresInDays = reader.int32();
             continue;
           }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.password = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1888,6 +1906,7 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
         : isSet(object.expires_in_days)
         ? globalThis.Number(object.expires_in_days)
         : 0,
+      password: isSet(object.password) ? globalThis.String(object.password) : "",
     };
   },
 
@@ -1902,6 +1921,9 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     if (message.expiresInDays !== 0) {
       obj.expiresInDays = Math.round(message.expiresInDays);
     }
+    if (message.password !== "") {
+      obj.password = message.password;
+    }
     return obj;
   },
 
@@ -1913,6 +1935,7 @@ export const CreateShareRequest: MessageFns<CreateShareRequest> = {
     message.artifactId = object.artifactId ?? "";
     message.version = object.version ?? 0;
     message.expiresInDays = object.expiresInDays ?? 0;
+    message.password = object.password ?? "";
     return message;
   },
 };
@@ -1928,6 +1951,7 @@ function createBaseShare(): Share {
     lastOpenedAt: 0,
     openCount: 0,
     live: false,
+    hasPassword: false,
   };
 }
 
@@ -1959,6 +1983,9 @@ export const Share: MessageFns<Share> = {
     }
     if (message.live !== false) {
       writer.uint32(72).bool(message.live);
+    }
+    if (message.hasPassword !== false) {
+      writer.uint32(80).bool(message.hasPassword);
     }
     return writer;
   },
@@ -2048,6 +2075,14 @@ export const Share: MessageFns<Share> = {
             message.live = reader.bool();
             continue;
           }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.hasPassword = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2095,6 +2130,11 @@ export const Share: MessageFns<Share> = {
         ? globalThis.Number(object.open_count)
         : 0,
       live: isSet(object.live) ? globalThis.Boolean(object.live) : false,
+      hasPassword: isSet(object.hasPassword)
+        ? globalThis.Boolean(object.hasPassword)
+        : isSet(object.has_password)
+        ? globalThis.Boolean(object.has_password)
+        : false,
     };
   },
 
@@ -2127,6 +2167,9 @@ export const Share: MessageFns<Share> = {
     if (message.live !== false) {
       obj.live = message.live;
     }
+    if (message.hasPassword !== false) {
+      obj.hasPassword = message.hasPassword;
+    }
     return obj;
   },
 
@@ -2144,6 +2187,7 @@ export const Share: MessageFns<Share> = {
     message.lastOpenedAt = object.lastOpenedAt ?? 0;
     message.openCount = object.openCount ?? 0;
     message.live = object.live ?? false;
+    message.hasPassword = object.hasPassword ?? false;
     return message;
   },
 };
