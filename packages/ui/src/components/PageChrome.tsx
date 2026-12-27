@@ -145,11 +145,13 @@ export function PageChrome({
     </main>
   );
 
-  if (!aside || isMobile) return page;
+  // One shape with and without the panel. Returning the bare page when there
+  // is none would change the root element as the panel opens, and React would
+  // mount the whole page again: scroll position, focus and listeners gone.
   return (
     <div className="flex min-w-0 flex-1">
       {page}
-      {aside}
+      {!isMobile && aside}
     </div>
   );
 }
