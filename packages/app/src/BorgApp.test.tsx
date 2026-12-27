@@ -12,6 +12,8 @@ import { fakeDaemon, fakeNative } from "./test/harness";
 import { setupStatus } from "./test/setupStatus";
 import { subscription } from "./test/subscriptions";
 import { entry, fullMeeting, status as meetingsStatus } from "./test/meetings";
+import { content, summary, version } from "./test/artifacts";
+import { setHasViews } from "./features/artifacts/viewsStore";
 import type { Platform } from "./lib/platform";
 
 const media = installMatchMedia(() => false);
@@ -65,6 +67,8 @@ beforeEach(() => {
   // The undo slot is module state shared by the whole shell; a leftover offer
   // from the previous test would put an Undo button on a fresh mount.
   clearNotice();
+  // Whether a view exists is module state too.
+  setHasViews(false);
 });
 
 afterEach(() => {
@@ -748,5 +752,61 @@ describe("BorgApp meetings", () => {
     act(() => native.emitOpenPath("/meetings/m1"));
     expect(await screen.findByPlaceholderText("Add your thoughts…")).toBeTruthy();
     expect(screen.getAllByText("Quarterly planning").length).toBeGreaterThan(0);
+  });
+});
+
+describe("BorgApp views", () => {
+  const WITH_VIEW = {
+    ...BASE,
+    ListArtifacts: { artifacts: [summary()] },
+    GetArtifact: { summary: summary(), versions: [version(1)] },
+    GetArtifactContent: content(),
+  };
+  const viewsLink = () => screen.queryByRole("link", { name: "Views" });
+
+  it("keeps Views out of the navigation until Borg has made one", async () => {
+    const { daemon } = mount(fakeDaemon({ ...BASE, ListArtifacts: { artifacts: [] } }));
+    await waitFor(() => expect(daemon.calls.some((c) => c.method === "ListArtifacts")).toBe(true));
+    await act(async () => {});
+    expect(viewsLink()).toBeNull();
+  });
+
+  it("lists Views once there is one, and asks for one row only to find out", async () => {
+    const { daemon } = mount(fakeDaemon(WITH_VIEW));
+    await waitFor(() => expect(viewsLink()).not.toBeNull());
+    expect(daemon.calls.find((c) => c.method === "ListArtifacts")?.request).toEqual({
+      sessionId: "",
+      limit: 1,
+    });
+
+    fireEvent.click(viewsLink()!);
+    expect(await screen.findByRole("button", { name: /Q1 sales/ })).toBeTruthy();
+  });
+
+  it("keeps the other dots on a daemon that has no views service", async () => {
+    mount(fakeDaemon({ ...BASE, GetPersistentWarnings: { warnings: ["Sandbox: missing"] } }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("link", { name: /Health/ }).querySelector(".bg-alert"),
+      ).not.toBeNull(),
+    );
+    expect(viewsLink()).toBeNull();
+  });
+
+  it("has the switch for views on a settings page of its own", async () => {
+    window.location.hash = "#/settings/views";
+    mount(fakeDaemon({ ...BASE, ListArtifacts: { artifacts: [] } }));
+    const toggle = await screen.findByRole("switch", { name: "Let Borg build views" });
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("opens a view on a page of its own", async () => {
+    window.location.hash = "#/views/viewaaaa?v=1";
+    const { daemon } = mount(fakeDaemon(WITH_VIEW));
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeTruthy();
+    expect(daemon.calls.find((c) => c.method === "GetArtifactContent")?.request).toEqual({
+      id: "viewaaaa",
+      version: 1,
+    });
   });
 });

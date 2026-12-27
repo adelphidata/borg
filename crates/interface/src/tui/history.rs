@@ -1363,6 +1363,17 @@ fn collapsed_preview_take(body_lines: &[Line<'_>], content_width: usize) -> (usi
 /// when empty, capped preview per stream), falling through to the generic
 /// body path if the envelope can't be parsed. `apply_patch` renders the raw
 /// patch as a colored diff instead of the plain success-text output.
+/// Whether a tool's answer is the record of a view it saved.
+fn is_saved_view(output: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(output)
+        .ok()
+        .is_some_and(|reply| {
+            reply
+                .get("artifact")
+                .is_some_and(serde_json::Value::is_object)
+        })
+}
+
 fn render_tool_result_ok(
     output: &str,
     display_label: &str,
@@ -1379,6 +1390,12 @@ fn render_tool_result_ok(
         if let Some(parsed) = parse_shell_output(output) {
             return render_shell_result(parsed, display_label, duration_ms, collapsed, width);
         }
+    }
+
+    // A saved view answers with a record the apps read to draw their card.
+    // The row above names the view; the record adds nothing in a terminal.
+    if tool_name == "artifact" && is_saved_view(output) {
+        return vec![tool_status_line(false, display_label, duration_ms)];
     }
 
     let rendered_body = if tool_name == "apply_patch" {

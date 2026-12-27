@@ -127,7 +127,7 @@ pub struct Column {
     pub label: String,
     #[serde(rename = "type")]
     pub kind: ColumnType,
-    /// Shown with each number: `$` goes in front, anything else behind.
+    /// Shown with each number: a currency sign goes in front, anything else behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
 }
@@ -306,6 +306,8 @@ impl std::fmt::Display for Faults {
 struct Heading {
     id: Option<String>,
     label: String,
+    /// The caller wrote the label for a person to read, so it stays as written.
+    labelled: bool,
     kind: Option<ColumnType>,
     unit: Option<String>,
 }
@@ -315,9 +317,30 @@ impl Heading {
         Self {
             id: None,
             label: label.to_owned(),
+            labelled: false,
             kind: None,
             unit: None,
         }
+    }
+}
+
+/// A column name as a person reads it. A name written for a program
+/// (`monthly_revenue`, all lowercase, no spaces) becomes `Monthly revenue`;
+/// a name that already has a capital or a space was written for a person.
+fn readable(name: &str) -> String {
+    let name = name.trim();
+    if name.chars().any(|c| c.is_uppercase() || c.is_whitespace()) {
+        return name.to_owned();
+    }
+    let spaced = name
+        .split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = spaced.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name.to_owned(),
     }
 }
 
@@ -325,6 +348,15 @@ impl Dataset {
     /// A data set as a model gives it inline: `rows` as objects, or `rows`
     /// as arrays with `columns` to say what each cell is.
     pub fn from_input(input: &Value, path: &str, faults: &mut Faults) -> Option<Self> {
+        Self::read(input, None, path, faults)
+    }
+
+    fn read(
+        input: &Value,
+        notes: Option<ColumnNotes>,
+        path: &str,
+        faults: &mut Faults,
+    ) -> Option<Self> {
         let Some(map) = input.as_object() else {
             faults.add(path, "must be an object with `rows` (or `path`)");
             return None;
@@ -353,12 +385,16 @@ impl Dataset {
             }
             (declared, _) => object_rows(rows, declared, &rows_path, faults)?,
         };
+        let headings = annotate(headings, notes, faults)?;
         build(headings, cells, path, faults)
     }
 
     /// A data set from a CSV file, or a TSV one when `delimiter` is a tab:
     /// the first line names the columns.
-    pub fn from_csv(text: &str, delimiter: u8) -> Result<Self, String> {
+    ///
+    /// `notes` say how some columns read. They are applied before a cell is
+    /// read, so an order number the model calls text is kept as written.
+    pub fn from_csv(text: &str, delimiter: u8, notes: Option<ColumnNotes>) -> Result<Self, String> {
         let mut reader = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .flexible(true)
@@ -376,23 +412,39 @@ impl Dataset {
         let mut cells = Vec::new();
         for record in reader.records() {
             let record = record.map_err(|e| format!("not a CSV file: {e}"))?;
+            // A line that stops early has empty cells at its end. A line
+            // with a value too many is most often a number with a comma and
+            // no quotes; to drop its tail would save a wrong number.
+            if record.len() > headings.len() {
+                let line = record
+                    .position()
+                    .map_or_else(|| "a line".to_owned(), |at| format!("line {}", at.line()));
+                return Err(format!(
+                    "{line} has {} values and the header names {} columns; \
+                     put a value that holds a comma in quotes",
+                    record.len(),
+                    headings.len()
+                ));
+            }
             let mut row: Vec<Value> = record.iter().map(|cell| json!(cell)).collect();
             row.resize(headings.len(), Value::Null);
             cells.push(row);
         }
         let mut faults = Faults::default();
-        build(headings, cells, "file", &mut faults).ok_or_else(|| faults.to_string())
+        annotate(headings, notes, &mut faults)
+            .and_then(|headings| build(headings, cells, "file", &mut faults))
+            .ok_or_else(|| faults.to_string())
     }
 
     /// A data set from a JSON file: a list of row objects, or the inline form.
-    pub fn from_json_text(text: &str) -> Result<Self, String> {
+    pub fn from_json_text(text: &str, notes: Option<ColumnNotes>) -> Result<Self, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
         let input = match value {
             Value::Array(_) => json!({ "rows": value }),
             other => other,
         };
         let mut faults = Faults::default();
-        Self::from_input(&input, "file", &mut faults).ok_or_else(|| faults.to_string())
+        Self::read(&input, notes, "file", &mut faults).ok_or_else(|| faults.to_string())
     }
 
     fn column(&self, id: &str) -> Option<&Column> {
@@ -406,6 +458,65 @@ impl Dataset {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// What a model says about some columns of a file: a label, a type, a unit.
+/// The file names the columns and holds the rows; these only say how to read
+/// the ones they name, so the rows do not pass through the model.
+pub struct ColumnNotes(Vec<Heading>);
+
+impl ColumnNotes {
+    /// `columns` beside a `path`, as the model wrote it.
+    pub fn parse(input: &Value, path: &str, faults: &mut Faults) -> Option<Self> {
+        headings(input, path, faults).map(Self)
+    }
+}
+
+/// Put the notes on the columns they name, by the name in the file or by the
+/// id that name becomes. A note on a column the file does not have is a fault.
+fn annotate(
+    mut headings: Vec<Heading>,
+    notes: Option<ColumnNotes>,
+    faults: &mut Faults,
+) -> Option<Vec<Heading>> {
+    let own = |h: &Heading| h.id.clone().unwrap_or_else(|| h.label.clone());
+    // The id each column gets, as the data set will have it: a second
+    // `Total` is `total_2` here too.
+    let mut taken = BTreeSet::new();
+    let ids: Vec<String> = headings
+        .iter()
+        .map(|h| unique_id(&own(h), &mut taken))
+        .collect();
+    let mut fits = true;
+    for note in notes.map(|notes| notes.0).unwrap_or_default() {
+        let name = note.id.as_deref().unwrap_or(&note.label);
+        // The name as the file has it, then the id, then the name written
+        // another way (`Zip Code` for `zip_code`): the nearest reading first,
+        // so of two columns that read alike the one that was named is taken.
+        let at = headings
+            .iter()
+            .position(|h| own(h) == name)
+            .or_else(|| ids.iter().position(|id| id == name))
+            .or_else(|| {
+                let plain = unique_id(name, &mut BTreeSet::new());
+                ids.iter().position(|id| *id == plain)
+            });
+        let Some(heading) = at.and_then(|at| headings.get_mut(at)) else {
+            faults.add(
+                "columns",
+                format!("no column `{name}`; the columns are {}", ids.join(", ")),
+            );
+            fits = false;
+            continue;
+        };
+        if note.labelled {
+            heading.label = note.label;
+            heading.labelled = true;
+        }
+        heading.kind = note.kind.or(heading.kind);
+        heading.unit = note.unit.or(heading.unit.take());
+    }
+    fits.then_some(headings)
 }
 
 /// `columns` as a model wrote it: names, or objects with `id` and maybe
@@ -440,9 +551,11 @@ fn headings(input: &Value, path: &str, faults: &mut Faults) -> Option<Vec<Headin
                 let unit = opt_str(map, "unit", &at, faults)
                     .map(|unit| unit.chars().take(8).collect::<String>())
                     .filter(|unit| !unit.is_empty());
+                let label = opt_str(map, "label", &at, faults);
                 out.push(Heading {
                     id: Some(id.to_owned()),
-                    label: opt_str(map, "label", &at, faults).unwrap_or(id).to_owned(),
+                    label: label.unwrap_or(id).to_owned(),
+                    labelled: label.is_some(),
                     kind,
                     unit,
                 });
@@ -582,7 +695,11 @@ fn build(
         }
         columns.push(Column {
             id,
-            label: heading.label.trim().to_owned(),
+            label: if heading.labelled {
+                heading.label.trim().to_owned()
+            } else {
+                readable(&heading.label)
+            },
             kind,
             unit: heading.unit,
         });
@@ -633,6 +750,7 @@ fn infer<'a>(cells: impl Iterator<Item = &'a Value>) -> ColumnType {
         let this = match cell {
             Value::Number(_) => ColumnType::Number,
             Value::Bool(_) => ColumnType::Bool,
+            Value::String(text) if is_code(text) => return ColumnType::Text,
             Value::String(text) if number_of(text).is_some() => ColumnType::Number,
             Value::String(text) if bool_of(text).is_some() => ColumnType::Bool,
             Value::String(text) if is_date(text) => ColumnType::Date,
@@ -674,6 +792,14 @@ fn coerce(cell: &Value, kind: ColumnType) -> Result<Value, String> {
         }
         _ => Err(mismatch()),
     }
+}
+
+/// Digits that name a thing and count nothing: a postal code, a phone
+/// number, an account id. The leading zero tells them from a number, which
+/// is never written with one; read as a number, `02139` would lose it.
+fn is_code(text: &str) -> bool {
+    let mut digits = text.trim().chars();
+    digits.next() == Some('0') && digits.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 /// A number as a spreadsheet writes it: `1,234.5`, `$40`, `12%`.
@@ -1553,10 +1679,199 @@ mod tests {
     }
 
     #[test]
+    fn a_column_named_for_a_program_gets_a_label_for_a_person() {
+        for (name, label) in [
+            ("revenue", "Revenue"),
+            ("monthly_revenue", "Monthly revenue"),
+            ("order-count", "Order count"),
+            ("__q1__", "Q1"),
+            // Written for a person already: left as it is.
+            ("Monthly Revenue ($)", "Monthly Revenue ($)"),
+            ("ARR", "ARR"),
+            ("pH", "pH"),
+            ("net new", "net new"),
+            ("_", "_"),
+        ] {
+            assert_eq!(readable(name), label, "{name}");
+        }
+        // A label the model wrote is kept as written, lowercase or not.
+        let mut faults = Faults::default();
+        let data = Dataset::from_input(
+            &json!({
+                "columns": [{ "id": "mass", "label": "kg" }, "unit_price"],
+                "rows": [[1, 2]],
+            }),
+            "datasets.d",
+            &mut faults,
+        )
+        .unwrap();
+        let labels: Vec<&str> = data.columns.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["kg", "Unit price"]);
+    }
+
+    fn notes(input: Value) -> Option<ColumnNotes> {
+        let mut faults = Faults::default();
+        let notes = ColumnNotes::parse(&input, "columns", &mut faults);
+        assert!(faults.is_empty(), "{faults}");
+        notes
+    }
+
+    #[test]
+    fn a_file_column_takes_a_label_a_unit_and_a_type_from_the_model() {
+        let csv = "Order No,revenue,day\n1001,1200,2026-01-05\n";
+        // Read alone, an order number is a number like any other.
+        let plain = Dataset::from_csv(csv, b',', None).unwrap();
+        assert_eq!(plain.rows[0][0], json!(1001.0));
+
+        let data = Dataset::from_csv(
+            csv,
+            b',',
+            notes(json!([
+                { "id": "Order No", "type": "text" },
+                { "id": "revenue", "label": "Net revenue", "unit": "$" },
+            ])),
+        )
+        .unwrap();
+        assert_eq!(data.columns[0].kind, ColumnType::Text);
+        assert_eq!(data.rows[0][0], json!("1001"));
+        assert_eq!(data.columns[1].label, "Net revenue");
+        assert_eq!(data.columns[1].unit.as_deref(), Some("$"));
+        assert_eq!(data.rows[0][1], json!(1200.0));
+        // A column that is not named stays as the file has it.
+        assert_eq!(data.columns[2].label, "Day");
+        assert_eq!(data.columns[2].kind, ColumnType::Date);
+
+        // The same for rows in a JSON file, named by id.
+        let data = Dataset::from_json_text(
+            r#"[{"Order No": "1001", "revenue": 5}]"#,
+            notes(json!([{ "id": "order_no", "type": "text" }, { "id": "revenue", "unit": "$" }])),
+        )
+        .unwrap();
+        assert_eq!(data.rows[0], [json!("1001"), json!(5)]);
+        assert_eq!(data.columns[1].unit.as_deref(), Some("$"));
+    }
+
+    /// Two columns of a file can read alike once they are ids: `Total ($)`
+    /// and `Total (€)` are `total` and `total_2`. A note must reach the one
+    /// it names, by the name in the file or by the id, and never the first
+    /// that looks alike.
+    #[test]
+    fn a_note_reaches_the_column_it_names_among_columns_that_read_alike() {
+        let csv = "Total ($),Total (€)\n10,9\n";
+        let by_name = Dataset::from_csv(
+            csv,
+            b',',
+            notes(json!([{ "id": "Total (€)", "unit": "€" }])),
+        )
+        .unwrap();
+        let units = |data: &Dataset| -> Vec<Option<String>> {
+            data.columns.iter().map(|c| c.unit.clone()).collect()
+        };
+        assert_eq!(units(&by_name), [None, Some("€".to_owned())]);
+
+        let by_id = Dataset::from_csv(
+            csv,
+            b',',
+            notes(json!([{ "id": "total_2", "unit": "€" }, { "id": "total", "unit": "$" }])),
+        )
+        .unwrap();
+        assert_eq!(units(&by_id), [Some("$".to_owned()), Some("€".to_owned())]);
+        let ids: Vec<&str> = by_id.columns.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["total", "total_2"]);
+
+        // The fault names the ids the model can use, each one once.
+        let missing = Dataset::from_csv(csv, b',', notes(json!([{ "id": "sum", "unit": "$" }])));
+        assert_eq!(
+            missing.unwrap_err(),
+            "columns: no column `sum`; the columns are total, total_2"
+        );
+    }
+
+    /// `East,1,200` under a header of two names is three cells. To keep the
+    /// first two would read a revenue of 1 where the file says 1,200, and
+    /// say nothing. The file is refused, with the line and the way to fix it.
+    #[test]
+    fn a_row_with_more_cells_than_the_header_is_refused_and_a_short_one_is_filled() {
+        let long = Dataset::from_csv("region,revenue\nWest,40\nEast,1,200\n", b',', None);
+        assert_eq!(
+            long.unwrap_err(),
+            "line 3 has 3 values and the header names 2 columns; \
+             put a value that holds a comma in quotes"
+        );
+        // In quotes the same value is one cell, and a number.
+        let quoted = Dataset::from_csv("region,revenue\nEast,\"1,200\"\n", b',', None).unwrap();
+        assert_eq!(quoted.rows[0][1], json!(1200.0));
+        // A line that stops early has empty cells at its end.
+        let short = Dataset::from_csv("region,revenue,note\nEast,5\n", b',', None).unwrap();
+        assert_eq!(short.rows[0], vec![json!("East"), json!(5.0), Value::Null]);
+    }
+
+    #[test]
+    fn a_note_that_does_not_fit_the_file_is_a_fault() {
+        let csv = "region,revenue\nEast,1200\nWest,n/a\n";
+        let wrong_type = Dataset::from_csv(
+            csv,
+            b',',
+            notes(json!([{ "id": "revenue", "type": "number" }])),
+        );
+        assert_eq!(
+            wrong_type.unwrap_err(),
+            "file.rows[1].revenue: `\"n/a\"` is not a number value"
+        );
+        let no_column =
+            Dataset::from_csv(csv, b',', notes(json!([{ "id": "profit", "unit": "$" }])));
+        assert_eq!(
+            no_column.unwrap_err(),
+            "columns: no column `profit`; the columns are region, revenue"
+        );
+    }
+
+    /// A postal code, a phone number or an account id is all digits and is
+    /// no quantity. A leading zero is the sign: a number is never written
+    /// with one. Read as a number the code loses its zero and is drawn as
+    /// "2,139"; summed in a chart it is nonsense.
+    #[test]
+    fn digits_with_a_leading_zero_are_a_code_and_stay_text() {
+        let data = Dataset::from_csv(
+            "store,zip,sales,share\nHarbor,02139,0,0.5\nMill,10001,40,0.25\n",
+            b',',
+            None,
+        )
+        .unwrap();
+        let kinds: Vec<_> = data.columns.iter().map(|c| c.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                ColumnType::Text,
+                ColumnType::Text,
+                // A zero alone, and a zero before a decimal point, are numbers.
+                ColumnType::Number,
+                ColumnType::Number,
+            ]
+        );
+        assert_eq!(data.rows[0][1], json!("02139"));
+        assert_eq!(data.rows[1][1], json!("10001"));
+
+        // The same for rows the model writes itself.
+        let inline = Dataset::from_json_text(
+            r#"[{"zip": "02139", "sales": "007"}, {"zip": "10001", "sales": "12"}]"#,
+            None,
+        )
+        .unwrap();
+        for (i, column) in inline.columns.iter().enumerate() {
+            assert_eq!(column.kind, ColumnType::Text, "{}", column.id);
+            let written = if column.id == "zip" { "02139" } else { "007" };
+            assert_eq!(inline.rows[0][i], json!(written));
+        }
+        assert_eq!(inline.columns.len(), 2);
+    }
+
+    #[test]
     fn a_csv_file_reads_money_and_percent_as_numbers_and_blanks_as_empty() {
         let data = Dataset::from_csv(
             "Region,Monthly Revenue ($),Growth,Note\nEast,\"$1,200.50\",12%,\nWest,-$80,,late\n",
             b',',
+            None,
         )
         .unwrap();
         let ids: Vec<&str> = data.columns.iter().map(|c| c.id.as_str()).collect();

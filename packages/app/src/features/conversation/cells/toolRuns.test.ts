@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { groupCells, runSummary, type ToolCellData } from "./toolRuns";
 import type { Cell } from "../useConversation";
+import { savedOutput } from "../../../test/artifacts";
 
 function tool(id: string, over: Partial<ToolCellData> = {}): ToolCellData {
   return {
@@ -115,6 +116,24 @@ describe("groupCells", () => {
 
   it("passes an empty transcript through untouched", () => {
     expect(groupCells([], false)).toEqual([]);
+  });
+
+  it("never folds a saved view, and splits the run around it", () => {
+    // The view is what the turn made; a fold would hide it behind "5 steps".
+    const view = tool("v", { name: "artifact", output: savedOutput() });
+    const items = groupCells([tool("a"), tool("b"), view, tool("d"), tool("e")], false);
+    expect(items).toMatchObject([
+      { type: "run", key: "run:a" },
+      { type: "cell" },
+      { type: "run", key: "run:d" },
+    ]);
+  });
+
+  it("folds a call of the same tool that saved nothing", () => {
+    // A `read`, or a refused spec, is a plain step like any other.
+    const read = tool("r", { name: "artifact", output: '{"content":"…"}' });
+    const items = groupCells([tool("a"), read, tool("c")], false);
+    expect(items).toMatchObject([{ type: "run", key: "run:a" }]);
   });
 });
 

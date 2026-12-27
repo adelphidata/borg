@@ -544,7 +544,7 @@ pub(crate) async fn core_tool_definitions_for(
                     "action": {"type": "string", "enum": ["create", "update", "read"]},
                     "id": {"type": "string", "description": "The artifact, for update and read."},
                     "title": {"type": "string", "description": "A short name the user sees."},
-                    "datasets": {"type": "object", "description": "Data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred."},
+                    "datasets": {"type": "object", "description": "Data by name. Rows inline: {\"sales\":{\"rows\":[{\"region\":\"East\",\"revenue\":120}]}}. Or a CSV, TSV or JSON file: {\"sales\":{\"path\":\"sales.csv\"}}. Up to 5000 rows each; column types are inferred; `columns` sets a label, type or unit."},
                     "widgets": {"type": "array", "items": {"type": "object"}, "description": "The layout, top to bottom. Each has a `type`: stat, chart, table, text, form or section. Example: {\"type\":\"chart\",\"chart\":\"bar\",\"dataset\":\"sales\",\"x\":\"region\",\"y\":{\"column\":\"revenue\",\"agg\":\"sum\"}}. Left out, each data set is shown as a table."},
                     "filters": {"type": "array", "items": {"type": "object"}, "description": "Controls that narrow every widget of a data set: [{\"dataset\":\"sales\",\"column\":\"region\"}]."}
                 },

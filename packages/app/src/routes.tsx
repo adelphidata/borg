@@ -6,8 +6,10 @@ import {
   ScheduleIcon,
   ShieldIcon,
   UsageIcon,
+  ViewsIcon,
 } from "@borg/ui";
 import type { AppRoute } from "@borg/ui";
+import { ArtifactsPage } from "./features/artifacts/ArtifactsPage";
 import { ConversationPage } from "./features/conversation/ConversationPage";
 import { ConnectionsPage } from "./features/connections/ConnectionsPage";
 import { HealthPage } from "./features/health/HealthPage";
@@ -58,6 +60,19 @@ export const routes: AppRoute[] = [
     tabLabel: "Meetings",
     icon: MeetingsIcon,
     page: MeetingsPage,
+    section: "primary",
+    nav: { tabBar: false },
+  },
+  {
+    // In navigation only once Borg has made a view (see `visibleRoutes`): a
+    // row that opens an empty page is a question with no answer. Off the tab
+    // bar, as Meetings is.
+    id: "views",
+    path: "/views",
+    label: "Views",
+    tabLabel: "Views",
+    icon: ViewsIcon,
+    page: ArtifactsPage,
     section: "primary",
     nav: { tabBar: false },
   },
@@ -116,6 +131,8 @@ export const routes: AppRoute[] = [
 export interface RouteVisibility {
   /** `meetings.enabled`. */
   meetings: boolean;
+  /** Borg has made at least one view. */
+  views: boolean;
 }
 
 /**
@@ -124,5 +141,7 @@ export interface RouteVisibility {
  * visibility is decided where the nav is drawn.
  */
 export function visibleRoutes(all: AppRoute[], visibility: RouteVisibility): AppRoute[] {
-  return all.filter((r) => r.id !== "meetings" || visibility.meetings);
+  return all.filter(
+    (r) => (r.id !== "meetings" || visibility.meetings) && (r.id !== "views" || visibility.views),
+  );
 }

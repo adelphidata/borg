@@ -1,0 +1,241 @@
+//! `Artifacts` RPCs end to end against a real (temporary) data directory:
+//! rows go through `Database::open` and content through the store on disk,
+//! exactly as in the daemon.
+//!
+//! A process-wide mutex serialises the tests: `BORG_HOME` is per process.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::await_holding_lock)]
+
+use std::sync::Mutex;
+
+use borgd::grpc::artifacts::ArtifactsSvc;
+use cortex::artifacts::{self, store, Kind};
+use cortex::db::{ArtifactRow, Database};
+use protocols::artifacts::artifacts_server::Artifacts;
+use protocols::artifacts::{ArtifactContentRequest, ArtifactId, ListArtifactsRequest};
+use tonic::{Code, Request};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    db: Database,
+    root: std::path::PathBuf,
+}
+
+async fn env() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: tests in this binary are serialised by SERIAL.
+    unsafe { std::env::set_var("BORG_HOME", tmp.path()) };
+    let db = Database::open().await.unwrap();
+    let root = store::dir().unwrap();
+    assert!(
+        root.starts_with(tmp.path()),
+        "the store must be in the scratch home"
+    );
+    Env {
+        _tmp: tmp,
+        db,
+        root,
+    }
+}
+
+impl Env {
+    async fn view(&self, session: &str, title: &str, content: &str) -> ArtifactRow {
+        artifacts::create(
+            &self.db,
+            &self.root,
+            session,
+            Kind::View,
+            title,
+            content.as_bytes(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+fn list(session_id: &str, limit: i32) -> Request<ListArtifactsRequest> {
+    Request::new(ListArtifactsRequest {
+        session_id: session_id.to_owned(),
+        limit,
+    })
+}
+
+fn id(id: &str) -> Request<ArtifactId> {
+    Request::new(ArtifactId { id: id.to_owned() })
+}
+
+fn content_of(id: &str, version: i64) -> Request<ArtifactContentRequest> {
+    Request::new(ArtifactContentRequest {
+        id: id.to_owned(),
+        version,
+    })
+}
+
+/// The list is every conversation's views, or one conversation's, and a
+/// limit a caller sends is honoured: the apps ask for one row to learn
+/// whether there is any view at all.
+#[tokio::test]
+async fn the_list_is_all_views_or_one_conversations_and_honours_the_limit() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let sales = env.view("s1", "Sales", "{}").await;
+    let costs = env.view("s2", "Costs", "{}").await;
+
+    let all = ArtifactsSvc.list_artifacts(list("", 0)).await.unwrap();
+    let mut ids: Vec<_> = all
+        .into_inner()
+        .artifacts
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    ids.sort();
+    let mut expected = vec![sales.id.clone(), costs.id.clone()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    let one = ArtifactsSvc.list_artifacts(list(" s2 ", 0)).await.unwrap();
+    let one = one.into_inner().artifacts;
+    assert_eq!(one.len(), 1);
+    assert_eq!(
+        (
+            one[0].id.as_str(),
+            one[0].title.as_str(),
+            one[0].kind.as_str()
+        ),
+        (costs.id.as_str(), "Costs", "view")
+    );
+    assert_eq!(one[0].session_id, "s2");
+    assert_eq!(one[0].version, 1);
+
+    let first = ArtifactsSvc.list_artifacts(list("", 1)).await.unwrap();
+    assert_eq!(first.into_inner().artifacts.len(), 1);
+}
+
+/// Each version keeps its own content and the title it was made under; a
+/// version of 0 is the newest.
+#[tokio::test]
+async fn a_version_reads_back_with_its_own_content_and_title() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let first = env.view("s1", "Draft", r#"{"n":1}"#).await;
+    artifacts::add_version(&env.db, &env.root, &first, "Sales", br#"{"n":2}"#)
+        .await
+        .unwrap()
+        .expect("the view is there");
+
+    let detail = ArtifactsSvc
+        .get_artifact(id(&first.id))
+        .await
+        .unwrap()
+        .into_inner();
+    let summary = detail.summary.expect("a summary");
+    assert_eq!((summary.title.as_str(), summary.version), ("Sales", 2));
+    let versions: Vec<_> = detail
+        .versions
+        .iter()
+        .map(|v| (v.version, v.title.as_str(), v.bytes))
+        .collect();
+    assert_eq!(versions, [(2, "Sales", 7), (1, "Draft", 7)]);
+
+    for (asked, version, title, content) in [
+        (0, 2, "Sales", r#"{"n":2}"#),
+        (2, 2, "Sales", r#"{"n":2}"#),
+        (1, 1, "Draft", r#"{"n":1}"#),
+    ] {
+        let got = ArtifactsSvc
+            .get_artifact_content(content_of(&first.id, asked))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (got.version, got.title.as_str(), got.content.as_str()),
+            (version, title, content),
+            "asked for version {asked}"
+        );
+        assert_eq!(got.kind, "view");
+    }
+}
+
+/// An id that names nothing, an id that is not the shape of one, and a
+/// version that was never made all answer "not found" and nothing else: a
+/// caller learns nothing about the disk from an id it made up.
+#[tokio::test]
+async fn what_is_not_there_is_not_found_on_every_call() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let view = env.view("s1", "Sales", "{}").await;
+    let unknown = store::new_id();
+
+    for bad in [unknown.as_str(), "../../borg.db", "", "a/b"] {
+        let got = ArtifactsSvc.get_artifact(id(bad)).await.unwrap_err();
+        assert_eq!(got.code(), Code::NotFound, "get {bad:?}");
+        let got = ArtifactsSvc
+            .get_artifact_content(content_of(bad, 0))
+            .await
+            .unwrap_err();
+        assert_eq!(got.code(), Code::NotFound, "content {bad:?}");
+        let got = ArtifactsSvc.delete_artifact(id(bad)).await.unwrap_err();
+        assert_eq!(got.code(), Code::NotFound, "delete {bad:?}");
+    }
+
+    let got = ArtifactsSvc
+        .get_artifact_content(content_of(&view.id, 9))
+        .await
+        .unwrap_err();
+    assert_eq!(got.code(), Code::NotFound);
+    // None of the refusals touched the view that is there.
+    assert!(ArtifactsSvc
+        .get_artifact_content(content_of(&view.id, 1))
+        .await
+        .is_ok());
+}
+
+/// A delete removes the row, every version and the content on disk, and
+/// leaves other views alone.
+#[tokio::test]
+async fn a_delete_removes_the_view_and_its_content_and_no_other() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let gone = env.view("s1", "Sales", "{}").await;
+    let kept = env.view("s1", "Costs", r#"{"kept":true}"#).await;
+    assert!(env.root.join(&gone.id).is_dir());
+
+    ArtifactsSvc.delete_artifact(id(&gone.id)).await.unwrap();
+
+    let again = ArtifactsSvc.get_artifact(id(&gone.id)).await.unwrap_err();
+    assert_eq!(again.code(), Code::NotFound);
+    assert!(
+        !env.root.join(&gone.id).exists(),
+        "the content must leave the disk with the row"
+    );
+    let twice = ArtifactsSvc
+        .delete_artifact(id(&gone.id))
+        .await
+        .unwrap_err();
+    assert_eq!(twice.code(), Code::NotFound);
+
+    let left = ArtifactsSvc
+        .list_artifacts(list("s1", 0))
+        .await
+        .unwrap()
+        .into_inner()
+        .artifacts;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, kept.id);
+    let content = ArtifactsSvc
+        .get_artifact_content(content_of(&kept.id, 0))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(content.content, r#"{"kept":true}"#);
+}

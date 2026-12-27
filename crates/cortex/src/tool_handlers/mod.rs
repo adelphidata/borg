@@ -291,10 +291,18 @@ mod tests {
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names.len(),
-            20,
-            "expected 20 core tools (all enabled: 3 goal tools, vision_analyze, \
-             video_analyze, computer_use, subscribe), got: {names:?}"
+            21,
+            "expected 21 core tools (all enabled: 3 goal tools, vision_analyze, \
+             video_analyze, computer_use, subscribe, artifact), got: {names:?}"
         );
+
+        // The switch for views takes its tool, and only its tool, away.
+        let mut no_views = config.clone();
+        no_views.artifacts.enabled = false;
+        let defs = core_tool_definitions(&no_views).await;
+        let without: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
+        let expected: Vec<&str> = names.iter().copied().filter(|n| *n != "artifact").collect();
+        assert_eq!(without, expected);
 
         let mut minimal_config = config.clone();
         minimal_config.web.enabled = false;
@@ -303,8 +311,8 @@ mod tests {
         let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(
             names.len(),
-            15,
-            "expected 15 base tools: full minus web_fetch/web_search/vision_analyze/\
+            16,
+            "expected 16 base tools: full minus web_fetch/web_search/vision_analyze/\
              video_analyze (web-gated) and browser, got: {names:?}"
         );
     }

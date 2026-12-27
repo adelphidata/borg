@@ -18,6 +18,8 @@ export { CodeBlock } from "./components/CodeBlock";
 export { CopyField } from "./components/CopyField";
 export { FindBar, type FindBarProps } from "./components/FindBar";
 export { Markdown } from "./components/Markdown";
+export { ViewRenderer } from "./view/ViewRenderer";
+export { parseView, type ViewSpec } from "./view/spec";
 export { MobileTitle } from "./components/MobileTitle";
 export { PageChrome } from "./components/PageChrome";
 export { Pill } from "./components/Pill";
@@ -72,6 +74,7 @@ export {
   UnpinIcon,
   UsageIcon,
   VideoIcon,
+  ViewsIcon,
 } from "./components/icons";
 export type { IconProps } from "./components/icons";
 export {

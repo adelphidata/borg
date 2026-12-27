@@ -222,6 +222,15 @@ export const ADVANCED_CATEGORIES: readonly AdvancedCategory[] = [
     },
   },
   {
+    id: "views",
+    name: "Views",
+    prefixes: ["artifacts"],
+    page: {
+      path: "/settings/views",
+      name: "Views",
+    },
+  },
+  {
     id: "tools",
     name: "Tools & Skills",
     prefixes: ["tools", "skills", "scripts", "mcp", "plugins", "hooks", "computer_use"],

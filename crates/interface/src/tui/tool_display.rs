@@ -15,16 +15,46 @@ pub enum ExploreEntry {
 /// Semantic display category for a tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolDisplayCategory {
-    Explored { entries: Vec<ExploreEntry> },
-    Ran { command: String },
-    Edited { files: Vec<String>, count: usize },
-    WroteMemory { target: String },
-    ReadMemory { target: String },
-    SearchedMemory { query: String },
-    Browsed { action: String, url: Option<String> },
-    Tasks { action: String },
-    Listed { what: String },
-    Generic { name: String, preview: String },
+    Explored {
+        entries: Vec<ExploreEntry>,
+    },
+    Ran {
+        command: String,
+    },
+    Edited {
+        files: Vec<String>,
+        count: usize,
+    },
+    WroteMemory {
+        target: String,
+    },
+    ReadMemory {
+        target: String,
+    },
+    SearchedMemory {
+        query: String,
+    },
+    Browsed {
+        action: String,
+        url: Option<String>,
+    },
+    Tasks {
+        action: String,
+    },
+    Listed {
+        what: String,
+    },
+    /// The agent built, changed or read a view. A terminal cannot draw one, so
+    /// the row names it and says where it shows.
+    View {
+        verb: &'static str,
+        title: Option<String>,
+        saved: bool,
+    },
+    Generic {
+        name: String,
+        preview: String,
+    },
 }
 
 /// Extract the last path component (basename) from a file path.
@@ -158,6 +188,19 @@ pub fn classify_tool(name: &str, args_json: &str) -> ToolDisplayCategory {
             let action = args["action"].as_str().unwrap_or("?").to_string();
             ToolDisplayCategory::Tasks { action }
         }
+        "artifact" => {
+            let (verb, saved) = match args["action"].as_str() {
+                Some("create") => ("Built", true),
+                Some("update") => ("Updated", true),
+                _ => ("Read", false),
+            };
+            let title = args["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string);
+            ToolDisplayCategory::View { verb, title, saved }
+        }
         "list_skills" => ToolDisplayCategory::Listed {
             what: "skills".to_string(),
         },
@@ -233,6 +276,13 @@ pub fn tool_header_spans(cat: &ToolDisplayCategory) -> Vec<Span<'static>> {
         ToolDisplayCategory::Listed { what } => {
             vec![Span::styled(format!("Listed {what}"), bold)]
         }
+        ToolDisplayCategory::View { verb, title, .. } => {
+            let mut spans = vec![Span::styled(format!("{verb} view"), bold)];
+            if let Some(title) = title {
+                spans.push(Span::styled(format!(" {}", truncate(title, 60)), dim));
+            }
+            spans
+        }
         ToolDisplayCategory::Generic { name, preview } => {
             let name_style = theme::code_style().add_modifier(ratatui::style::Modifier::BOLD);
             let mut spans = vec![Span::styled(name.clone(), name_style)];
@@ -305,6 +355,11 @@ pub fn tool_detail_line(cat: &ToolDisplayCategory) -> Option<Vec<Span<'static>>>
                 Span::styled(cmd, dim),
             ])
         }
+        // The data would fill the row and tell the person nothing; where the
+        // view shows is what they need.
+        ToolDisplayCategory::View { saved: true, .. } => {
+            Some(vec![Span::styled("Open the Borg app to see it", dim)])
+        }
         // Listed and most others don't have a detail line from ToolStart
         _ => None,
     }
@@ -325,6 +380,7 @@ pub fn tool_result_label(cat: &ToolDisplayCategory) -> String {
         ToolDisplayCategory::Browsed { action, .. } => format!("Browsed {action}"),
         ToolDisplayCategory::Tasks { action } => format!("Tasks {action}"),
         ToolDisplayCategory::Listed { what } => format!("Listed {what}"),
+        ToolDisplayCategory::View { verb, .. } => format!("{verb} view"),
         ToolDisplayCategory::Generic { name, .. } => format!("Ran {name}"),
     }
 }
@@ -475,6 +531,51 @@ mod tests {
                 *expected,
                 "tool={tool} args={args}"
             );
+        }
+    }
+
+    /// A view's arguments are its whole data set. The row must name the view
+    /// and say where it shows, and never print the data: the terminal cannot
+    /// draw the view, and a truncated JSON blob tells the person nothing.
+    #[test]
+    fn a_view_row_names_the_view_and_where_it_shows_and_never_its_data() {
+        let text = |spans: Vec<Span<'static>>| {
+            spans.iter().map(|s| s.content.as_ref()).collect::<String>()
+        };
+        let data = r#""datasets":{"sales":{"rows":[["West",4360]]}}"#;
+        let cases = [
+            (
+                format!(r#"{{"action":"create","kind":"view","title":"Q1 sales",{data}}}"#),
+                "Built view Q1 sales",
+                true,
+                "Built view",
+            ),
+            // A change keeps the title when it gives none.
+            (
+                format!(r#"{{"action":"update","id":"viewaaaa",{data}}}"#),
+                "Updated view",
+                true,
+                "Updated view",
+            ),
+            // A read changes nothing on screen, so it points nowhere.
+            (
+                r#"{"action":"read","id":"viewaaaa"}"#.to_string(),
+                "Read view",
+                false,
+                "Read view",
+            ),
+        ];
+        for (args, header, points_to_app, label) in cases {
+            let cat = classify_tool("artifact", &args);
+            assert_eq!(text(tool_header_spans(&cat)), header, "args={args}");
+            assert!(!text(tool_header_spans(&cat)).contains("West"));
+            let detail = tool_detail_line(&cat).map(text);
+            assert_eq!(
+                detail.as_deref(),
+                points_to_app.then_some("Open the Borg app to see it"),
+                "args={args}"
+            );
+            assert_eq!(tool_result_label(&cat), label);
         }
     }
 

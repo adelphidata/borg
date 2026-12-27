@@ -12,6 +12,7 @@ import {
 import { DaemonState } from "../../components/DaemonState";
 import { useSettings } from "../../lib/settings";
 import { routes, visibleRoutes } from "../../routes";
+import { useHasViews } from "../artifacts/viewsStore";
 import { meetingsEnabled } from "../meetings/meetingsEnabled";
 import {
   effectiveModel,
@@ -35,6 +36,7 @@ const SKIPPED_KEYS = new Set([
 ]);
 
 export function SettingsPage() {
+  const hasViews = useHasViews();
   const isMobile = useIsMobile();
   const navigate = useNavigate();
   const { settings } = useSettings();
@@ -56,6 +58,7 @@ export function SettingsPage() {
             <div className="mb-6">
               {visibleRoutes(routes, {
                 meetings: meetingsEnabled(settings.state === "ready" ? settings.data : undefined),
+                views: hasViews,
               })
                 .filter((r) => r.nav?.tabBar === false)
                 .map((route) => (

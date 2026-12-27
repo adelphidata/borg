@@ -7,6 +7,7 @@ import { useSettings } from "../../lib/settings";
 import { isBlankSession, rowTitle } from "../conversation/draftStore";
 import { isSessionUnread, markAllSessionsRead } from "../sessions/unreadStore";
 import { routes, visibleRoutes } from "../../routes";
+import { useHasViews } from "../artifacts/viewsStore";
 import { meetingsEnabled } from "../meetings/meetingsEnabled";
 import { buildCommands } from "./commands";
 import type { Command } from "./score";
@@ -57,6 +58,7 @@ export function useCommands({
 }: UseCommandsOptions): CommandsResult {
   const navigate = useNavigate();
   const settings = useSettings();
+  const hasViews = useHasViews();
   const { preference, setPreference } = useTheme();
 
   const sessions = useQuery(
@@ -193,7 +195,7 @@ export function useCommands({
             },
             // Navigation commands for what the nav shows: no "Go to Meetings"
             // while the feature is off.
-            visibleRoutes(routes, { meetings: meetingsEnabled(effective) }),
+            visibleRoutes(routes, { meetings: meetingsEnabled(effective), views: hasViews }),
           ),
     // `active` gates the build itself: a closed palette and a composer with no
     // `/` in it render no rows, and building ~500 of them on every settings
@@ -211,6 +213,7 @@ export function useCommands({
       skillRecency,
       noteSkill,
       effective,
+      hasViews,
       saveSetting,
       preference,
       setPreference,

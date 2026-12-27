@@ -2,6 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useNavigate, useParams } from "react-router-dom";
 import { AgentsIcon, CONVERSATION_COL, FindBar, PageChrome, Pill, useIsMobile } from "@borg/ui";
 import { AgentPanel } from "../agents/AgentPanel";
+import { ArtifactPanel } from "../artifacts/ArtifactPanel";
+import { artifactPath, lastArtifact, type ArtifactRef } from "../artifacts/artifactRef";
+import { OpenArtifactContext } from "../artifacts/openArtifact";
+import { setHasViews } from "../artifacts/viewsStore";
 import { DaemonState } from "../../components/DaemonState";
 import { formatElapsed } from "../../lib/format";
 import { useKeybind } from "../../lib/keybinds";
@@ -56,6 +60,7 @@ export function ConversationPage() {
     ready,
     sessionId: liveSessionId,
     cells,
+    arrivedLive,
     plan,
     busy,
     awaitingInput,
@@ -75,6 +80,42 @@ export function ConversationPage() {
     fork,
     context,
   } = useConversation(target);
+  // One column beside the conversation: the view or the activity panel,
+  // whichever was asked for last. A phone has no room for a second column,
+  // so there a card goes to the view's own page.
+  const [openArtifact, setOpenArtifact] = useState<ArtifactRef>();
+  const openView = useCallback((artifact: ArtifactRef) => {
+    setActivityOpen(false);
+    setOpenArtifact(artifact);
+  }, []);
+  const toggleActivity = useCallback(() => {
+    setOpenArtifact(undefined);
+    setActivityOpen((open) => !open);
+  }, []);
+  const showArtifact = useCallback(
+    (artifact: ArtifactRef) => {
+      if (isMobile) navigate(artifactPath(artifact.id, artifact.version));
+      else openView(artifact);
+    },
+    [isMobile, navigate, openView],
+  );
+  // A view the agent saves while the person looks on opens by itself: they
+  // asked for it, and a new version must replace the one on screen. That is
+  // told by the result, which came over the stream, and not by the transcript:
+  // a conversation read back from history holds views too, and so does one
+  // cut short by an edited message, and neither is news. Each version is
+  // offered once, so one the person closed stays closed.
+  const newest = useMemo(() => lastArtifact(cells), [cells]);
+  const newestKey = newest ? `${newest.ref.id}@${newest.ref.version}` : "";
+  const offered = useRef(new Set<string>());
+  useEffect(() => {
+    if (!newest || offered.current.has(newestKey) || !arrivedLive(newest.callId)) return;
+    offered.current.add(newestKey);
+    // The first view puts "Views" in the navigation without a page change.
+    setHasViews(true);
+    if (!isMobile) openView(newest.ref);
+    // Keyed on the id and version: a new array of the same cells is no news.
+  }, [newestKey, newest, arrivedLive, isMobile, openView]);
   const rollbackFiles = useCallback(() => {
     runCommand("/rollback");
   }, [runCommand]);
@@ -235,7 +276,7 @@ export function ConversationPage() {
     target,
     opened.state === "ready" ? opened.data.title : undefined,
   );
-  useKeybind("toggle-activity", () => setActivityOpen((v) => !v));
+  useKeybind("toggle-activity", toggleActivity);
 
   // Spoken replies: the speaker learns where sound comes from here, once for
   // every read-aloud button in the transcript; auto-speak reads the reply
@@ -310,203 +351,212 @@ export function ConversationPage() {
   }, [agentSessionId, cells.length, busy]);
 
   return (
-    <PageChrome
-      title={title}
-      onRename={opened.state === "ready" ? rename : undefined}
-      mobileBrandHeader
-      headerActions={
-        <button
-          type="button"
-          aria-label="Toggle activity panel"
-          aria-pressed={activityOpen}
-          onClick={() => setActivityOpen((v) => !v)}
-          className={`flex h-7 w-7 flex-none cursor-pointer items-center justify-center rounded-md border-0 bg-transparent ${
-            activityOpen ? "text-neon-ink" : "text-ink3 hover:text-ink"
-          }`}
-        >
-          <AgentsIcon size={15} />
-        </button>
-      }
-      aside={
-        activityOpen ? (
-          // This conversation's own id: an empty one makes the daemon pick its
-          // most recent session, which a check-in or another window can own.
-          <AgentPanel
-            sessionId={opened.state === "ready" ? opened.data.agentSessionId : ""}
-            onClose={() => setActivityOpen(false)}
-          />
-        ) : undefined
-      }
-    >
-      {/* `relative` so the find bar can float over the transcript: inside the
+    <OpenArtifactContext.Provider value={showArtifact}>
+      <PageChrome
+        title={title}
+        onRename={opened.state === "ready" ? rename : undefined}
+        mobileBrandHeader
+        headerActions={
+          <button
+            type="button"
+            aria-label="Toggle activity panel"
+            aria-pressed={activityOpen}
+            onClick={toggleActivity}
+            className={`flex h-7 w-7 flex-none cursor-pointer items-center justify-center rounded-md border-0 bg-transparent ${
+              activityOpen ? "text-neon-ink" : "text-ink3 hover:text-ink"
+            }`}
+          >
+            <AgentsIcon size={15} />
+          </button>
+        }
+        aside={
+          openArtifact ? (
+            <ArtifactPanel
+              key={`${openArtifact.id}@${openArtifact.version}`}
+              artifact={openArtifact}
+              onClose={() => setOpenArtifact(undefined)}
+              onSubmit={send}
+            />
+          ) : activityOpen ? (
+            // This conversation's own id: an empty one makes the daemon pick its
+            // most recent session, which a check-in or another window can own.
+            <AgentPanel
+              sessionId={opened.state === "ready" ? opened.data.agentSessionId : ""}
+              onClose={() => setActivityOpen(false)}
+            />
+          ) : undefined
+        }
+      >
+        {/* `relative` so the find bar can float over the transcript: inside the
           scroller it would scroll away with the text it is searching. */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        {/* Always mounted, so a screen reader hears the work start and stop:
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {/* Always mounted, so a screen reader hears the work start and stop:
             a live region that appears with its text is often not announced
             at all. The visible lines below repeat it, so they are hidden from
             the reader; the counter ticking every second would be noise. */}
-        <div className="sr-only">
-          <div role="status" aria-label="Borg activity">
-            {activity?.label ?? ""}
+          <div className="sr-only">
+            <div role="status" aria-label="Borg activity">
+              {activity?.label ?? ""}
+            </div>
+            <div role="status" aria-label="Connection">
+              {streamError
+                ? streamOutageSustained
+                  ? "Still cannot reach Borg. Check that the Borg app is running, then try again."
+                  : "Lost the connection to Borg. Reconnecting…"
+                : ""}
+            </div>
           </div>
-          <div role="status" aria-label="Connection">
-            {streamError
-              ? streamOutageSustained
-                ? "Still cannot reach Borg. Check that the Borg app is running, then try again."
-                : "Lost the connection to Borg. Reconnecting…"
-              : ""}
-          </div>
-        </div>
-        {find.open && (
-          <div data-find-skip>
-            <FindBar
-              query={find.query}
-              onQueryChange={find.setQuery}
-              count={find.count}
-              position={find.position}
-              onNext={find.next}
-              onPrevious={find.previous}
-              onClose={find.close}
-              focusRequest={find.focusRequest}
-              // Only when history is genuinely out of reach. Revealing it is one
-              // deliberate step, not the default — that budget is why a long
-              // conversation opens at all.
-              onSearchAll={hiddenCount > 0 ? () => setCutIndex(0) : undefined}
-            />
-          </div>
-        )}
-        {/* Focusable so a keyboard can scroll it when nothing inside takes
+          {find.open && (
+            <div data-find-skip>
+              <FindBar
+                query={find.query}
+                onQueryChange={find.setQuery}
+                count={find.count}
+                position={find.position}
+                onNext={find.next}
+                onPrevious={find.previous}
+                onClose={find.close}
+                focusRequest={find.focusRequest}
+                // Only when history is genuinely out of reach. Revealing it is one
+                // deliberate step, not the default — that budget is why a long
+                // conversation opens at all.
+                onSearchAll={hiddenCount > 0 ? () => setCutIndex(0) : undefined}
+              />
+            </div>
+          )}
+          {/* Focusable so a keyboard can scroll it when nothing inside takes
             focus (a transcript of plain text); the page keys above already
             treat the transcript itself as a place they may page from. */}
-        <div
-          ref={scrollRef}
-          tabIndex={0}
-          role="region"
-          aria-label="Transcript"
-          className={`flex-1 overflow-y-auto pb-2 focus-visible:outline-offset-[-2px] ${isMobile ? "pt-[22px]" : "pt-[38px]"}`}
-        >
           <div
-            ref={contentRef}
-            className={`mx-auto flex ${CONVERSATION_COL} flex-col gap-6 ${
-              isMobile ? "px-[22px]" : "px-[40px]"
-            }`}
+            ref={scrollRef}
+            tabIndex={0}
+            role="region"
+            aria-label="Transcript"
+            className={`flex-1 overflow-y-auto pb-2 focus-visible:outline-offset-[-2px] ${isMobile ? "pt-[22px]" : "pt-[38px]"}`}
           >
-            <DaemonState query={opened} label="the conversation" actions={failureActions}>
-              {() => (
-                <>
-                  {cells.length === 0 && (
-                    <div className="pt-10 text-center text-[14.5px] leading-[1.62] text-pretty text-ink3">
-                      Nothing here yet. Ask Borg anything.
-                    </div>
-                  )}
-                  {hiddenCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={showEarlier}
-                      className="mx-auto cursor-pointer rounded-full border border-line bg-surface2 px-3.5 py-1.5 text-[11.5px] leading-none text-ink3 hover:text-ink"
-                    >
-                      Show earlier messages
-                    </button>
-                  )}
-                  {visible.map((item) =>
-                    item.type === "run" ? (
-                      <ToolRunCell key={item.key} tools={item.tools} live={item.live} />
-                    ) : (
-                      <TranscriptCell
-                        key={item.index}
-                        cell={item.cell}
-                        respond={respond}
-                        ordinal={ordinals[item.index]!}
-                        editable={item.cell.kind === "user" && !busy}
-                        onEdit={editAndResend}
-                        usage={usage.get(item.index)}
-                      />
-                    ),
-                  )}
-                  {/* Only once the turn settles: mid-turn the tool rows narrate,
+            <div
+              ref={contentRef}
+              className={`mx-auto flex ${CONVERSATION_COL} flex-col gap-6 ${
+                isMobile ? "px-[22px]" : "px-[40px]"
+              }`}
+            >
+              <DaemonState query={opened} label="the conversation" actions={failureActions}>
+                {() => (
+                  <>
+                    {cells.length === 0 && (
+                      <div className="pt-10 text-center text-[14.5px] leading-[1.62] text-pretty text-ink3">
+                        Nothing here yet. Ask Borg anything.
+                      </div>
+                    )}
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={showEarlier}
+                        className="mx-auto cursor-pointer rounded-full border border-line bg-surface2 px-3.5 py-1.5 text-[11.5px] leading-none text-ink3 hover:text-ink"
+                      >
+                        Show earlier messages
+                      </button>
+                    )}
+                    {visible.map((item) =>
+                      item.type === "run" ? (
+                        <ToolRunCell key={item.key} tools={item.tools} live={item.live} />
+                      ) : (
+                        <TranscriptCell
+                          key={item.index}
+                          cell={item.cell}
+                          respond={respond}
+                          ordinal={ordinals[item.index]!}
+                          editable={item.cell.kind === "user" && !busy}
+                          onEdit={editAndResend}
+                          usage={usage.get(item.index)}
+                        />
+                      ),
+                    )}
+                    {/* Only once the turn settles: mid-turn the tool rows narrate,
                       and a card rebuilt on every patch would thrash. */}
-                  {!busy && (edits.length > 0 || uncounted > 0) && (
-                    <ChangedFilesCard edits={edits} uncounted={uncounted} />
-                  )}
-                  {shownActivity !== undefined && (
-                    <div className="px-1 text-[12px] leading-none text-ink3" aria-hidden="true">
-                      {shownActivity}
-                      {turnStartedAt !== undefined && (
-                        <span className="text-ink3"> {formatElapsed(now - turnStartedAt)}</span>
-                      )}
-                    </div>
-                  )}
-                  {/* The live slot, so this card speaks: it reports what just
+                    {!busy && (edits.length > 0 || uncounted > 0) && (
+                      <ChangedFilesCard edits={edits} uncounted={uncounted} />
+                    )}
+                    {shownActivity !== undefined && (
+                      <div className="px-1 text-[12px] leading-none text-ink3" aria-hidden="true">
+                        {shownActivity}
+                        {turnStartedAt !== undefined && (
+                          <span className="text-ink3"> {formatElapsed(now - turnStartedAt)}</span>
+                        )}
+                      </div>
+                    )}
+                    {/* The live slot, so this card speaks: it reports what just
                       happened, unlike the settled failures further up. */}
-                  <FailureCard error={sendError} onRetry={busy ? undefined : retryLast} live />
-                </>
-              )}
-            </DaemonState>
+                    <FailureCard error={sendError} onRetry={busy ? undefined : retryLast} live />
+                  </>
+                )}
+              </DaemonState>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div className={`mx-auto w-full ${CONVERSATION_COL} px-[40px] empty:hidden`}>
-        {/* Only once something has actually arrived unseen. Scrolling up on a
+        <div className={`mx-auto w-full ${CONVERSATION_COL} px-[40px] empty:hidden`}>
+          {/* Only once something has actually arrived unseen. Scrolling up on a
             settled transcript is reading, not falling behind, and does not
             need a way back — unless Borg is waiting on one, which is the one
             thing worth interrupting reading for. */}
-        {!pinned && (missed || awaitingInput) && (
-          <div className="mb-2 flex justify-center">
-            <button
-              type="button"
-              onClick={jumpToLatest}
-              className="cursor-pointer rounded-full border border-line bg-surface2 px-3.5 py-1.5 text-[11.5px] leading-none text-ink2 hover:text-ink"
+          {!pinned && (missed || awaitingInput) && (
+            <div className="mb-2 flex justify-center">
+              <button
+                type="button"
+                onClick={jumpToLatest}
+                className="cursor-pointer rounded-full border border-line bg-surface2 px-3.5 py-1.5 text-[11.5px] leading-none text-ink2 hover:text-ink"
+              >
+                {awaitingInput ? "Borg has a question" : "Jump to latest"}
+              </button>
+            </div>
+          )}
+          {/* A silent stall used to look identical to an idle agent. */}
+          {streamError && (
+            <div
+              className="mb-2 rounded-[10px] border border-alert bg-alert-soft px-3.5 py-2 text-[11.5px] leading-[1.5] text-ink2"
+              aria-hidden="true"
             >
-              {awaitingInput ? "Borg has a question" : "Jump to latest"}
-            </button>
-          </div>
-        )}
-        {/* A silent stall used to look identical to an idle agent. */}
-        {streamError && (
-          <div
-            className="mb-2 rounded-[10px] border border-alert bg-alert-soft px-3.5 py-2 text-[11.5px] leading-[1.5] text-ink2"
-            aria-hidden="true"
-          >
-            {/* After a while "reconnecting" stops being news and starts
+              {/* After a while "reconnecting" stops being news and starts
                 hiding the fact that nothing is coming back. */}
-            {streamOutageSustained
-              ? "Still cannot reach Borg. Check that the Borg app is running, then try again."
-              : "Lost the connection to Borg. Reconnecting…"}
-          </div>
-        )}
-        <ContextBar
-          context={context}
-          busy={busy}
-          compacting={compacting}
-          onCompact={runCompact}
-          onFork={() => {
-            void fork().then((id) => {
-              if (id) navigate(`/c/${id}`);
-            });
-          }}
-        />
-        <PlanPanel steps={plan} />
-      </div>
+              {streamOutageSustained
+                ? "Still cannot reach Borg. Check that the Borg app is running, then try again."
+                : "Lost the connection to Borg. Reconnecting…"}
+            </div>
+          )}
+          <ContextBar
+            context={context}
+            busy={busy}
+            compacting={compacting}
+            onCompact={runCompact}
+            onFork={() => {
+              void fork().then((id) => {
+                if (id) navigate(`/c/${id}`);
+              });
+            }}
+          />
+          <PlanPanel steps={plan} />
+        </div>
 
-      {/* `contents` keeps the wrapper out of layout; it only marks where the
+        {/* `contents` keeps the wrapper out of layout; it only marks where the
           composer's keys come from. */}
-      <div ref={composerRef} className="contents">
-        <Composer
-          busy={busy}
-          ready={ready}
-          awaitingInput={awaitingInput}
-          draftKey={draftKey}
-          conversationKey={target ?? "latest"}
-          sessionId={liveSessionId}
-          onSend={send}
-          onSteer={steer}
-          onCancel={cancel}
-          onCommand={runCommand}
-          onCompact={cells.length > 0 && !busy && !compacting ? runCompact : undefined}
-          onRollback={cells.length > 0 && !busy ? rollbackFiles : undefined}
-        />
-      </div>
-    </PageChrome>
+        <div ref={composerRef} className="contents">
+          <Composer
+            busy={busy}
+            ready={ready}
+            awaitingInput={awaitingInput}
+            draftKey={draftKey}
+            conversationKey={target ?? "latest"}
+            sessionId={liveSessionId}
+            onSend={send}
+            onSteer={steer}
+            onCancel={cancel}
+            onCommand={runCommand}
+            onCompact={cells.length > 0 && !busy && !compacting ? runCompact : undefined}
+            onRollback={cells.length > 0 && !busy ? rollbackFiles : undefined}
+          />
+        </div>
+      </PageChrome>
+    </OpenArtifactContext.Provider>
   );
 }

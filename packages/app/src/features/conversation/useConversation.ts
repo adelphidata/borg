@@ -716,6 +716,12 @@ export interface Conversation {
   /** True once the session is open, which is when a send can go anywhere. */
   ready: boolean;
   cells: Cell[];
+  /**
+   * Whether this tool call's result arrived while the page was open, and was
+   * not read back from history. What a result makes may open by itself only
+   * when the person was there to see it made.
+   */
+  arrivedLive: (toolCallId: string) => boolean;
   /** Current todo list, empty when the agent has not published one. */
   plan: PlanStep[];
   /** True while a turn is running. */
@@ -797,6 +803,10 @@ export function useConversation(target: string | undefined): Conversation {
   const borg = useBorg();
   const [sessionId, setSessionId] = useState<string>();
   const [cells, setCells] = useState<Cell[]>([]);
+  // The tool calls whose result came over the stream while this page was
+  // open. A result read back from history is not among them.
+  const liveResults = useRef(new Set<string>());
+  const arrivedLive = useCallback((toolCallId: string) => liveResults.current.has(toolCallId), []);
   const awaitingInput = useMemo(() => awaitingInputOf(cells), [cells]);
   const [plan, setPlan] = useState<PlanStep[]>([]);
   const [busy, setBusy] = useState(false);
@@ -1096,6 +1106,7 @@ export function useConversation(target: string | undefined): Conversation {
       if (event.toolResult && nameSaves.current.delete(event.toolResult.toolCallId)) {
         refetchSettings.current?.();
       }
+      if (event.toolResult) liveResults.current.add(event.toolResult.toolCallId);
       setCells((prev) => reduceEvent(prev, event));
       if (event.turnComplete && stopRequested.current) {
         setCells((prev) => [...prev, { kind: "notice", text: STOPPED, at: Date.now() }]);
@@ -1610,6 +1621,7 @@ export function useConversation(target: string | undefined): Conversation {
     sessionId,
     ready: sessionId !== undefined && heldRunning === 0,
     cells,
+    arrivedLive,
     plan,
     busy,
     awaitingInput,

@@ -22,6 +22,8 @@ import { ThinkingCell } from "./ThinkingCell";
 import { formatClock, formatTimestamp } from "../../../lib/format";
 import { KICKER } from "./styles";
 import { ToolCell } from "./ToolCell";
+import { ArtifactCard } from "../../artifacts/ArtifactCard";
+import { artifactRefOf } from "../../artifacts/artifactRef";
 import { parseUserTurn, type AttachedBlock } from "../userTurn";
 import { isSilentReply } from "../silence";
 
@@ -510,8 +512,11 @@ function renderCell(
       );
     case "thinking":
       return <ThinkingCell cell={cell} />;
-    case "tool":
-      return <ToolCell cell={cell} />;
+    case "tool": {
+      // A call that saved a view shows the view, not the call that made it.
+      const artifact = artifactRefOf(cell);
+      return artifact ? <ArtifactCard artifact={artifact} /> : <ToolCell cell={cell} />;
+    }
     case "usage":
       return <UsageCell usage={usage} />;
     case "sub-agent":
