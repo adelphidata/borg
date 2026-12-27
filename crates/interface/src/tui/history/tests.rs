@@ -380,6 +380,39 @@ fn render_tool_result_expanded_shows_all_lines() {
     assert!(all_text.contains("line 19"));
 }
 
+/// A saved view answers with a record the apps read to draw their card. In a
+/// terminal that record is noise: the row above already names the view. A
+/// refusal is different: it says what to fix, so it stays.
+#[test]
+fn a_saved_view_shows_its_status_and_not_the_record_the_apps_read() {
+    let text = |output: &str| -> String {
+        let cell = HistoryCell::ToolResult {
+            output: output.to_string(),
+            is_error: false,
+            duration_ms: Some(40),
+            display_label: "Built view".to_string(),
+            tool_name: "artifact".to_string(),
+            args_json: None,
+            collapsed: true,
+        };
+        cell.render(100, None)
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .map(|s| s.content.as_ref())
+            .collect()
+    };
+
+    let saved = text(
+        r#"{"artifact": {"id": "viewaaaa", "kind": "view", "title": "Sales", "version": 1}, "note": "n"}"#,
+    );
+    assert!(saved.contains("Built view"), "{saved}");
+    assert!(!saved.contains("viewaaaa"), "{saved}");
+    assert!(!saved.contains("note"), "{saved}");
+
+    let refused = text("widgets[0].dataset: no dataset `sale`; the data sets are sales");
+    assert!(refused.contains("no dataset `sale`"), "{refused}");
+}
+
 #[test]
 fn render_tool_result_short_output_not_collapsed() {
     // Under threshold — no footer even with collapsed=true

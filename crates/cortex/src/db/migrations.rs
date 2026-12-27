@@ -2105,6 +2105,49 @@ mod tests {
         assert_eq!(gates[1].frozen, [frozen]);
     }
 
+    /// A database stamped by the previous release has no artifact tables:
+    /// `SCHEMA_SQL` only runs for a fresh database, so the upgrade step is
+    /// what gives an existing install the tables. Without them the first
+    /// view the agent builds after an upgrade fails with "no such table".
+    #[tokio::test]
+    async fn a_v13_database_gains_the_artifact_tables_and_keeps_its_sessions() {
+        let db = Database::test_db().await;
+        db.upsert_session("s1", 0, 0, 0, "m", "Sales")
+            .await
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE artifact_shares; DROP TABLE artifact_versions; DROP TABLE artifacts;",
+            )
+            .await
+            .expect("drop to simulate a v13 database");
+        db.set_meta("schema_version", "13").await.unwrap();
+
+        db.run_migrations().await.unwrap();
+
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            Database::CURRENT_VERSION
+        );
+        db.insert_artifact("viewaaaa", "s1", "view", "Q1 sales", 120)
+            .await
+            .expect("the upgraded tables take a view");
+        let next = db
+            .add_artifact_version("viewaaaa", "Q1 sales, by region", 150)
+            .await
+            .unwrap()
+            .expect("the view is there");
+        assert_eq!(next.version, 2);
+        assert_eq!(
+            db.list_artifact_versions("viewaaaa").await.unwrap().len(),
+            2
+        );
+        // The upgrade touched nothing that was there before it.
+        let sessions = db.list_sessions(10).await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "s1");
+    }
+
     /// A call recorded by the previous release keeps its numbers and names
     /// no conversation; the upgraded table records the conversation.
     #[tokio::test]

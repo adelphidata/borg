@@ -46,13 +46,18 @@ sentences on what it shows or what stands out. Never repeat its rows.
 - Prefer `path` for a CSV, TSV or JSON file: the rows do not pass through
   you. Make the file with `run_shell` when the data needs cleaning or
   aggregating first.
+- Give `path` as the user named the file. A name with no folder is read from
+  the conversation's folder; do not search the disk for it first. The tool
+  says when there is no such file.
 - Column types are inferred: `number`, `date` (write `YYYY-MM-DD`), `bool`,
   else `text`. `$1,200` and `12%` read as numbers.
 - A column's id is its name in lowercase with `_` for anything else
   (`Monthly Revenue ($)` → `monthly_revenue`). Widgets use the id.
 - Limits: 5000 rows and 50 columns per data set, 12 data sets, 40 widgets.
   Aggregate first when the data is larger.
-- To fix labels, order, type or unit, give `columns` with the rows:
+- To set a label, type or unit, give `columns`. Beside `path` it names only
+  the columns to change: `{"path": "sales.csv", "columns": [{"id": "revenue", "unit": "$"}]}`.
+  Beside `rows` it also sets the order:
   `{"columns": [{"id": "revenue", "label": "Revenue", "type": "number", "unit": "$"}], "rows": [...]}`.
 
 ## Widgets
@@ -82,6 +87,8 @@ one of `sum`, `avg`, `min`, `max`, `count`. `{"agg": "count"}` counts rows.
 - `series`: a text column that splits each group into coloured parts (not
   for `donut`).
 - `bucket`: for a date `x`, one of `day`, `week`, `month`, `quarter`, `year`.
+  Without it a time line takes the rhythm of the data (monthly numbers are
+  drawn by month). Set it to sum finer data into longer periods.
 - `sort`: `x`, `value` or `-value` (largest first). `limit`: keep the first n.
 
 ### table

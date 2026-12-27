@@ -6,6 +6,8 @@ import { ARM_DELAY_MS } from "./ApprovalCell";
 import { registerComposer } from "../composerFocus";
 import type { Cell } from "../useConversation";
 import { formatClock } from "../../../lib/format";
+import { savedOutput } from "../../../test/artifacts";
+import { OpenArtifactContext } from "../../artifacts/openArtifact";
 
 function renderCell(
   cell: Cell,
@@ -526,5 +528,58 @@ describe("TranscriptCell — tool rows", () => {
     expect(screen.queryByText(/Do not retry/)).toBeNull();
     expect(dot(container).className).not.toContain("bg-alert");
     expect(dot(container).className).not.toContain("bg-neon");
+  });
+});
+
+describe("TranscriptCell — a saved view", () => {
+  const saved = (output: string, done = true): Cell => ({
+    kind: "tool",
+    id: "v1",
+    name: "artifact",
+    args: '{"action":"create"}',
+    output,
+    done,
+    stderr: false,
+  });
+
+  it("shows the view by name in place of the tool row", () => {
+    renderCell(saved(savedOutput({ title: "Pipeline", version: 3 })));
+    expect(screen.getByText("Pipeline")).toBeTruthy();
+    expect(screen.getByText("View · version 3")).toBeTruthy();
+    expect(screen.queryByText(/artifact/)).toBeNull();
+  });
+
+  it("hands the page the exact version when the card is clicked", () => {
+    const open = vi.fn();
+    render(
+      <MemoryRouter>
+        <OpenArtifactContext.Provider value={open}>
+          <TranscriptCell
+            cell={saved(savedOutput({ version: 2 }))}
+            respond={vi.fn()}
+            ordinal={-1}
+            editable
+            onEdit={vi.fn()}
+          />
+        </OpenArtifactContext.Provider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Q1 sales/ }));
+    expect(open).toHaveBeenCalledWith({
+      id: "viewaaaa",
+      version: 2,
+      kind: "view",
+      title: "Q1 sales",
+    });
+  });
+
+  it.each([
+    ["still runs", saved("", false)],
+    ["was refused", saved("widgets[0].dataset: no dataset `sale`")],
+  ])("keeps the plain tool row for a call that %s", (_, cell) => {
+    renderCell(cell);
+    expect(screen.queryByText("View")).toBeNull();
+    // The tool row is a disclosure button; a card with nothing to open is not.
+    expect(screen.getByRole("button")).toBeTruthy();
   });
 });

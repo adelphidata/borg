@@ -35,6 +35,8 @@ import {
 } from "./features/conversation/draftStore";
 import { CalendarPage } from "./features/connections/CalendarPage";
 import { ConnectionDetailPage } from "./features/connections/ConnectionDetailPage";
+import { ArtifactDetailPage } from "./features/artifacts/ArtifactDetailPage";
+import { setHasViews, useHasViews } from "./features/artifacts/viewsStore";
 import { MeetingDetailPage } from "./features/meetings/MeetingDetailPage";
 import { MeetingDetectedPage } from "./features/meetings/MeetingDetectedPage";
 import { MeetingEventPage } from "./features/meetings/MeetingEventPage";
@@ -42,6 +44,7 @@ import { MeetingPanelPage, panelMeetingId } from "./features/meetings/MeetingPan
 import { meetingsEnabled } from "./features/meetings/meetingsEnabled";
 import { useMeetingEventsFeed, useMeetingsVersion } from "./features/meetings/useMeetingEvents";
 import { MeetingsSettingsPage } from "./features/settings/MeetingsSettingsPage";
+import { ViewsSettingsPage } from "./features/settings/ViewsSettingsPage";
 import { ProviderKeysPage } from "./features/settings/ProviderKeysPage";
 import { McpServerDetailPage } from "./features/mcp/McpServerDetailPage";
 import { SkillDetailPage } from "./features/skills/SkillDetailPage";
@@ -294,9 +297,10 @@ function Shell({ platform }: { platform: Platform }) {
   // Attention dots: doctor warnings light Health; pending pairings and a
   // subscription that paused itself or failed its last run light Connections.
   // Unreachable daemon lights nothing — the pages say it better.
+  const hasViews = useHasViews();
   const alerts = useQuery(
     async (borg) => {
-      const [warnings, pairings, subscriptions, meetings] = await Promise.all([
+      const [warnings, pairings, subscriptions, meetings, views] = await Promise.all([
         borg.admin.getPersistentWarnings({}),
         borg.admin.listPairingRequests({}),
         // A daemon from before subscriptions has no such call; that must not
@@ -310,7 +314,13 @@ function Shell({ platform }: { platform: Platform }) {
           console.warn("meeting status unavailable", error);
           return { unreadCount: 0 };
         }),
+        // And for one from before views. One row is enough to know there is one.
+        borg.artifacts.listArtifacts({ sessionId: "", limit: 1 }).catch((error: unknown) => {
+          console.warn("views unavailable", error);
+          return { artifacts: [] };
+        }),
       ]);
+      setHasViews(views.artifacts.length > 0);
       return {
         health: warnings.warnings.length > 0,
         connections:
@@ -322,7 +332,10 @@ function Shell({ platform }: { platform: Platform }) {
     [location.key, meetingsVersion],
   );
   // A finished summary nobody has opened is news, not a fault: green.
-  const navRoutes = visibleRoutes(routes, { meetings: meetingsOn }).map((r) => ({
+  const navRoutes = visibleRoutes(routes, {
+    meetings: meetingsOn,
+    views: hasViews,
+  }).map((r) => ({
     ...r,
     hasAlert:
       alerts.state === "ready" &&
@@ -423,10 +436,12 @@ function Shell({ platform }: { platform: Platform }) {
             <Route path="/connections/:kind/:name" element={<ConnectionDetailPage />} />
             <Route path="/settings/voice" element={<VoiceSettingsPage />} />
             <Route path="/settings/meetings" element={<MeetingsSettingsPage />} />
+            <Route path="/settings/views" element={<ViewsSettingsPage />} />
             {/* Registered whether or not Meetings is on: a link to a past
                 meeting keeps working after the feature is turned off. */}
             <Route path="/meetings/event/:eventId" element={<MeetingEventPage />} />
             <Route path="/meetings/:id" element={<MeetingDetailPage />} />
+            <Route path="/views/:id" element={<ArtifactDetailPage />} />
             <Route path="/settings/provider/:name" element={<ProviderKeysPage />} />
             <Route path="/settings/key/:key" element={<SettingDetailPage />} />
             <Route path="/settings/:id" element={<SettingDetailPage />} />

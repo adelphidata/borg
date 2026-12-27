@@ -3,6 +3,7 @@ import { collectEdits } from "../turnEdits";
 import { parseArgs, summarize } from "./ToolCell";
 import { toolOutcome } from "./toolOutcome";
 import { capitalize } from "../../../lib/format";
+import { artifactRefOf } from "../../artifacts/artifactRef";
 
 /** A tool cell, narrowed once so the grouping code stops re-proving it. */
 export type ToolCellData = Cell & { kind: "tool" };
@@ -141,8 +142,10 @@ const MIN_RUN = 2;
  * would hand two runs the same key, so a repeat is numbered.
  */
 export function groupCells(cells: Cell[], busy: boolean): RenderItem[] {
+  // A call that saved a view is the turn's result, drawn as a card: folded
+  // into "used 3 tools" it would be the one row nobody could find.
   const collapsible = (cell: Cell): cell is ToolCellData =>
-    cell.kind === "tool" && toolOutcome(cell) === "ok";
+    cell.kind === "tool" && toolOutcome(cell) === "ok" && artifactRefOf(cell) === null;
 
   const seen = new Map<string, number>();
   const keyFor = (id: string) => {

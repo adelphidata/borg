@@ -3,7 +3,9 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Route, Routes, useLocation } from "react-router-dom";
 import { BorgError, GrpcStatus, type session as sessionPb } from "@borg/client";
 import { ThemeProvider } from "@borg/ui";
+import { installMatchMedia } from "@borg/ui/test/matchMedia";
 import { fakeDaemon, renderApp } from "../../test/harness";
+import { content, savedOutput, summary, version, viewJson } from "../../test/artifacts";
 import { SettingsProvider } from "../../lib/settings";
 import { dispatchKeybind } from "../../lib/keybinds";
 import { sessionsVersion } from "../sessions/sessionsVersion";
@@ -27,8 +29,15 @@ const OPEN = {
   GetGoal: { present: false },
 };
 
+const phone = installMatchMedia(() => false).controller("(max-width: 700px)");
+
 function Where() {
   return <span data-testid="path">{useLocation().pathname}</span>;
+}
+
+function WhereExactly() {
+  const location = useLocation();
+  return <span data-testid="exact-path">{location.pathname + location.search}</span>;
 }
 
 function mount(
@@ -50,6 +59,7 @@ function mount(
       {/* The app routes `/c/new` to the page itself; most tests stand in a
           marker so a navigation there is visible. */}
       {!options.newIsConversation && <Route path="/c/new" element={<Where />} />}
+      <Route path="/views/:id" element={<WhereExactly />} />
     </Routes>,
     {
       daemon,
@@ -92,6 +102,7 @@ const pageKey = (key: "PageUp" | "PageDown", target: Element = document.body) =>
 
 afterEach(() => {
   vi.restoreAllMocks();
+  phone.set(false);
 });
 
 describe("ConversationPage", () => {
@@ -513,5 +524,213 @@ describe("ConversationPage", () => {
     await waitFor(() => expect(screen.getByText("Try again")).toBeTruthy());
     await act(async () => screen.getByText("Try again").click());
     expect(daemon.streams.filter((s) => s.method === "Send")).toHaveLength(2);
+  });
+});
+
+/** What the daemon answers about the saved view, version by version. */
+const VIEWS = {
+  GetArtifact: { summary: summary({ version: 2 }), versions: [version(2), version(1)] },
+  GetArtifactContent: (request: unknown) => {
+    const { version: asked } = request as { version: number };
+    return content({ version: asked, content: viewJson(asked === 1 ? "Revenue" : "Net revenue") });
+  },
+};
+
+/** The agent saves a version of the view in the turn that runs now. */
+function saveLive(daemon: ReturnType<typeof fakeDaemon>, call: string, v: number) {
+  emit(daemon, {
+    toolExecuting: { toolCallId: call, name: "artifact", argsJson: "{}" },
+  } as never);
+  emit(daemon, {
+    toolResult: { toolCallId: call, result: savedOutput({ version: v }), images: [] },
+  } as never);
+}
+
+/** A stored conversation in which the agent saved the view, first version. */
+const SAVED_BEFORE = {
+  messages: [
+    { role: "user", text: "chart the sales" },
+    {
+      role: "assistant",
+      text: "",
+      toolCallsJson: JSON.stringify([
+        { id: "c1", function: { name: "artifact", arguments: "{}" } },
+      ]),
+    },
+    { role: "tool", toolCallId: "c1", text: savedOutput() },
+    { role: "assistant", text: "Done." },
+  ],
+};
+
+const panel = () => screen.queryByRole("complementary", { name: "Q1 sales" });
+
+describe("ConversationPage — views", () => {
+  it("opens a view beside the conversation when the agent saves it in a running turn", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    emit(daemon, { preparing: {} as never });
+    saveLive(daemon, "c1", 1);
+
+    await waitFor(() => expect(panel()).toBeTruthy());
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeTruthy();
+    // The transcript shows the view by name, not a tool row.
+    expect(screen.getByRole("button", { name: /Q1 sales/ })).toBeTruthy();
+  });
+
+  it("replaces the view on screen when the agent saves a new version", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    emit(daemon, { preparing: {} as never });
+    saveLive(daemon, "c1", 1);
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeTruthy();
+
+    saveLive(daemon, "c2", 2);
+    expect(await screen.findByRole("heading", { name: "Net revenue" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Revenue" })).toBeNull();
+  });
+
+  it("opens nothing for a view in a conversation read back, until its card is clicked", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, GetSession: SAVED_BEFORE });
+    mount(daemon);
+    const card = await screen.findByRole("button", { name: /Q1 sales/ });
+    await act(async () => {});
+    expect(panel()).toBeNull();
+    expect(daemon.calls.some((c) => c.method === "GetArtifactContent")).toBe(false);
+
+    fireEvent.click(card);
+    expect(panel()).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Revenue" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close view" }));
+    expect(panel()).toBeNull();
+    // The card stays, so the view can be opened again.
+    expect(screen.getByRole("button", { name: /Q1 sales/ })).toBeTruthy();
+  });
+
+  it("opens nothing for a conversation that is opened while its turn still runs", async () => {
+    // The view in its history was not made now; only the turn is still at work.
+    const daemon = fakeDaemon({
+      ...OPEN,
+      ...VIEWS,
+      GetState: { ...OPEN.GetState, turnInFlight: true },
+      GetSession: SAVED_BEFORE,
+    });
+    mount(daemon);
+    expect(await screen.findByRole("button", { name: /Q1 sales/ })).toBeTruthy();
+    await act(async () => {});
+    expect(panel()).toBeNull();
+  });
+
+  it("does not bring an older version back when a message is edited and sent again", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, RewindToNthUserMessage: {} });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    const say = async (text: string) => {
+      fireEvent.change(composer(), { target: { value: text } });
+      await act(async () => {
+        fireEvent.keyDown(composer(), { key: "Enter" });
+      });
+    };
+    await say("chart the sales");
+    saveLive(daemon, "c1", 1);
+    emit(daemon, { turnComplete: {} as never });
+    await say("net of returns");
+    saveLive(daemon, "c2", 2);
+    emit(daemon, { turnComplete: {} as never });
+    expect(await screen.findByRole("heading", { name: "Net revenue" })).toBeTruthy();
+
+    // The second message goes, and with it the call that made version 2. The
+    // newest view in the transcript is version 1 again; nobody asked for it.
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit and resend" })[1]!);
+    const box = screen.getByDisplayValue("net of returns");
+    fireEvent.change(box, { target: { value: "net of refunds" } });
+    await act(async () => {
+      fireEvent.keyDown(box, { key: "Enter" });
+    });
+    await waitFor(() => expect(daemon.streams.filter((s) => s.method === "Send")).toHaveLength(3));
+    await act(async () => {});
+    expect(screen.getByRole("heading", { name: "Net revenue" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Revenue" })).toBeNull();
+  });
+
+  it("opens a view that is saved without a turn of this window, as a scheduled run does", async () => {
+    // No send from here and no `preparing`: the result alone says it is new.
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    saveLive(daemon, "c1", 1);
+    await waitFor(() => expect(panel()).toBeTruthy());
+  });
+
+  it("gives the column to the activity panel from the keyboard too, and closes with one press", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, GetSession: SAVED_BEFORE });
+    mount(daemon);
+    fireEvent.click(await screen.findByRole("button", { name: /Q1 sales/ }));
+    expect(panel()).toBeTruthy();
+
+    act(() => void dispatchKeybind("toggle-activity"));
+    await waitFor(() => expect(screen.getByText("Activity")).toBeTruthy());
+    expect(panel()).toBeNull();
+
+    // A view that takes the column from the activity panel does not leave
+    // that panel waiting behind it.
+    fireEvent.click(screen.getByRole("button", { name: /Q1 sales/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Close view" }));
+    expect(panel()).toBeNull();
+    expect(screen.queryByText("Activity")).toBeNull();
+  });
+
+  it("gives the side column to the activity panel when that is asked for", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, GetSession: SAVED_BEFORE });
+    mount(daemon);
+    fireEvent.click(await screen.findByRole("button", { name: /Q1 sales/ }));
+    expect(panel()).toBeTruthy();
+
+    act(() => screen.getByRole("button", { name: "Toggle activity panel" }).click());
+    await waitFor(() => expect(screen.getByText("Activity")).toBeTruthy());
+    expect(panel()).toBeNull();
+
+    // And back: a card takes the column from the activity panel.
+    fireEvent.click(screen.getByRole("button", { name: /Q1 sales/ }));
+    expect(panel()).toBeTruthy();
+    expect(screen.queryByText("Activity")).toBeNull();
+  });
+
+  it("sends a form filled in the view as the person's next message", async () => {
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, GetSession: SAVED_BEFORE });
+    mount(daemon);
+    fireEvent.click(await screen.findByRole("button", { name: /Q1 sales/ }));
+    fireEvent.change(await screen.findByLabelText(/Target/), { target: { value: "15000" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    });
+
+    const sent = daemon.streams.find((s) => s.method === "Send")!;
+    expect(sent.request).toMatchObject({ text: "Set the target.\n\nTarget: 15000" });
+    // The person sees what was sent for them.
+    expect(screen.getByText(/Target: 15000/)).toBeTruthy();
+  });
+
+  it("goes to the view's own page on a phone, which has no room for a second column", async () => {
+    phone.set(true);
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS, GetSession: SAVED_BEFORE });
+    mount(daemon);
+    fireEvent.click(await screen.findByRole("button", { name: /Q1 sales/ }));
+    expect(screen.getByTestId("exact-path").textContent).toBe("/views/viewaaaa?v=1");
+  });
+
+  it("opens no column on a phone when the agent saves a view", async () => {
+    phone.set(true);
+    const daemon = fakeDaemon({ ...OPEN, ...VIEWS });
+    mount(daemon);
+    await waitFor(() => expect(screen.getByText("Ship it")).toBeTruthy());
+    emit(daemon, { preparing: {} as never });
+    saveLive(daemon, "c1", 1);
+
+    expect(await screen.findByRole("button", { name: /Q1 sales/ })).toBeTruthy();
+    expect(panel()).toBeNull();
+    expect(screen.getByTestId("path").textContent).toBe("/c/agent-1");
   });
 });

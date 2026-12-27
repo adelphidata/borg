@@ -17,6 +17,12 @@ describe("advancedCategoryOf", () => {
     expect(category.page?.path).toBe("/settings/meetings");
   });
 
+  it("files the switch for generated views under Views, with its guided page", () => {
+    const category = advancedCategoryOf("artifacts.enabled");
+    expect(category.name).toBe("Views");
+    expect(category.page?.path).toBe("/settings/views");
+  });
+
   it("files the undo-point switch under Security, beside the sandbox", () => {
     expect(advancedCategoryOf("checkpoints.enabled").name).toBe("Security");
     expect(advancedCategoryOf("sandbox.enabled").name).toBe("Security");

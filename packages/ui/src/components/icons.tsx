@@ -12,6 +12,7 @@ import {
   Copy,
   GitBranch,
   Info,
+  LayoutDashboard,
   ListTree,
   MessageCircle,
   Mic,
@@ -115,6 +116,7 @@ export const PeopleIcon = lucide(Users, 13);
 export const ClockIcon = lucide(Clock, 13);
 export const VideoIcon = lucide(Video, 14);
 export const UsageIcon = lucide(Wallet, 16);
+export const ViewsIcon = lucide(LayoutDashboard, 16);
 export const AgentsIcon = lucide(ListTree, 16);
 export const SunIcon = lucide(Sun, 15);
 export const MoonIcon = lucide(Moon, 15);

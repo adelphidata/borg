@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::artifacts::spec::{Dataset, Faults, ViewSpec, MAX_SPEC_BYTES};
+use crate::artifacts::spec::{ColumnNotes, Dataset, Faults, ViewSpec, MAX_SPEC_BYTES};
 use crate::artifacts::{self, Kind};
 use crate::config::Config;
 use crate::db::{ArtifactRow, Database};
@@ -52,7 +52,7 @@ pub(crate) struct DataFiles<'a> {
 }
 
 impl DataFiles<'_> {
-    async fn read(&self, raw: &str) -> Result<Dataset, String> {
+    async fn read(&self, raw: &str, notes: Option<ColumnNotes>) -> Result<Dataset, String> {
         let bytes = match crate::remote_sandbox::current() {
             Some(sandbox) => sandbox
                 .read_file(raw)
@@ -70,12 +70,12 @@ impl DataFiles<'_> {
             .unwrap_or_default()
             .to_ascii_lowercase();
         match extension.as_str() {
-            "json" => Dataset::from_json_text(&text),
-            "tsv" => Dataset::from_csv(&text, b'\t'),
-            "csv" => Dataset::from_csv(&text, b','),
+            "json" => Dataset::from_json_text(&text, notes),
+            "tsv" => Dataset::from_csv(&text, b'\t', notes),
+            "csv" => Dataset::from_csv(&text, b',', notes),
             // No telling name: JSON starts with a bracket, a table does not.
-            _ if text.trim_start().starts_with(['[', '{']) => Dataset::from_json_text(&text),
-            _ => Dataset::from_csv(&text, b','),
+            _ if text.trim_start().starts_with(['[', '{']) => Dataset::from_json_text(&text, notes),
+            _ => Dataset::from_csv(&text, b',', notes),
         }
         .map_err(|why| format!("{raw}: {why}"))
     }
@@ -157,7 +157,7 @@ fn faults_reply(faults: Faults) -> String {
 fn saved_reply(row: &ArtifactRow) -> String {
     json!({
         "artifact": { "id": row.id, "version": row.version, "kind": row.kind, "title": row.title },
-        "note": "The user sees this beside the conversation. Do not repeat its content in your reply.",
+        "note": "The Borg app shows this beside the conversation. Do not repeat its content in your reply.",
     })
     .to_string()
 }
@@ -198,9 +198,23 @@ async fn read_datasets(
             into.remove(name);
             continue;
         }
+        // A file brings its own columns. `columns` beside `path` only says
+        // how some of them read (label, type, unit).
+        let from_file = value
+            .as_object()
+            .is_some_and(|o| o.keys().all(|key| key == "path" || key == "columns"));
         let data = match value.get("path") {
-            Some(Value::String(path)) if value.as_object().is_some_and(|o| o.len() == 1) => {
-                match files.read(path).await {
+            Some(Value::String(path)) if from_file => {
+                let notes = match value.get("columns").filter(|c| !c.is_null()) {
+                    Some(columns) => {
+                        match ColumnNotes::parse(columns, &format!("{at}.columns"), faults) {
+                            Some(notes) => Some(notes),
+                            None => continue,
+                        }
+                    }
+                    None => None,
+                };
+                match files.read(path, notes).await {
                     Ok(data) => Some(data),
                     Err(why) => {
                         faults.note(&format!("{at}.path"), why);
@@ -209,7 +223,10 @@ async fn read_datasets(
                 }
             }
             Some(_) => {
-                faults.note(&at, "give `path` alone, as text, or give `rows`");
+                faults.note(
+                    &at,
+                    "give `path` as text (with `columns` to set a label, type or unit), or give `rows`",
+                );
                 None
             }
             None => Dataset::from_input(value, &at, faults),
@@ -481,6 +498,42 @@ mod tests {
                 vec![json!("2026-01-02"), json!(40.0)],
                 vec![json!("2026-01-03"), json!(55.0)],
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_takes_a_unit_from_columns_beside_its_path_and_no_other_key() {
+        let bench = Bench::new().await;
+        std::fs::write(
+            bench.work.path().join("orders.csv"),
+            "day,total\n2026-01-02,40\n",
+        )
+        .unwrap();
+        let (id, _) = bench
+            .saved(json!({
+                "action": "create",
+                "datasets": { "orders": {
+                    "path": "orders.csv",
+                    "columns": [{ "id": "total", "label": "Order total", "unit": "$" }],
+                } },
+            }))
+            .await;
+        let total = &bench.stored(&id).await.datasets["orders"].columns[1];
+        assert_eq!(
+            (total.label.as_str(), total.unit.as_deref()),
+            ("Order total", Some("$"))
+        );
+
+        // Rows and a file at once has no one meaning: which rows are the data?
+        let reply = bench
+            .call(json!({
+                "action": "create",
+                "datasets": { "orders": { "path": "orders.csv", "rows": [{ "day": "2026-01-02" }] } },
+            }))
+            .await;
+        assert!(
+            reply.contains("datasets.orders: give `path` as text (with `columns`"),
+            "{reply}"
         );
     }
 

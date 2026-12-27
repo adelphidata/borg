@@ -133,12 +133,30 @@ const remarkPlugins: Options["remarkPlugins"] = [
   remarkLineBreaks,
 ];
 
-export const Markdown = memo(function Markdown({ children }: { children: string }) {
+/** The same, with a picture drawn as its words: nothing is fetched. */
+const withoutImages: Components = {
+  ...components,
+  img({ alt }) {
+    return <>{alt}</>;
+  },
+};
+
+export const Markdown = memo(function Markdown({
+  children,
+  images = true,
+}: {
+  children: string;
+  /**
+   * False where the prose must ask nothing of the network: a picture is a
+   * request to the host it names, sent each time the prose is shown.
+   */
+  images?: boolean;
+}) {
   return (
     // `select-text` overrides the app-wide `user-select: none`; a transcript
     // you cannot copy out of is not a transcript.
     <div className="borg-prose text-[14.5px] leading-[1.6] text-pretty text-ink select-text">
-      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={images ? components : withoutImages}>
         {children}
       </ReactMarkdown>
     </div>
