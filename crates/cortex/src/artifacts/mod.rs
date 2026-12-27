@@ -11,8 +11,11 @@
 //! ([`spec`]), drawn by the clients' own components. A `page` is one HTML
 //! file the model wrote ([`page`]), shown as untrusted content in a frame.
 
+pub mod checks;
+pub mod document;
 pub mod page;
 pub mod planner;
+pub mod share;
 pub mod spec;
 pub mod store;
 
@@ -158,6 +161,52 @@ pub async fn content(
     };
     let version = version.unwrap_or(row.version);
     Ok(store::read(root, id, version, kind).map(|bytes| (row, version, bytes)))
+}
+
+/// One version of an artifact as it was saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub artifact: ArtifactRow,
+    pub kind: Kind,
+    pub version: i64,
+    /// The title the artifact had at this version. A later version can
+    /// carry another one, and whoever is shown this version is shown this
+    /// title.
+    pub title: String,
+    pub content: Vec<u8>,
+}
+
+/// One version of an artifact with the title it was saved under: the newest
+/// when `version` is `None`. `None` when there is no such artifact or
+/// version.
+pub async fn saved(
+    db: &Database,
+    root: &Path,
+    id: &str,
+    version: Option<i64>,
+) -> Result<Option<Saved>> {
+    let Some((artifact, version, content)) = content(db, root, id, version).await? else {
+        return Ok(None);
+    };
+    let Some(kind) = Kind::parse(&artifact.kind) else {
+        return Ok(None);
+    };
+    let title = if version == artifact.version {
+        artifact.title.clone()
+    } else {
+        db.list_artifact_versions(id)
+            .await?
+            .into_iter()
+            .find(|held| held.version == version)
+            .map_or_else(|| artifact.title.clone(), |held| held.title)
+    };
+    Ok(Some(Saved {
+        artifact,
+        kind,
+        version,
+        title,
+        content,
+    }))
 }
 
 /// Remove an artifact and everything kept for it. Returns whether it existed.

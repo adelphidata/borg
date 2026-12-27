@@ -9,10 +9,12 @@
 use std::sync::Mutex;
 
 use borgd::grpc::artifacts::ArtifactsSvc;
-use cortex::artifacts::{self, store, Kind};
+use cortex::artifacts::{self, share, store, Kind};
 use cortex::db::{ArtifactRow, Database};
 use protocols::artifacts::artifacts_server::Artifacts;
-use protocols::artifacts::{ArtifactContentRequest, ArtifactId, ListArtifactsRequest};
+use protocols::artifacts::{
+    ArtifactContentRequest, ArtifactId, CreateShareRequest, Empty, ListArtifactsRequest, ShareId,
+};
 use tonic::{Code, Request};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -356,4 +358,222 @@ async fn the_decision_catalog_lists_the_providers_and_says_what_the_settings_lac
         .await
         .unwrap();
     assert!(catalog().await.providers[1].has_key);
+}
+
+fn share_of(artifact_id: &str, version: i64, expires_in_days: i32) -> Request<CreateShareRequest> {
+    Request::new(CreateShareRequest {
+        artifact_id: artifact_id.to_owned(),
+        version,
+        expires_in_days,
+    })
+}
+
+/// A link is made on request, its address is given once, and it opens what
+/// it was made for until it is taken back.
+#[tokio::test]
+async fn a_link_is_made_listed_opened_and_taken_back() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let sales = env.view("s1", "Sales", "{}").await;
+
+    let reach = ArtifactsSvc
+        .get_share_reach(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reach.enabled);
+    assert_eq!(reach.default_expiry_days, 7);
+    assert_eq!(reach.max_expiry_days, 365);
+
+    let made = ArtifactsSvc
+        .create_share(share_of(&sales.id, 1, 7))
+        .await
+        .unwrap()
+        .into_inner();
+    let link = made.share.clone().unwrap();
+    assert!(link.live);
+    assert_eq!(link.version, 1);
+    assert_eq!(link.expires_at - link.created_at, 7 * 24 * 60 * 60);
+    // The address starts where the reach says and ends in the token.
+    let token = made
+        .url
+        .strip_prefix(&format!("{}/a/", reach.base_url))
+        .expect("the link starts at the reach");
+    assert!(share::is_token(token), "{token}");
+
+    // The token opens the view; it is in the answer and not in the list.
+    let now = chrono::Utc::now().timestamp();
+    let opened = share::open(&env.db, &env.root, token, now)
+        .await
+        .unwrap()
+        .expect("the link opens");
+    assert_eq!(opened.artifact.id, sales.id);
+    let listed = ArtifactsSvc
+        .list_shares(id(&sales.id))
+        .await
+        .unwrap()
+        .into_inner()
+        .shares;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, link.id);
+    assert!(!format!("{listed:?}").contains(token));
+
+    ArtifactsSvc
+        .revoke_share(Request::new(ShareId {
+            id: link.id.clone(),
+        }))
+        .await
+        .unwrap();
+    assert!(share::open(&env.db, &env.root, token, now)
+        .await
+        .unwrap()
+        .is_none());
+    let listed = ArtifactsSvc
+        .list_shares(id(&sales.id))
+        .await
+        .unwrap()
+        .into_inner()
+        .shares;
+    assert!(!listed[0].live && listed[0].revoked_at > 0);
+    // Taking it back again is no error: it opens nothing either way.
+    ArtifactsSvc
+        .revoke_share(Request::new(ShareId { id: link.id }))
+        .await
+        .unwrap();
+
+    // A link with no end and one that follows the artifact say so with 0.
+    let open_ended = ArtifactsSvc
+        .create_share(share_of(&sales.id, 0, 0))
+        .await
+        .unwrap()
+        .into_inner()
+        .share
+        .unwrap();
+    assert_eq!((open_ended.version, open_ended.expires_at), (0, 0));
+}
+
+/// What cannot be shared is refused in words, each with its own code.
+#[tokio::test]
+async fn a_link_to_nothing_for_too_long_or_with_sharing_off_is_refused() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let sales = env.view("s1", "Sales", "{}").await;
+    let code = |request: Request<CreateShareRequest>| async move {
+        ArtifactsSvc.create_share(request).await.unwrap_err().code()
+    };
+    assert_eq!(code(share_of(&store::new_id(), 0, 7)).await, Code::NotFound);
+    assert_eq!(code(share_of("not an id", 0, 7)).await, Code::NotFound);
+    assert_eq!(code(share_of(&sales.id, 9, 7)).await, Code::NotFound);
+    assert_eq!(
+        code(share_of(&sales.id, 0, 366)).await,
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        code(share_of(&sales.id, 0, -1)).await,
+        Code::InvalidArgument
+    );
+
+    env.db
+        .set_setting("artifacts.sharing_enabled", "false")
+        .await
+        .unwrap();
+    let off = ArtifactsSvc
+        .create_share(share_of(&sales.id, 0, 7))
+        .await
+        .unwrap_err();
+    assert_eq!(off.code(), Code::FailedPrecondition);
+    assert!(off.message().contains("Settings"), "{}", off.message());
+    let reach = ArtifactsSvc
+        .get_share_reach(Request::new(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!reach.enabled);
+    assert!(ArtifactsSvc
+        .list_shares(id(&sales.id))
+        .await
+        .unwrap()
+        .into_inner()
+        .shares
+        .is_empty());
+}
+
+/// A hosted Borg serves no links, so it offers none; where links start
+/// follows the address the person set.
+#[test]
+fn the_reach_follows_the_settings_and_a_hosted_borg_makes_no_links() {
+    use borgd::grpc::artifacts::share_reach;
+    let mut config = cortex::config::Config::default();
+    config.gateway.public_url = Some("https://borg.example.com/".to_owned());
+    config.artifacts.share_default_expiry_days = 0;
+    let own = share_reach(&config, false);
+    assert!(own.enabled && own.public && own.links_offered);
+    assert_eq!(own.base_url, "https://borg.example.com");
+    assert_eq!(own.default_expiry_days, 0);
+    // No setting gives a hosted Borg links: the apps are told so, and show
+    // no switch that would do nothing.
+    let hosted = share_reach(&config, true);
+    assert!(!hosted.enabled && !hosted.links_offered);
+    // A Borg of one's own with the switch off still offers them.
+    config.artifacts.sharing_enabled = false;
+    let off = share_reach(&config, false);
+    assert!(!off.enabled && off.links_offered);
+}
+
+/// The checks read the version they are asked about, and the export is that
+/// version as one file.
+#[tokio::test]
+async fn a_version_is_checked_and_written_as_a_file() {
+    let _guard = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = env().await;
+    let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+    let first = format!(r#"{{"datasets":{{}},"widgets":[],"note":"{key}"}}"#);
+    let sales = env.view("s1", "Q1 Sales", &first).await;
+    artifacts::add_version(&env.db, &env.root, &sales, "Q1 Sales, clean", b"{}")
+        .await
+        .unwrap();
+
+    let kinds = |version: i64| {
+        let request = content_of(&sales.id, version);
+        async move {
+            ArtifactsSvc
+                .check_share(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .findings
+                .into_iter()
+                .map(|f| f.kind)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(kinds(1).await, ["secret"]);
+    assert!(kinds(0).await.is_empty());
+    assert_eq!(
+        ArtifactsSvc
+            .check_share(content_of(&store::new_id(), 0))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+
+    // A build made before the web build has no viewer and says so; one made
+    // after it writes the file.
+    let export = ArtifactsSvc.export_artifact(content_of(&sales.id, 1)).await;
+    if gateway::webui::viewer().is_some() {
+        let file = export.unwrap().into_inner();
+        assert_eq!(file.file_name, "q1-sales.html");
+        assert!(file.html.starts_with("<!doctype html>"));
+        assert!(file.html.contains("<title>Q1 Sales</title>"));
+        assert!(file.html.contains("Content-Security-Policy"));
+    } else {
+        assert_eq!(export.unwrap_err().code(), Code::FailedPrecondition);
+    }
 }

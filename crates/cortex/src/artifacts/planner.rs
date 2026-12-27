@@ -338,13 +338,9 @@ fn is_dimension(profile: &Profile) -> bool {
 
 // ── asking ──────────────────────────────────────────────────────────────────
 
-/// The state and the questions of one request. Every question stands alone:
-/// the model answers them side by side and none sees another's answer.
-fn questions(
-    request: &str,
-    datasets: &BTreeMap<String, Dataset>,
-    profiles: &[Profile],
-) -> (Value, BTreeMap<String, Question>) {
+/// The shape of the data as a decision model is shown it: each table's
+/// row count and columns, never its rows.
+fn tables_state(datasets: &BTreeMap<String, Dataset>, profiles: &[Profile]) -> Value {
     let mut tables: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
     for profile in profiles {
         let mut column = Map::new();
@@ -363,12 +359,34 @@ fn questions(
             .or_default()
             .insert(profile.id.clone(), Value::Object(column));
     }
+    Value::Object(
+        tables
+            .into_iter()
+            .map(|(name, columns)| {
+                let rows = datasets.get(name).map_or(0, |data| data.rows.len());
+                (name.to_owned(), json!({ "rows": rows, "columns": columns }))
+            })
+            .collect(),
+    )
+}
+
+/// The shape of `datasets`, for another question than the layout's. `None`
+/// when there is too much of it to ask about.
+pub(crate) fn shape(datasets: &BTreeMap<String, Dataset>) -> Option<Value> {
+    let profiles = profiles(datasets);
+    (profiles.len() <= MAX_JUDGED_COLUMNS).then(|| tables_state(datasets, &profiles))
+}
+
+/// The state and the questions of one request. Every question stands alone:
+/// the model answers them side by side and none sees another's answer.
+fn questions(
+    request: &str,
+    datasets: &BTreeMap<String, Dataset>,
+    profiles: &[Profile],
+) -> (Value, BTreeMap<String, Question>) {
     let state = json!({
         "request": request,
-        "tables": tables.into_iter().map(|(name, columns)| {
-            let rows = datasets.get(name).map_or(0, |data| data.rows.len());
-            (name.to_owned(), json!({ "rows": rows, "columns": columns }))
-        }).collect::<Map<String, Value>>(),
+        "tables": tables_state(datasets, profiles),
     });
 
     let mut asked = BTreeMap::new();

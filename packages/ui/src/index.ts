@@ -71,6 +71,7 @@ export {
   SpeakerIcon,
   StopIcon,
   SunIcon,
+  ShareIcon,
   TrashIcon,
   UnpinIcon,
   UsageIcon,

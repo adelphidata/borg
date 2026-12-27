@@ -19,6 +19,24 @@ service Artifacts {
   // The decision models that can plan a view's layout, and whether the one
   // the settings name can be asked right now.
   rpc GetDecisionCatalog(Empty) returns (DecisionCatalog);
+
+  // Sharing: a link by which someone with no account opens one artifact.
+  // Only a surface makes one, on the owner's word. The agent has no tool
+  // that does.
+
+  // Whether links can be made here, where they start and who can reach that.
+  rpc GetShareReach(Empty) returns (ShareReach);
+  // What the owner should look at before one version goes to someone
+  // outside. Warnings only: nothing here stops a link.
+  rpc CheckShare(ArtifactContentRequest) returns (ShareChecks);
+  // Make a link. Its address is in the answer and nowhere else afterwards.
+  rpc CreateShare(CreateShareRequest) returns (ShareCreated);
+  // The links of one artifact, the newest first, the dead ones included.
+  rpc ListShares(ArtifactId) returns (ShareList);
+  // Take a link back. It opens nothing from then on.
+  rpc RevokeShare(ShareId) returns (Empty);
+  // One version as a single HTML file that needs no Borg to open.
+  rpc ExportArtifact(ArtifactContentRequest) returns (ArtifactExport);
 }
 
 message Empty {}
@@ -117,4 +135,83 @@ message DecisionCatalog {
   // What the settings lack, in plain words. Empty when ready, and when no
   // decision model is asked for.
   string problem = 3;
+}
+
+message ShareReach {
+  // Whether links can be made now: `links_offered`, and
+  // `artifacts.sharing_enabled` is on.
+  bool enabled = 1;
+  // Whether someone on another machine can open a link. False: links start
+  // at this machine's own address.
+  bool public = 2;
+  // Where links start, with no slash at its end.
+  string base_url = 3;
+  // How many days a new link lasts unless the owner picks otherwise. 0: it
+  // lasts until it is taken back.
+  int32 default_expiry_days = 4;
+  // Whether this Borg can write an artifact as a file (`ExportArtifact`).
+  bool can_export = 5;
+  // The longest a link may be made to last, in days.
+  int32 max_expiry_days = 6;
+  // Whether this Borg makes links at all. False on a hosted Borg, where no
+  // setting turns them on: the apps then show no link and no switch for it.
+  bool links_offered = 7;
+}
+
+message ShareFinding {
+  // `secret`, `loads`, `blocked`, `credentials`, `personal`, `confidential`.
+  string kind = 1;
+  // The warning, in words for the owner.
+  string text = 2;
+}
+
+message ShareChecks {
+  repeated ShareFinding findings = 1;
+}
+
+message CreateShareRequest {
+  string artifact_id = 1;
+  // The version the link shows and keeps showing. 0: the link follows the
+  // artifact and shows its newest version, whatever it becomes.
+  int64 version = 2;
+  // How many days the link lasts. 0: until it is taken back.
+  int32 expires_in_days = 3;
+}
+
+message Share {
+  string id = 1;
+  string artifact_id = 2;
+  // 0: follows the newest version.
+  int64 version = 3;
+  int64 created_at = 4;
+  // 0: no end.
+  int64 expires_at = 5;
+  // 0: not taken back.
+  int64 revoked_at = 6;
+  // 0: never opened.
+  int64 last_opened_at = 7;
+  int64 open_count = 8;
+  // Whether it opens now: not taken back, not run out, and the version it
+  // shows is still kept.
+  bool live = 9;
+}
+
+message ShareCreated {
+  Share share = 1;
+  // The link. It holds the token, which is stored nowhere: show it now.
+  string url = 2;
+}
+
+message ShareList {
+  repeated Share shares = 1;
+}
+
+message ShareId {
+  string id = 1;
+}
+
+message ArtifactExport {
+  // A name for the file, from the artifact's title.
+  string file_name = 1;
+  string html = 2;
 }

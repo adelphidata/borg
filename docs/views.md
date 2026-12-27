@@ -12,7 +12,8 @@ the older ones stay.
 - Filters, sort and the chart/table switch work in the view itself.
 - A form in a view sends what you filled in as your next message.
 - **Views** in the navigation lists every view. It shows once there is one.
-- In a terminal the transcript names the view; open the app to see it.
+- In a terminal the transcript names the view and the address a browser on
+  this machine opens it at.
 
 - For what charts and tables cannot show (a calculator, a small tool, a game)
   Borg writes a **page**. It opens in the same panel. A button in a page can
@@ -25,6 +26,10 @@ and answers in text.
 A page cannot reach the internet. To let pages use a site (a script library,
 your own API), name it under More options in the same settings page, or with
 `borg settings set artifacts.page_allowed_hosts "cdn.example.com"`.
+
+To give a view to someone who has no Borg, open Share on the view: make a
+link, or save the view as one file (see "Sharing"). Turn links off in the same
+settings page, or with `borg settings set artifacts.sharing_enabled false`.
 
 A decision model can plan the layout of a view (see "Layout planning"). Pick
 one under More options in the same settings page, or in the TUI under
@@ -210,3 +215,106 @@ make a page fully silent. Each of these was seen in Chrome on 2026-12-26:
 
 A page holds only what the model wrote into it and what the person types in
 it. Do not let a page hold a secret on the strength of "no network".
+
+## Sharing
+
+The owner shares a view; the agent cannot. There is no tool for it, and the
+share RPCs are owner calls from the apps.
+
+**What leaves.** One file that stands alone (`artifacts/document.rs`): the
+view's data or the page's HTML, the viewer script and its style sheet, and a
+policy in a `<meta>` before all of it. The share link serves that file, and
+"Save as a file" hands the owner the same file. It asks the daemon for nothing
+after it has loaded, so the file works offline and the link shows no more than
+the file holds.
+
+- A **view** is drawn by the viewer (`apps/web/src/viewer`, built by
+  `vite.viewer.config.ts` into `dist/viewer/` and embedded in `borgd`). Its
+  policy is `default-src 'none'` with the viewer script named by its SHA-256
+  hash, so no other script in the file runs. A form in it is shown and cannot
+  be sent: there is no conversation behind a link. Code in a view's text is
+  shown plain: the viewer loads no grammar.
+- A **page** goes in the same sandboxed frame the apps use. A `srcdoc` frame
+  takes the policy of the document that holds it, so the file carries
+  `artifacts::page::policy` and the sites in `artifacts.page_allowed_hosts`,
+  with one difference: the file sets its own base address to `about:srcdoc`
+  (`page::holder_policy`). A frame with no address reads the base address of
+  the document around it, and behind a link that address is the link. With
+  the base set, the page reads `about:srcdoc` and no more. A base inside the
+  frame would not do: the page could remove it.
+
+**The link.** `GET /a/<token>` on the gateway (`crates/gateway/src/artifacts.rs`).
+The token is 32 random bytes, shown once when the link is made; only its
+SHA-256 is stored. Nothing else is asked of whoever opens it, so:
+
+- every link that opens nothing gets one answer (404), whatever the reason:
+  never made, taken back, run out, the view deleted, or sharing switched off;
+- one client address may open 60 links a minute. A request from this machine
+  that names no proxy is free, but only while nobody else can reach this
+  Borg: a tunnel makes a request from outside come from this machine too;
+- the response carries a `sandbox` rule with no `allow-same-origin`. The
+  link is served from the address of the web app, and with that rule the
+  file has no origin there: it cannot read what the app keeps. The file
+  itself may open a link in a new tab; the frame of a page may not;
+- the response carries `frame-ancestors 'none'`, `no-store`, `no-referrer` and
+  `X-Robots-Tag: noindex`.
+
+A link shows the version that was on screen when it was made. "Show later
+versions too" makes one that follows the newest. A link lasts
+`artifacts.share_default_expiry_days` (7; `0` is until it is taken back; at
+most 365) unless the owner picks otherwise, and a view has at most 20 links
+that open. Take a link back in the Share dialog; it stops at once. A link
+shows the title its version was saved under, not a later one. A link to a
+version that is no longer kept (only the newest 30 are) opens nothing, is not
+listed and takes none of the 20 places.
+
+**Where a link starts.** `gateway.public_url`, else the address of a live
+tunnel, else this machine (`artifacts::share::reach`). In the last case the
+dialog says the link opens on this computer only and offers the file.
+
+**The owner's own address.** `GET /a/o/<id>` opens a view in a browser with no
+link made. It answers this machine only. It refuses a peer that is not
+loopback, a request with `X-Forwarded-For`, `X-Real-IP` or `Forwarded`, and a
+request whose `Host` is not this machine's own name (a page on another site
+can point a name of its own at this machine). Not every tunnel marks what it
+passes on, so the address answers nobody while this Borg can be reached from
+outside (`gateway.public_url` is set or a tunnel is up): make a share link
+then. The TUI shows this address under a view the agent built, unless
+`gateway.public_url` is set.
+
+**Checks before a view leaves** (`artifacts/checks.rs`). The Share dialog
+shows them as a warning; the owner decides. Rules always run: the redactor's
+detectors over the content, and for a page the sites it loads from and the
+ones the policy will block, every one of them however many the page names. With
+a decision model set, three yes/no questions
+are added (credentials, personal data, confidential business data). The model
+is sent the title and, for a view, the shape of the data (column names, types
+and three sample values of a column a question is about) or, for a page, the
+first 2,000 characters of its text. Nothing leaves while the checks run, and
+the dialog says so when they could not run. The checks warn. The policy is
+what holds.
+
+**Hosted.** A hosted Borg serves neither route and refuses the link RPCs:
+who may open what there is the front's question. The apps show no link and no
+switch for one (`ShareReach.links_offered`). Saving as a file works, with the
+same checks before it.
+
+### Known limits of a shared page
+
+- A page behind a link has what a page in the apps has, and the same gaps
+  ("Known limits" above). A page that can name a host for a name lookup can
+  pass a few characters that way.
+- The base address above keeps the link's address from the page in Chrome
+  (tested 2026-12-27). It rests on how the browser gives a frame its base
+  address. A browser that does it another way would let a page read the link
+  it was opened by, and with a site allowed in `artifacts.page_allowed_hosts`
+  send it there. A link can be taken back, shows one version unless it was
+  made to follow, and runs out.
+- The count of 60 openings a minute is held against the address a proxy
+  names. A tunnel that passes raw connections names none, so all its
+  visitors share one count.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `artifacts.sharing_enabled` | on | Off: no link can be made, and every link made before stops opening until it is on again |
+| `artifacts.share_default_expiry_days` | 7 | Days a new link lasts; `0` is until it is taken back |

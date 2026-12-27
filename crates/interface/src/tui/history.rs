@@ -1356,6 +1356,42 @@ fn collapsed_preview_take(body_lines: &[Line<'_>], content_width: usize) -> (usi
     (n, used)
 }
 
+/// The view a tool's answer is the record of, if it is one.
+fn saved_view(output: &str) -> Option<serde_json::Value> {
+    let mut reply = serde_json::from_str::<serde_json::Value>(output).ok()?;
+    let artifact = reply.get_mut("artifact")?.take();
+    artifact.is_object().then_some(artifact)
+}
+
+/// The id of a saved view, when it is fit to stand in an address a person
+/// may open: the letters and digits the store gives an id, never other text
+/// a tool result could carry.
+fn address_id(artifact: &serde_json::Value) -> Option<&str> {
+    let id = artifact.get("id")?.as_str()?;
+    let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain.then_some(id)
+}
+
+/// Where a browser on this machine opens a view, set once the settings are
+/// read. `None`: nowhere, and a saved view shows no address.
+static VIEW_LINK_BASE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Sets where a saved view's address starts, from the settings of the moment.
+pub(crate) fn show_view_links(config: &cortex::config::Config) {
+    let base = cortex::artifacts::share::owner_base(config);
+    match VIEW_LINK_BASE.write() {
+        Ok(mut held) => *held = base,
+        Err(poisoned) => *poisoned.into_inner() = base,
+    }
+}
+
+fn view_link_base() -> Option<String> {
+    match VIEW_LINK_BASE.read() {
+        Ok(held) => held.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
 /// Render a successful tool result.
 ///
 /// Contextual: `run_shell` uses a compact two-line layout (separate
@@ -1363,17 +1399,6 @@ fn collapsed_preview_take(body_lines: &[Line<'_>], content_width: usize) -> (usi
 /// when empty, capped preview per stream), falling through to the generic
 /// body path if the envelope can't be parsed. `apply_patch` renders the raw
 /// patch as a colored diff instead of the plain success-text output.
-/// Whether a tool's answer is the record of a view it saved.
-fn is_saved_view(output: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(output)
-        .ok()
-        .is_some_and(|reply| {
-            reply
-                .get("artifact")
-                .is_some_and(serde_json::Value::is_object)
-        })
-}
-
 fn render_tool_result_ok(
     output: &str,
     display_label: &str,
@@ -1393,9 +1418,22 @@ fn render_tool_result_ok(
     }
 
     // A saved view answers with a record the apps read to draw their card.
-    // The row above names the view; the record adds nothing in a terminal.
-    if tool_name == "artifact" && is_saved_view(output) {
-        return vec![tool_status_line(false, display_label, duration_ms)];
+    // The row above names the view; the record adds nothing in a terminal
+    // but where a browser on this machine opens it.
+    if tool_name == "artifact" {
+        if let Some(view) = saved_view(output) {
+            let mut lines = vec![tool_status_line(false, display_label, duration_ms)];
+            if let (Some(base), Some(id)) = (view_link_base(), address_id(&view)) {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(
+                        cortex::artifacts::share::owner_link(&base, id),
+                        theme::dim(),
+                    ),
+                ]));
+            }
+            return lines;
+        }
     }
 
     let rendered_body = if tool_name == "apply_patch" {

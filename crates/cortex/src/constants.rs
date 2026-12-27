@@ -36,6 +36,10 @@ pub const TOOL_OUTPUT_MAX_TOKENS: usize = 10_000;
 /// Default for `decision.timeout_ms`.
 pub const DECISION_TIMEOUT_MS: u64 = 3_000;
 
+/// How many days a new share link to a view lasts. Default for
+/// `artifacts.share_default_expiry_days`.
+pub const SHARE_DEFAULT_EXPIRY_DAYS: u32 = 7;
+
 /// Token budget for skill metadata + instruction context in the system
 /// prompt. Default cap for `SkillsConfig::max_context_tokens`; also the
 /// threshold asserted by the built-in skills metadata test.

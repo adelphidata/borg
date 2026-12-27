@@ -186,11 +186,22 @@ pub const HOSTED_ALLOWED: &[&str] = &[
     "borg.artifacts.v1.Artifacts/GetArtifactContent",
     "borg.artifacts.v1.Artifacts/DeleteArtifact",
     "borg.artifacts.v1.Artifacts/GetDecisionCatalog",
+    // Says that a hosted Borg makes no links, so the apps offer none.
+    "borg.artifacts.v1.Artifacts/GetShareReach",
+    "borg.artifacts.v1.Artifacts/ExportArtifact",
+    // A file leaves a hosted Borg too, and the owner is warned before it
+    // does.
+    "borg.artifacts.v1.Artifacts/CheckShare",
 ];
 
 /// Methods the browser surface carries that a hosted Borg refuses. Listed so
 /// that every method is a decision, not an omission.
 pub const HOSTED_REFUSED: &[&str] = &[
+    // A hosted Borg serves no share links: who may open what is its
+    // front's question.
+    "borg.artifacts.v1.Artifacts/CreateShare",
+    "borg.artifacts.v1.Artifacts/ListShares",
+    "borg.artifacts.v1.Artifacts/RevokeShare",
     "borg.admin.v1.Admin/Shutdown",
     "borg.admin.v1.Admin/InstallSkillTool",
     "borg.admin.v1.Admin/PutMcpServer",

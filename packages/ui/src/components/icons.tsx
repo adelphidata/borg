@@ -33,6 +33,7 @@ import {
   Square,
   SquarePen,
   Sun,
+  Share2,
   Trash2,
   Users,
   Video,
@@ -126,6 +127,7 @@ export const SparklesIcon = lucide(Sparkles, 16);
 export const SpeakerIcon = lucide(Volume2, 15);
 export const InfoIcon = lucide(Info, 13);
 export const StopIcon = lucide(Square, 13, 2);
+export const ShareIcon = lucide(Share2, 13);
 
 export function SendIcon({ size, ...props }: IconProps) {
   return (

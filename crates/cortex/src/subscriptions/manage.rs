@@ -66,7 +66,8 @@ pub fn set_tunnel_url(url: Option<String>) {
     *TUNNEL_URL.write().unwrap_or_else(PoisonError::into_inner) = url;
 }
 
-fn tunnel_url() -> Option<String> {
+/// The running tunnel's public base URL, when one runs.
+pub fn tunnel_url() -> Option<String> {
     TUNNEL_URL
         .read()
         .unwrap_or_else(PoisonError::into_inner)

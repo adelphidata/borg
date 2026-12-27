@@ -13,6 +13,13 @@ pub struct ArtifactsConfig {
     /// Hosts a page may load from and send to, over https. Empty (the
     /// default): a page has no network. See `artifacts::page::policy`.
     pub page_allowed_hosts: Vec<String>,
+    /// Whether the owner may make a link that opens a view for someone with
+    /// no account. Off: no link is made, and the links that exist open
+    /// nothing until it is on again.
+    pub sharing_enabled: bool,
+    /// How many days a new link lasts unless the owner picks otherwise.
+    /// 0: a new link lasts until it is taken back.
+    pub share_default_expiry_days: u32,
 }
 
 impl Default for ArtifactsConfig {
@@ -20,6 +27,8 @@ impl Default for ArtifactsConfig {
         Self {
             enabled: true,
             page_allowed_hosts: Vec::new(),
+            sharing_enabled: true,
+            share_default_expiry_days: crate::constants::SHARE_DEFAULT_EXPIRY_DAYS,
         }
     }
 }

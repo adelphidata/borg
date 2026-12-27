@@ -105,6 +105,28 @@ fn allows(hosts: &[String], host: &str) -> bool {
 /// With no host allowed the page has no network at all: it runs its own
 /// inline code and shows what it carries in itself.
 pub fn policy(hosts: &[String]) -> String {
+    policy_with_base(hosts, "'none'")
+}
+
+/// The base address of a file that holds a page's frame outside the apps.
+///
+/// A frame with no address of its own takes the base address of the
+/// document around it, and a page can read that. Behind a share link the
+/// address is the link, which is the whole credential. So the file gives
+/// itself this base, the frame's own name for itself, and the page reads
+/// that and no more. A base set inside the frame would not do: the page
+/// could take it away.
+pub const HOLDER_BASE: &str = "about:srcdoc";
+
+/// The policy of a file that holds a page's frame outside the apps: the
+/// page's policy, which the frame is also held to, with [`HOLDER_BASE`] let
+/// through as the file's base address. The frame keeps [`policy`] as well,
+/// so the page itself still sets no base.
+pub fn holder_policy(hosts: &[String]) -> String {
+    policy_with_base(hosts, "about:")
+}
+
+fn policy_with_base(hosts: &[String], base: &str) -> String {
     let allowed: String = hosts
         .iter()
         .filter(|host| is_host(host))
@@ -125,7 +147,7 @@ pub fn policy(hosts: &[String]) -> String {
          connect-src{connect}; \
          worker-src blob:; \
          form-action 'none'; \
-         base-uri 'none'; \
+         base-uri {base}; \
          webrtc 'block'"
     )
 }
@@ -227,17 +249,29 @@ static LOADS: LazyLock<Regex> = LazyLock::new(|| {
 /// once and in the order they appear. A page that names one will not work as
 /// its writer meant, so the writer is told.
 pub fn blocked_loads(html: &str, hosts: &[String]) -> Vec<String> {
-    let mut blocked: Vec<String> = Vec::new();
+    let (_, mut blocked) = loads(html, hosts);
+    blocked.truncate(NAMED_HOSTS);
+    blocked
+}
+
+/// Every host a page names in what it loads, each once and in the order it
+/// appears, in two lists: the hosts `hosts` lets the page reach, and the
+/// hosts the policy stops. Neither list is cut short, so no host a page
+/// reaches can hide behind others it names first.
+pub fn loads(html: &str, hosts: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut reached, mut blocked): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for found in LOADS.captures_iter(html) {
         let host = found[1].to_ascii_lowercase();
-        if !allows(hosts, &host) && !blocked.contains(&host) {
-            blocked.push(host);
-            if blocked.len() == NAMED_HOSTS {
-                break;
-            }
+        let into = if allows(hosts, &host) {
+            &mut reached
+        } else {
+            &mut blocked
+        };
+        if !into.contains(&host) {
+            into.push(host);
         }
     }
-    blocked
+    (reached, blocked)
 }
 
 #[cfg(test)]

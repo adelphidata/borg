@@ -445,6 +445,8 @@ define_settings! {
         // ── Per-session goals (/goal) ──
         "goals.enabled" => goals.enabled, parsed(bool);
         "artifacts.enabled" => artifacts.enabled, parsed(bool);
+        "artifacts.sharing_enabled" => artifacts.sharing_enabled, parsed(bool);
+        "artifacts.share_default_expiry_days" => artifacts.share_default_expiry_days, range(u32, 0_u32, 365);
         "decision.model" => decision.model, string;
         "decision.base_url" => decision.base_url, string;
         // The ceiling is under the time the HTTP client gives any call.
@@ -1139,6 +1141,8 @@ define_settings! {
         // — Generated UI — views Borg makes and shows beside the conversation.
         "artifacts.enabled" => "Let Borg build views", Bool, "Generated UI";
         "artifacts.page_allowed_hosts" => "Sites a page may use", Text, "Generated UI";
+        "artifacts.sharing_enabled" => "Let me share views by link", Bool, "Generated UI";
+        "artifacts.share_default_expiry_days" => "Days a new link lasts (0: no end)", Uint, "Generated UI";
 
         // — Decision model — plans the layout of a view. Off: fixed rules do.
         "decision.provider" => "Decision model", Select, "Decision model";

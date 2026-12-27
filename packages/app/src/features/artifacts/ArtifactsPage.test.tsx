@@ -141,6 +141,25 @@ describe("ArtifactDetailPage", () => {
     expect(screen.getByTestId("path").textContent).toBe("/c/agent-1");
   });
 
+  it("shares the version the address names", async () => {
+    const { daemon } = mount("/views/viewaaaa?v=1", {
+      GetShareReach: { enabled: true, public: true, canExport: false, defaultExpiryDays: 7 },
+      CheckShare: { findings: [] },
+      ListShares: { shares: [] },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "View actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Share" }));
+    expect(await screen.findByRole("dialog", { name: "Share Draft" })).toBeTruthy();
+    await waitFor(() =>
+      expect(daemon.calls.find((c) => c.method === "CheckShare")?.request).toEqual({
+        id: "viewaaaa",
+        version: 1,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("deletes the view and returns to the list", async () => {
     const { daemon } = mount("/views/viewaaaa");
     fireEvent.click(await screen.findByRole("button", { name: "View actions" }));

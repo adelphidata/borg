@@ -2559,6 +2559,36 @@ mod tests {
     }
 
     #[test]
+    fn sharing_can_be_turned_off_and_a_new_link_lasts_as_long_as_it_is_set() {
+        let mut config = Config::default();
+        // What a Borg does when it was never told.
+        assert!(config.artifacts.sharing_enabled);
+        assert_eq!(config.artifacts.share_default_expiry_days, 7);
+
+        config
+            .apply_setting("artifacts.sharing_enabled", "false")
+            .unwrap();
+        assert!(!config.artifacts.sharing_enabled);
+
+        // 0 is a link with no end, and a year is the longest a link lasts.
+        for (days, kept) in [("0", 0), ("365", 365), ("30", 30)] {
+            config
+                .apply_setting("artifacts.share_default_expiry_days", days)
+                .unwrap();
+            assert_eq!(config.artifacts.share_default_expiry_days, kept);
+        }
+        for refused in ["366", "-1", "a week"] {
+            assert!(
+                config
+                    .apply_setting("artifacts.share_default_expiry_days", refused)
+                    .is_err(),
+                "{refused}"
+            );
+            assert_eq!(config.artifacts.share_default_expiry_days, 30);
+        }
+    }
+
+    #[test]
     fn dynamic_skill_entry_setting() {
         let mut config = Config::default();
         config

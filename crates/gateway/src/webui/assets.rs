@@ -19,6 +19,21 @@ use std::sync::Arc;
 struct WebAssets;
 
 const INDEX: &str = "index.html";
+/// The viewer build (`apps/web/vite.viewer.config.ts`): what draws an
+/// artifact outside the apps.
+const VIEWER_SCRIPT: &str = "viewer/viewer.js";
+const VIEWER_STYLE: &str = "viewer/viewer.css";
+
+/// The viewer's script and style sheet, or `None` when this binary was
+/// built without the web build.
+pub fn viewer() -> Option<(String, String)> {
+    let text = |path: &str| {
+        let file = WebAssets::get(path)?;
+        String::from_utf8(file.data.into_owned()).ok()
+    };
+    Some((text(VIEWER_SCRIPT)?, text(VIEWER_STYLE)?))
+}
+
 /// Vite emits content-hashed build output here; everything else is a route.
 const ASSET_DIR: &str = "assets/";
 

@@ -4,6 +4,9 @@
 //! A row here is the record; the content of a version is a file under the
 //! data dir ([`crate::artifacts::store`]). A version is written once and
 //! never changed, so going back to an earlier one is always possible.
+//!
+//! `artifact_shares` holds the links by which someone with no account opens
+//! one. A link's token is never stored: the row keeps its hash.
 
 use anyhow::{Context, Result};
 use libsql::params;
@@ -33,6 +36,62 @@ pub struct ArtifactVersionRow {
     pub title: String,
     pub bytes: i64,
     pub created_at: i64,
+}
+
+/// One row of `artifact_shares`: a link that opens one artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactShareRow {
+    pub id: String,
+    pub artifact_id: String,
+    /// The version the link shows. `None` shows the newest, whatever the
+    /// artifact becomes.
+    pub version: Option<i64>,
+    /// What a password is checked against. `None`: the link asks for none.
+    pub password_hash: Option<String>,
+    /// Whether whoever opens the link may ask for another layout.
+    pub allow_requests: bool,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+    pub last_opened_at: Option<i64>,
+    pub open_count: i64,
+}
+
+impl ArtifactShareRow {
+    /// Whether the link still opens at `now`: not taken back, not run out.
+    pub fn is_live(&self, now: i64) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|at| now < at)
+    }
+}
+
+/// What a new share link is made with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewArtifactShare<'a> {
+    pub id: &'a str,
+    pub artifact_id: &'a str,
+    pub token_hash: &'a str,
+    pub version: Option<i64>,
+    pub password_hash: Option<&'a str>,
+    pub allow_requests: bool,
+    pub expires_at: Option<i64>,
+}
+
+const SHARE_COLUMNS: &str = "id, artifact_id, version, password_hash, allow_requests, expires_at, \
+     revoked_at, created_at, last_opened_at, open_count";
+
+fn share_row(row: &libsql::Row) -> Result<ArtifactShareRow> {
+    Ok(ArtifactShareRow {
+        id: row.get(0)?,
+        artifact_id: row.get(1)?,
+        version: row.get(2)?,
+        password_hash: row.get(3)?,
+        allow_requests: row.get::<i64>(4)? != 0,
+        expires_at: row.get(5)?,
+        revoked_at: row.get(6)?,
+        created_at: row.get(7)?,
+        last_opened_at: row.get(8)?,
+        open_count: row.get(9)?,
+    })
 }
 
 const ARTIFACT_COLUMNS: &str =
@@ -237,6 +296,107 @@ impl Database {
         }
         .await;
         self.finish_immediate_tx(result, "delete artifact").await
+    }
+
+    /// Record a share link, made at `now`.
+    pub async fn insert_artifact_share(
+        &self,
+        new: &NewArtifactShare<'_>,
+        now: i64,
+    ) -> Result<ArtifactShareRow> {
+        self.conn
+            .execute(
+                "INSERT INTO artifact_shares
+                     (id, artifact_id, token_hash, version, password_hash, allow_requests,
+                      expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params!(
+                    new.id,
+                    new.artifact_id,
+                    new.token_hash,
+                    new.version,
+                    new.password_hash,
+                    i64::from(new.allow_requests),
+                    new.expires_at,
+                    now
+                ),
+            )
+            .await
+            .context("insert artifact share")?;
+        Ok(ArtifactShareRow {
+            id: new.id.to_owned(),
+            artifact_id: new.artifact_id.to_owned(),
+            version: new.version,
+            password_hash: new.password_hash.map(str::to_owned),
+            allow_requests: new.allow_requests,
+            expires_at: new.expires_at,
+            revoked_at: None,
+            created_at: now,
+            last_opened_at: None,
+            open_count: 0,
+        })
+    }
+
+    /// The share link whose token hashes to `token_hash`, live or not.
+    pub async fn artifact_share_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ArtifactShareRow>> {
+        let mut rows = self
+            .conn
+            .query(
+                &format!("SELECT {SHARE_COLUMNS} FROM artifact_shares WHERE token_hash = ?1"),
+                params!(token_hash),
+            )
+            .await?;
+        rows.next().await?.as_ref().map(share_row).transpose()
+    }
+
+    /// The share links of one artifact, the newest first, live or not.
+    pub async fn list_artifact_shares(&self, artifact_id: &str) -> Result<Vec<ArtifactShareRow>> {
+        let mut rows = self
+            .conn
+            .query(
+                &format!(
+                    "SELECT {SHARE_COLUMNS} FROM artifact_shares
+                     WHERE artifact_id = ?1 ORDER BY created_at DESC, rowid DESC"
+                ),
+                params!(artifact_id),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            out.push(share_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Count one opening of a share link, at `now`.
+    pub async fn note_artifact_share_opened(&self, id: &str, now: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE artifact_shares
+                 SET open_count = open_count + 1, last_opened_at = ?2 WHERE id = ?1",
+                params!(id, now),
+            )
+            .await
+            .context("count artifact share opening")?;
+        Ok(())
+    }
+
+    /// Take a share link back, at `now`. Returns whether there was a link
+    /// that still stood: a link is taken back once, and the time stays.
+    pub async fn revoke_artifact_share(&self, id: &str, now: i64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE artifact_shares SET revoked_at = ?2
+                 WHERE id = ?1 AND revoked_at IS NULL",
+                params!(id, now),
+            )
+            .await
+            .context("revoke artifact share")?;
+        Ok(n > 0)
     }
 }
 
