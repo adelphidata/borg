@@ -147,8 +147,24 @@ is used before the other two and goes to whichever provider is set, so a
 change of `decision.provider` clears it; the keys the apps save are filed by
 provider and stay.
 
-The thresholds were set by hand against the rules. They have not been tuned
-against a real decision model yet.
+- **A number that only names a thing is never asked about** (a column whose
+  name has the word `id`, `key`, `code`, `zip`, `postcode` or `phone`). Asked
+  "how many orders", a model takes the order number for the number of
+  orders; the rule counts the rows.
+
+The thresholds sit between the answers a real decision model gave to
+requests that name a thing and to requests that do not. The requests, and
+the content the checks before a share were tried on, are in
+`crates/cortex/tests/live_decision.rs`. Run it before a threshold or the
+wording of a question is changed:
+
+```sh
+BORG_ALLOW_LIVE_TESTS=1 cargo test -p cortex --features live-llm \
+    --test live_decision -- --nocapture
+```
+
+It needs a key in `TYPESAFE_API_KEY` and is skipped without one. A layout
+costs about 1,600 input tokens for a table of seven columns.
 
 ## Pages
 

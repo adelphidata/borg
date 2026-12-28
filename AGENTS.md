@@ -54,7 +54,7 @@ cargo test --workspace --lib --bins 2>&1 | tee /tmp/borg-test.log
 
 **Autofixing lints.** Prefer `cargo fixit` over `cargo clippy --fix` — it's a drop-in replacement and dramatically faster (up to ~120x on large workspaces). Install with `cargo install cargo-fixit`; it's a local convenience, not wired into CI or the `justfile`. The maintainer is a contributor to it, so bug reports and rough edges are worth surfacing rather than working around.
 
-**Live-LLM/live-MCP lanes (real network) are opt-in** — see `crates/cortex/tests/live_network_integration.rs` and `crates/mcp/tests/live_mcp.rs`. Default `cargo test` stays hermetic.
+**Live-LLM/live-MCP lanes (real network) are opt-in** — see `crates/cortex/tests/live_network_integration.rs`, `crates/cortex/tests/live_decision.rs` and `crates/mcp/tests/live_mcp.rs`. Default `cargo test` stays hermetic.
 
 ### Web surfaces
 

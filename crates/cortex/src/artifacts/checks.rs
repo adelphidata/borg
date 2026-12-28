@@ -20,8 +20,11 @@ use super::{page, planner, Kind};
 use crate::decision::{DecisionBackend, Judgments, Question};
 use crate::security::secrets::contains_secrets;
 
-/// How likely a judgment must be to be shown as a warning.
-const WORTH_A_WARNING: f64 = 0.6;
+/// How likely a judgment must be to be shown as a warning. A real model
+/// answered under 0.1 for content with nothing to warn of and 0.63 for a
+/// password written out in a page (`tests/live_decision.rs`); a warning
+/// missed costs more than one too many.
+const WORTH_A_WARNING: f64 = 0.4;
 /// How much of a page's text a decision model is shown.
 const PAGE_TEXT_CHARS: usize = 2_000;
 
@@ -367,8 +370,8 @@ mod tests {
     async fn a_judgment_is_a_warning_only_when_it_is_likely_enough() {
         let model = Recorded::new(&[
             ("personal", 0.9),
-            ("confidential", 0.6),
-            ("credentials", 0.59),
+            ("confidential", 0.4),
+            ("credentials", 0.39),
         ]);
         let (found, judgments) = judged(&model, Kind::View, "Staff", &people()).await;
         assert_eq!(kinds(&found), ["personal", "confidential"]);

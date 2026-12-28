@@ -23,9 +23,11 @@ use crate::decision::{Answer, DecisionBackend, Judgments, Question};
 use crate::security::secrets::redact_secrets;
 
 // ── thresholds ──────────────────────────────────────────────────────────────
-// Every number that decides a layout is here. They were set by hand against
-// the rules' own guesses; tune them against real answers before trusting a
-// decision model with more than it has now.
+// Every number that decides a layout is here. They sit between the answers
+// a real decision model gave to requests that name a thing (relevance and
+// split near 1, a choice sure above 0.8) and to requests that do not
+// (relevance under 0.15, split under 0.3, a choice sure under 0.5). The
+// requests are in `tests/live_decision.rs`; run it before one is moved.
 
 /// A number column this relevant gets a headline number.
 const RELEVANT: f64 = 0.5;
@@ -34,9 +36,9 @@ const BARELY_RELEVANT: f64 = 0.2;
 /// A column this likely to be a split the request wants gets a chart.
 const SPLIT: f64 = 0.5;
 /// How sure a choice of aggregation must be to replace the rule's.
-const SURE_OF_AGG: f64 = 0.3;
+const SURE_OF_AGG: f64 = 0.5;
 /// How sure the model must be that the request names a kind of chart.
-const SURE_OF_CHART: f64 = 0.5;
+const SURE_OF_CHART: f64 = 0.7;
 
 const MAX_STATS: usize = 4;
 const MAX_CATEGORY_CHARTS: usize = 2;
@@ -263,6 +265,16 @@ const KEY_WORDS: &[&str] = &[
     "longitude",
     "phone",
 ];
+/// Numbers that only name a thing. No request makes one a number to add up
+/// or to average, so a decision model is not asked about it: asked "how many
+/// orders", a model takes the order number for the number of orders.
+const NAME_WORDS: &[&str] = &["id", "key", "code", "zip", "postcode", "phone"];
+
+/// Whether a number column only names a thing.
+fn is_name(profile: &Profile) -> bool {
+    profile.kind == ColumnType::Number && has_word(profile, NAME_WORDS)
+}
+
 /// Numbers that are a figure per row. A group's value is their average.
 const RATE_WORDS: &[&str] = &[
     "rate",
@@ -324,7 +336,7 @@ fn by_rule(profile: &Profile) -> Signal {
 /// Whether a question is asked about the column. A column nobody asks about
 /// (a list of names, a column of one value) is in the state by its name only.
 fn is_asked_about(profile: &Profile) -> bool {
-    profile.kind == ColumnType::Number || is_dimension(profile)
+    (profile.kind == ColumnType::Number && !is_name(profile)) || is_dimension(profile)
 }
 
 /// Whether a column can be the groups of a chart at all, whatever its odds.
@@ -400,6 +412,7 @@ fn questions(
     for (i, profile) in profiles.iter().enumerate() {
         let column = format!("column `{}` of table `{}`", profile.id, profile.dataset);
         match profile.kind {
+            ColumnType::Number if is_name(profile) => {}
             ColumnType::Number => {
                 asked.insert(
                     format!("relevance.{i}"),
@@ -501,6 +514,10 @@ fn judged(profiles: &[Profile], rules: &Signals, judgments: &Judgments) -> Signa
     let answers = &judgments.answers;
     let mut columns = rules.columns.clone();
     for (i, signal) in columns.iter_mut().enumerate() {
+        // Nothing was asked about a name, so nothing said about one counts.
+        if is_name(&profiles[i]) {
+            continue;
+        }
         if let Some(share) = answers
             .get(&format!("relevance.{i}"))
             .and_then(Answer::share)
@@ -984,6 +1001,40 @@ mod tests {
         }
     }
 
+    /// Seen with a real model: "how many orders each region has" made it
+    /// call the order number the main number of the view, to add up.
+    #[tokio::test]
+    async fn a_number_that_names_a_thing_is_never_added_up_whatever_the_model_says() {
+        let model = Recorded::new(
+            "ids-by-region",
+            &[
+                ("relevance order_id", main_number()),
+                ("agg order_id", chosen("sum", 0.8)),
+                ("split region", Answer::Noul { yes: 0.99 }),
+            ],
+        );
+        let plan = plan(
+            "add up the order ids for each region",
+            sales(),
+            Decision::On(&model),
+        )
+        .await;
+        assert_eq!(plan.source, Source::Judged);
+        assert_eq!(
+            drawn(&plan.spec),
+            [
+                "stat Count = count()",
+                "donut Count by Region = count() by region",
+                "table sales",
+            ]
+        );
+        // Nothing is asked about it either: its examples stay on the machine.
+        let sent = model.sent.lock().unwrap();
+        let column = &sent[0]["tables"]["sales"]["columns"]["order_id"];
+        assert_eq!(column["type"], "number");
+        assert!(column.get("examples").is_none(), "{column}");
+    }
+
     #[tokio::test]
     async fn the_request_decides_which_numbers_and_which_split() {
         let model = Recorded::new(
@@ -1114,10 +1165,7 @@ mod tests {
         let columns = &state["tables"]["sales"]["columns"];
         // A few values of a column a question is about, as a person would
         // write them.
-        assert_eq!(
-            columns["order_id"]["examples"],
-            json!(["1000", "1001", "1002"])
-        );
+        assert_eq!(columns["revenue"]["examples"], json!(["100", "107", "114"]));
         assert_eq!(
             columns["region"]["examples"],
             json!(["East", "West", "North"])
@@ -1128,6 +1176,8 @@ mod tests {
         assert_eq!(columns["customer"]["label"], json!("Customer"));
         assert_eq!(columns["customer"]["distinct_values"], json!(42));
         assert!(columns["customer"].get("examples").is_none());
+        // The same for a number that only names a row.
+        assert!(columns["order_id"].get("examples").is_none());
         assert!(!state.to_string().contains("Customer 1"), "{state}");
     }
 
