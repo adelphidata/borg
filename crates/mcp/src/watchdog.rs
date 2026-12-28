@@ -21,6 +21,10 @@
 //!   - on `SIGTERM`/`SIGINT` to itself (a clean teardown request from the
 //!     parent) tears the server group down the same way.
 //!
+//! Both teardowns first give the server a short time to exit by itself. Its
+//! stdin is at EOF by then, which is how MCP tells a stdio server to stop, and
+//! many servers run their cleanup only on that path.
+//!
 //! Windows has no equally cheap primitive here, so [`dispatch`] is a no-op and
 //! [`wrapped_command`] returns `None`; the stdio transport then falls back to a
 //! direct spawn plus `kill_on_drop` (unchanged pre-watchdog behavior).
@@ -231,6 +235,9 @@ mod unix {
             }
             std::thread::sleep(poll);
         };
+        if requested {
+            wait_for_eof_exit(pgid);
+        }
         reap_group(pgid);
         // Only now is the leader reaped, which frees its pid and so the pgid.
         match child.wait() {
@@ -240,6 +247,19 @@ mod unix {
                 eprintln!("borg mcp watchdog: reaping server {pgid} failed: {e}");
                 0
             }
+        }
+    }
+
+    /// Give the server up to 300ms to exit because its stdin closed, before
+    /// any signal. Returns early once it has, or if its state is unreadable.
+    fn wait_for_eof_exit(pid: i32) {
+        const EOF_GRACE_POLLS: u32 = 15;
+        const EOF_GRACE_POLL: Duration = Duration::from_millis(20);
+        for _ in 0..EOF_GRACE_POLLS {
+            if !matches!(leader_exited(pid), Ok(false)) {
+                return;
+            }
+            std::thread::sleep(EOF_GRACE_POLL);
         }
     }
 
@@ -372,6 +392,26 @@ mod unix {
             let real_parent = unsafe { libc::getppid() };
             let code = run(real_parent, "false".to_string(), vec![]);
             assert_eq!(code, 1);
+        }
+
+        /// Spec: a server told to stop gets to run the cleanup it does on
+        /// stdin EOF. This one dies on SIGTERM without cleanup, as a server
+        /// with no signal handler does, so the marker proves EOF came first.
+        #[test]
+        fn a_requested_stop_lets_the_server_clean_up_on_stdin_eof() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let marker = dir.path().join("cleaned");
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "cat >/dev/null; echo done > \"$1\"", "sh"])
+                .arg(&marker)
+                .stdin(std::process::Stdio::piped())
+                .process_group(0);
+            let mut child = command.spawn().expect("spawn sh");
+            drop(child.stdin.take());
+
+            assert_eq!(supervise(child, || true), 0);
+            assert!(marker.exists(), "SIGTERM came before the EOF cleanup");
         }
 
         fn pid_exists(pid: i32) -> bool {

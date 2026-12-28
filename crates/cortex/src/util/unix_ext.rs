@@ -56,6 +56,20 @@ pub fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Options for an append-only file that holds private text (logs, prompt
+/// history): created owner-only on Unix, whatever the umask is. The mode of a
+/// file that already exists is left alone.
+pub fn private_append_options() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
 /// Write `contents` to `path` at owner-only permissions, replacing whatever is
 /// there — but refusing to write *through* a symlink.
 ///
@@ -141,6 +155,21 @@ mod tests {
             out.ends_with("/some-borg-test-dir"),
             "tail must be preserved: {out}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_append_creates_owner_only_and_keeps_an_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fresh = dir.path().join("fresh.jsonl");
+        drop(private_append_options().open(&fresh).expect("create"));
+        assert_eq!(mode(&fresh), 0o600);
+
+        set_unix_mode(&fresh, 0o640).expect("chmod");
+        drop(private_append_options().open(&fresh).expect("reopen"));
+        assert_eq!(mode(&fresh), 0o640);
     }
 
     #[cfg(unix)]

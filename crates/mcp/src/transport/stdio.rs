@@ -38,6 +38,9 @@ use tokio::task::JoinHandle;
 /// broken peer and the transport is torn down rather than buffered unbounded.
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// How much of an over-cap stderr line reaches the sink.
+const STDERR_CUT_LINE_BYTES: usize = 1024;
+
 /// Configuration for spawning a stdio MCP server.
 #[derive(Debug, Clone)]
 pub struct StdioConfig {
@@ -251,8 +254,9 @@ pub async fn spawn(config: StdioConfig, stderr: StderrSink) -> Result<StdioTrans
 
     // Pump stderr on a background task into the sink. Aborted on drop. Bounded
     // by the same per-line cap: a giant unterminated stderr line is the same
-    // OOM vector as stdout, and stderr only feeds the log sink so we simply
-    // stop pumping (rather than tearing down the transport) once tripped.
+    // OOM vector as stdout. The sink gets the start of such a line and the rest
+    // is skipped. The pump must not stop there: it owns the pipe's only read
+    // end, so stopping would break the server's next write to stderr.
     let server_name = config.server_name.clone();
     let stderr_pump = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr_stream);
@@ -267,6 +271,23 @@ pub async fn spawn(config: StdioConfig, stderr: StderrSink) -> Result<StdioTrans
                     buf.clear();
                 }
                 Ok(false) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    top_up_line_head(&mut reader, &mut buf, STDERR_CUT_LINE_BYTES).await;
+                    buf.truncate(STDERR_CUT_LINE_BYTES);
+                    stderr(
+                        &server_name,
+                        &format!("{}… [line cut]", String::from_utf8_lossy(&buf)),
+                    );
+                    buf = Vec::new();
+                    match skip_past_newline(&mut reader).await {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            tracing::warn!(server = %server_name, error = %e, "mcp stderr read failed");
+                            break;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(server = %server_name, error = %e, "mcp stderr read failed");
                     break;
@@ -338,6 +359,23 @@ async fn read_capped_line<R: AsyncBufRead + Unpin>(
                 reader.consume(n);
             }
         }
+    }
+}
+
+/// After [`read_capped_line`] refused a line, extend `head` to `want` bytes of
+/// that line. The chunk that tripped the cap is still buffered in `reader`, so
+/// this does not wait on the pipe, and it consumes nothing.
+async fn top_up_line_head<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    head: &mut Vec<u8>,
+    want: usize,
+) {
+    if head.len() >= want {
+        return;
+    }
+    if let Ok(chunk) = reader.fill_buf().await {
+        let line = chunk.split(|&b| b == b'\n').next().unwrap_or_default();
+        head.extend_from_slice(&line[..line.len().min(want - head.len())]);
     }
 }
 
@@ -529,14 +567,7 @@ impl Transport for StdioTransport {
                     // skipped on the next read. One big line does not take the
                     // server's tools away; its first bytes say whose it was.
                     let mut head = std::mem::take(&mut self.line_buf);
-                    if head.len() < FRAME_HEAD_BYTES {
-                        // The bytes that tripped the cap are still buffered,
-                        // so this returns without waiting on the pipe.
-                        if let Ok(rest) = self.reader.fill_buf().await {
-                            let take = rest.len().min(FRAME_HEAD_BYTES - head.len());
-                            head.extend_from_slice(&rest[..take]);
-                        }
-                    }
+                    top_up_line_head(&mut self.reader, &mut head, FRAME_HEAD_BYTES).await;
                     self.discarding = true;
                     return Err(McpError::ResponseTooLarge {
                         server: self.server_name.clone(),
@@ -573,9 +604,6 @@ impl Transport for StdioTransport {
             let mut guard = self.stdin.lock().await;
             drop(guard.take());
         }
-        if let Some(handle) = self.stderr_pump.take() {
-            handle.abort();
-        }
         // Ask the watchdog to reap the real server group (catchable SIGTERM);
         // the `child.wait()` below then reaps the watchdog process itself.
         #[cfg(unix)]
@@ -586,13 +614,13 @@ impl Transport for StdioTransport {
             // Grace before we SIGKILL `child`. For a direct spawn `child` is the
             // server, and 250ms after EOF is plenty for a well-behaved server.
             // For a watchdogged spawn `child` is the WATCHDOG, which itself
-            // needs time to notice our SIGTERM (≤100ms poll), SIGTERM the
-            // server group, wait out its own ~300ms grace, then SIGKILL — so a
-            // 250ms window here would SIGKILL the watchdog mid-reap and strand
-            // the very server it exists to clean up. Give it comfortably more
-            // than that whole budget.
+            // needs time to notice our SIGTERM (≤100ms poll), let the server
+            // exit on EOF (~300ms), SIGTERM the server group, wait out its own
+            // ~300ms grace, then SIGKILL — so a 250ms window here would SIGKILL
+            // the watchdog mid-reap and strand the very server it exists to
+            // clean up. Give it comfortably more than that whole budget.
             let graceful_wait = if self.watchdog_pid.is_some() {
-                std::time::Duration::from_millis(800)
+                std::time::Duration::from_millis(1200)
             } else {
                 std::time::Duration::from_millis(250)
             };
@@ -612,6 +640,10 @@ impl Transport for StdioTransport {
                     }
                 }
             }
+        }
+        // Only now: a server that logs while it shuts down needs a reader.
+        if let Some(handle) = self.stderr_pump.take() {
+            handle.abort();
         }
         // The watchdog has now been reaped, freeing its pid. Clear it so the
         // Drop path can't re-`SIGTERM` a recycled pid (PID reuse would land the
@@ -641,12 +673,15 @@ impl Drop for StdioTransport {
         // A descendant that left the server's process group (a `setsid`
         // daemon the server forked) keeps the write end open after the server
         // itself is reaped, and the reader task plus its fd would live for as
-        // long as that stranger does. Abort it outright; the transport is
-        // gone, so there is no one left to log to.
-        if let Some(pump) = self.stderr_pump.take() {
-            pump.abort();
-        }
+        // long as that stranger does. So abort it: at once for a direct spawn,
+        // which dies with this drop, and after the reap below for a watchdogged
+        // one, whose server may still log while it shuts down. If this process
+        // itself exits first, the runtime drops that task and the pipe closes.
+        let pump = self.stderr_pump.take();
         let Some(pid) = self.watchdog_pid else {
+            if let Some(pump) = pump {
+                pump.abort();
+            }
             return;
         };
         // Harmless if `close` already reaped it (SIGTERM to a dead pid → ESRCH).
@@ -658,7 +693,12 @@ impl Drop for StdioTransport {
                     // Reap so the SIGTERM'd server doesn't linger as a zombie; it may already be gone.
                     let _ = c.wait().await;
                 }
+                if let Some(pump) = pump {
+                    pump.abort();
+                }
             });
+        } else if let Some(pump) = pump {
+            pump.abort();
         }
     }
 }

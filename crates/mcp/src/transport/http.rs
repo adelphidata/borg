@@ -391,8 +391,10 @@ impl HttpTransport {
 
     fn response_too_large(&self) -> McpError {
         McpError::Protocol(format!(
-            "{}: response body exceeds max_response_bytes ({} bytes)",
-            self.server_name, self.max_response_bytes
+            "{}: response body exceeds max_response_bytes ({} bytes) and was discarded; {}",
+            self.server_name,
+            self.max_response_bytes,
+            crate::errors::OVERSIZED_REPLY_HINT
         ))
     }
 
@@ -926,7 +928,8 @@ mod tests {
             .expect_err("body over the cap must error");
         match err {
             McpError::Protocol(msg) => assert!(
-                msg.contains("exceeds max_response_bytes"),
+                msg.contains("exceeds max_response_bytes")
+                    && msg.contains("may already have completed"),
                 "unexpected message: {msg}"
             ),
             e => panic!("expected Protocol error, got {e:?}"),

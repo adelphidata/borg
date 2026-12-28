@@ -672,13 +672,7 @@ fn tui_log_writer() -> (
         Ok(log_dir) => {
             // The OpenOptions::open below surfaces any real dir-creation failure.
             let _ = std::fs::create_dir_all(&log_dir);
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
+            let opts = cortex::util::unix_ext::private_append_options();
             match opts.open(log_dir.join("tui.log")) {
                 Ok(f) => tracing_appender::non_blocking(f),
                 Err(e) => {

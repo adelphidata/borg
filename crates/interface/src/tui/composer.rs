@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use super::custom_terminal::Frame;
+use cortex::util::unix_ext::{private_append_options, replace_private};
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -87,7 +88,7 @@ fn rewrite_history(entries: &[String]) {
             Err(e) => tracing::warn!("failed to encode history entry during rewrite: {e}"),
         }
     }
-    if let Err(e) = std::fs::write(&tmp, buf) {
+    if let Err(e) = replace_private(&tmp, buf.as_bytes()) {
         tracing::warn!("failed to write history tmp {}: {e}", tmp.display());
         return;
     }
@@ -134,18 +135,10 @@ fn append_history_at(path: &std::path::Path, text: &str) {
     // If the file is write-only (restrictive umask, a hardened data dir), fall
     // back to the plain append handle rather than losing history entirely —
     // only the repair is skipped.
-    let opened = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path);
+    let opened = private_append_options().read(true).open(path);
     let (mut f, can_inspect) = match opened {
         Ok(f) => (f, true),
-        Err(read_err) => match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
+        Err(read_err) => match private_append_options().open(path) {
             Ok(f) => {
                 tracing::warn!(
                     "history not readable ({read_err}); appending without truncation repair"
@@ -974,6 +967,13 @@ mod tests {
         append_history_at(&path, "only");
 
         assert_eq!(load_history_at(&path), vec!["only".to_string()]);
+        // Prompts are private text: no other local user may read them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

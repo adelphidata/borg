@@ -53,7 +53,10 @@ pub enum McpError {
     /// A stdio line exceeded the transport's per-line cap. The rest of the
     /// line is discarded and the session stays up. The session fails the call
     /// waiting on it unless `head` shows the line was something else.
-    #[error("{server}: response exceeds max_line_bytes ({limit} bytes)")]
+    #[error(
+        "{server}: response exceeds max_line_bytes ({limit} bytes) and was discarded; {}",
+        OVERSIZED_REPLY_HINT
+    )]
     ResponseTooLarge {
         /// Server that sent the line.
         server: String,
@@ -180,6 +183,11 @@ impl McpError {
         )
     }
 }
+
+/// Tail of every "the reply was too big" error. The model reads it: without
+/// it, a refused reply looks like a call that did nothing and is safe to repeat.
+pub(crate) const OVERSIZED_REPLY_HINT: &str =
+    "a tool call may already have completed its action, so ask for less output instead of repeating it unchanged";
 
 /// What the first bytes of a discarded over-cap line say it was. Read only
 /// from a leading `"jsonrpc"`, `"id"` and `"method"`; anything else, such as a
