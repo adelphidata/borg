@@ -404,7 +404,8 @@ fn peer_of(request: &Request) -> Option<SocketAddr> {
         .map(|ConnectInfo(peer)| *peer)
 }
 
-fn came_through_a_proxy(headers: &HeaderMap) -> bool {
+/// Whether a proxy or a tunnel says it passes the request on for somebody.
+pub(crate) fn came_through_a_proxy(headers: &HeaderMap) -> bool {
     headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-real-ip")
         || headers.contains_key(header::FORWARDED)
