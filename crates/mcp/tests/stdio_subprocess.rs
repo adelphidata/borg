@@ -493,8 +493,10 @@ async fn an_oversized_reply_fails_one_read_and_the_next_frame_decodes() {
     match first {
         // The head names it a notification, so a call waiting on its own
         // reply would keep waiting rather than fail.
-        Err(mcp::errors::McpError::ResponseTooLarge { head, .. }) => {
+        Err(e @ mcp::errors::McpError::ResponseTooLarge { head, .. }) => {
             assert_eq!(head, mcp::errors::FrameHead::Message);
+            // The model must not read a refused reply as a call that did nothing.
+            assert!(e.to_string().contains("may already have completed"), "{e}");
         }
         Err(e) => panic!("expected response_too_large, got {e}"),
         Ok(m) => panic!("an over-cap line must not decode: {m:?}"),
@@ -506,4 +508,36 @@ async fn an_oversized_reply_fails_one_read_and_the_next_frame_decodes() {
         .expect("eof before the next frame");
     assert_eq!(next.method.as_deref(), Some("after"));
     transport.close().await.expect("close");
+}
+
+/// Spec: one over-cap stderr line costs that line, not the pipe. If the reader
+/// stopped there, the server's next stderr write would hit a closed pipe and
+/// kill it, taking its tools away over a log line.
+#[tokio::test]
+async fn an_oversized_stderr_line_does_not_close_the_pipe() {
+    let script = r#"head -c 200000 /dev/zero | tr '\0' x 1>&2; echo 1>&2; sleep 0.1; echo later 1>&2; printf '{"jsonrpc":"2.0","method":"alive","params":{}}\n'; sleep 5"#;
+    let mut config = cfg("/bin/sh", &["-c", script], HashMap::new());
+    config.max_line_bytes = 1024;
+    let (sink, lines) = collecting_sink();
+    let mut transport = spawn(config, sink).await.expect("spawn sh");
+
+    let next = tokio::time::timeout(Duration::from_secs(5), transport.recv())
+        .await
+        .expect("recv timed out")
+        .expect("recv error")
+        .expect("the server died on its stderr write");
+    assert_eq!(next.method.as_deref(), Some("alive"));
+    for _ in 0..40 {
+        if lines.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    transport.close().await.expect("close");
+
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("xxx") && lines[0].ends_with("[line cut]"));
+    assert!(lines[0].len() < 2048, "the cut line stays short");
+    assert_eq!(lines[1], "later");
 }

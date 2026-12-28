@@ -74,13 +74,7 @@ fn init_acp_logging() -> Result<()> {
     let log_dir = cortex::config::Config::logs_dir().context("resolve logs dir")?;
     std::fs::create_dir_all(&log_dir).context("create logs dir")?;
     let log_path = log_dir.join("acp.log");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    let opts = cortex::util::unix_ext::private_append_options();
     let file = opts.open(&log_path).context("open ACP log file")?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file);
     let env_filter = cortex::telemetry::log_filter(

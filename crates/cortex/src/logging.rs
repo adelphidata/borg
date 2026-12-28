@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ use crate::constants;
 use crate::output_redaction::{current_policy, OutputSink, RedactionPolicy};
 use crate::types::{Message, MessageContent};
 use crate::util::truncate::floor_char_boundary;
+use crate::util::unix_ext::private_append_options;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LogEntry {
@@ -55,7 +56,7 @@ fn log_path() -> Result<PathBuf> {
 
 fn append_entry(entry: &LogEntry) -> Result<()> {
     let path = log_path()?;
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut file = private_append_options().open(&path)?;
     let line = serde_json::to_string(entry)?;
     writeln!(file, "{line}")?;
     Ok(())
