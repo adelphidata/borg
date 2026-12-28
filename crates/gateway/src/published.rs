@@ -14,7 +14,9 @@
 //!
 //! A hosted Borg serves them to whoever its front names. A Borg on its
 //! owner's machine serves them to that machine only, whatever address it
-//! listens on: nothing else here says who is asking.
+//! listens on: nothing else here says who is asking. A tunnel or a reverse
+//! proxy on that machine connects from it for somebody who is not on it, and
+//! names them in a header; a request with such a header is not this machine.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -68,10 +70,11 @@ impl Published {
     /// A hosted Borg is reached only through what fronts it, which names
     /// the signed-in person one of two ways. A request that names nobody did
     /// not come that way. A Borg nobody hosts has no one to name, and
-    /// answers its own machine.
+    /// answers its own machine: not what a proxy on it passes on.
     fn admits(&self, headers: &HeaderMap, peer: Option<&SocketAddr>) -> bool {
         let Some(hosted) = &self.hosted else {
-            return peer.is_some_and(crate::server::is_local_request);
+            return peer.is_some_and(crate::server::is_local_request)
+                && !crate::artifacts::came_through_a_proxy(headers);
         };
         let named = |name: &str| {
             headers
@@ -342,6 +345,29 @@ mod tests {
         assert_eq!(claimed.status(), StatusCode::FORBIDDEN);
         let unknown = get_from(app, &uri, None, None).await;
         assert_eq!(unknown.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A tunnel or a reverse proxy on this machine connects from this
+    /// machine for somebody who is not on it, and says so in a header.
+    #[tokio::test]
+    async fn a_borg_nobody_hosts_refuses_what_a_proxy_on_its_machine_passes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let (id, _) = published::store(root.path(), "a.txt", b"a").unwrap();
+        let app = router_at(Some(root.path().to_path_buf()), None);
+        let uri = format!("/s/{}/{id}/a.txt", seg("local"));
+
+        for (name, value) in [
+            ("x-forwarded-for", "203.0.113.50"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-real-ip", "203.0.113.50"),
+            ("forwarded", "for=203.0.113.50"),
+        ] {
+            let passed_on = get_with(app.clone(), &uri, Some((name, value))).await;
+            assert_eq!(passed_on.status(), StatusCode::FORBIDDEN, "{name}: {value}");
+        }
+        // A header that names no proxy changes nothing.
+        let direct = get_with(app, &uri, Some(("accept", "text/plain"))).await;
+        assert_eq!(direct.status(), StatusCode::OK);
     }
 
     #[tokio::test]

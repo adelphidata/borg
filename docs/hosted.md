@@ -252,7 +252,9 @@ or when the platform names a signed-in visitor in `x-agent-visitor`. A
 platform that sets `x-agent-visitor` must strip it from what clients send,
 must never send it together with the owner header, and should forward only
 `GET` and `HEAD`. A Borg that is not hosted serves these links to its own
-machine only.
+machine only. A request that a tunnel or a reverse proxy on that machine
+passes on (`X-Forwarded-For`, `X-Real-IP` or `Forwarded`) is refused: open
+the link at the Borg's own address on that machine.
 
 A published web page is served with `Content-Security-Policy: sandbox
 allow-scripts …` and without `allow-same-origin`, so it runs in an origin of
