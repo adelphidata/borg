@@ -45,6 +45,14 @@ ignore = [
     # rust-toolchain.toml pins stable, so that backend is never built. Drop this
     # when spake2 and songbird's chain move to curve25519-dalek 5.
     "RUSTSEC-2026-0620", # curve25519-dalek: wrong scalar multiplication on AVX-512
+    # zbus 5 reaches the graph only through keyring's Linux Secret Service
+    # store (secret-service 5 -> zbus ^5). The fix is zbus 6.9.0, and no
+    # secret-service release takes zbus 6 yet. Borg is a client on the user's
+    # own session bus and offers no D-Bus service: a peer there (a process of
+    # the same user) can make keychain calls fail, and can read or change
+    # nothing. A Borg with `security.kek_backend = file` does not use the bus.
+    # Look again by 2027-01-31; drop this when secret-service moves to zbus 6.
+    "RUSTSEC-2026-0724", # zbus: an unknown header field cuts the connection
 ]
 
 [licenses]
